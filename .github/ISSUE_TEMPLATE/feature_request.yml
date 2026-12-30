@@ -1,0 +1,49 @@
+name: Feature Request
+description: Propose a focused, zero-token improvement that fits Workspace Hygiene's foreground safety scope.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before submitting, please review [PRODUCT_SCOPE.md](../../blob/main/docs/PRODUCT_SCOPE.md) and [ADR-0003](../../blob/main/docs/adr/0003-orca-issue-driven-roadmap.md).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What worktree hygiene or local storage observability friction does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the compact sidebar UX or deterministic CLI diagnostic you have in mind.
+    validations:
+      required: true
+
+  - type: input
+    id: upstream_issue
+    attributes:
+      label: Upstream stablyai/orca Issue Reference (Optional)
+      description: Link any related upstream issue in stablyai/orca (e.g., stablyai/orca#12345).
+      placeholder: "stablyai/orca#..."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: scope_gate
+    attributes:
+      label: 4-Question Scope Gate
+      description: Confirm this proposal aligns with Workspace Hygiene's non-negotiable red lines.
+      options:
+        - label: Zero-token and zero external network (pure deterministic TS/CLI only)
+          required: true
+        - label: Foreground human-in-the-loop safety gate (no silent or scheduled background deletion)
+          required: true
+        - label: Uses only public Orca CLI/API and read-only local diagnostics (never mutates Orca private SQLite DBs or state)
+          required: true
+        - label: Fits 320-480px narrow sidebar without heavy dependencies
+          required: true

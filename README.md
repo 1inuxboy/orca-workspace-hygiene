@@ -1,4 +1,4 @@
-English | [简体中文](./README.zh-CN.md)
+English | [Simplified Chinese](./README.zh-CN.md)
 
 # Orca Workspace Hygiene
 
@@ -73,6 +73,13 @@ orca plugin test . --json
 orca plugin check . --json
 orca plugin release-entry . --json
 ```
+
+## Documentation & Governance
+
+- [Product Scope & Red Lines](./docs/PRODUCT_SCOPE.md) — North Star, 5 Non-Negotiable Red Lines, Do vs. Don't table, and 4-Question Scope Gate.
+- [Architecture Decision Records](./docs/adr/) — Scope & non-goals (`0001`), zero-token safety guardrails (`0002`), and upstream Orca issue-driven roadmap (`0003`).
+- [Contributing Guide](./CONTRIBUTING.md) — Scope Gate self-check, local verification steps, and PR checklist.
+- [AI Coding Agent Guidelines](./AGENTS.md) — Repository guardrails and mandatory verification gates for AI coding agents.
 
 ## License
 

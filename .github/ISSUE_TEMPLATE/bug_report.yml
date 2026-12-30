@@ -1,0 +1,51 @@
+name: Bug Report
+description: Report a bug, UI clipping issue, or unexpected safety behavior in Workspace Hygiene.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly, including what you expected to happen.
+      placeholder: "Example: Clicking Reclaim on a clean worktree shows..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps to reproduce the issue.
+      value: |
+        1. Open Workspace Hygiene panel
+        2. ...
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Orca version, and Workspace Hygiene plugin version.
+      placeholder: "Windows 11 / macOS 15 / Linux | Orca 1.4.x | Plugin 0.2.1"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Host Mode
+      options:
+        - Local host
+        - Remote host (--environment)
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Output or Screenshots
+      description: Optional error text or narrow-sidebar screenshot. Please redact any private paths or repo names.
+    validations:
+      required: false

@@ -74,6 +74,13 @@ orca plugin check . --json
 orca plugin release-entry . --json
 ```
 
+## 文档与治理
+
+- [产品边界与五条红线（Product Scope）](./docs/PRODUCT_SCOPE.md) — 核心定位、五条不可逾越红线、核心域与永久非目标清单及四问准入门禁（英文）。
+- [架构决策记录（ADRs）](./docs/adr/) — 边界与非目标（`0001`）、0 Token 与安全护栏（`0002`）以及基于上游 Orca Issue 的路线图（`0003`）（英文）。
+- [贡献指南（Contributing）](./CONTRIBUTING.md) — 轻量设计理念、提 PR 前四问自检与本地验证清单（英文）。
+- [AI 编程代理规范（AGENTS.md）](./AGENTS.md) — 面向通用 AI Coding Agent 的仓库红线与必跑验证门禁（英文）。
+
 ## License
 
 [MIT](./LICENSE)
