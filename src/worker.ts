@@ -24,7 +24,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   const service = createWorkerService(orca)
 
   orca.panels.handle('hygiene.scan', async (input) => {
-    return service.scanFast({ forceRefresh: Boolean(input?.forceRefresh) })
+    return service.scanFast({
+      forceRefresh: Boolean(input?.forceRefresh),
+      includeMainRoots: Boolean(input?.includeMainRoots)
+    })
   })
 
   orca.panels.handle('hygiene.dirtyDetail', async (input) => {

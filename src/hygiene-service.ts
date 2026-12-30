@@ -190,7 +190,11 @@ export class HygieneService {
     return full
   }
 
-  private async inspectGitWorktree(wtPath: string, branch: string): Promise<{
+  private async inspectGitWorktree(
+    wtPath: string,
+    branch: string,
+    options?: { skipRevList?: boolean }
+  ): Promise<{
     dirtyCount: number
     stagedCount: number
     unstagedCount: number
@@ -198,21 +202,26 @@ export class HygieneService {
     aheadCount: number
     baseRef: string
   }> {
-    const statusRes = await this.runner.runGit(wtPath, ['status', '--porcelain'], 6_000)
+    const statusRes = await this.runner.runGit(wtPath, ['status', '--porcelain', '--branch'], 6_000)
     const parsed = parseGitPorcelain(statusRes.exitCode === 0 ? statusRes.stdout : '')
 
     let aheadCount = 0
-    let baseRef = 'main'
-    const candidates = ['@{upstream}', 'origin/main', 'origin/master', 'main', 'master']
-    for (const ref of candidates) {
-      if (ref === branch) continue
-      const revRes = await this.runner.runGit(wtPath, ['rev-list', '--count', `${ref}..HEAD`], 4_000)
-      if (revRes.exitCode === 0) {
-        const count = Number.parseInt(revRes.stdout.trim(), 10)
-        if (Number.isFinite(count) && count >= 0) {
-          aheadCount = count
-          baseRef = ref
-          break
+    let baseRef = parsed.upstreamFromBranchHeader || 'main'
+
+    if (parsed.aheadFromBranchHeader !== null) {
+      aheadCount = parsed.aheadFromBranchHeader
+    } else if (!options?.skipRevList) {
+      const candidates = ['origin/main', 'origin/master', 'main', 'master']
+      for (const ref of candidates) {
+        if (ref === branch) continue
+        const revRes = await this.runner.runGit(wtPath, ['rev-list', '--count', `${ref}..HEAD`], 4_000)
+        if (revRes.exitCode === 0) {
+          const count = Number.parseInt(revRes.stdout.trim(), 10)
+          if (Number.isFinite(count) && count >= 0) {
+            aheadCount = count
+            baseRef = ref
+            break
+          }
         }
       }
     }
@@ -243,7 +252,11 @@ export class HygieneService {
    * Fast scan (<300ms target for cached/git-only): returns worktrees, occupancy radar,
    * and cached storage sizes immediately, then kicks off async progressive disk sizing.
    */
-  async scanFast(options?: { forceRefresh?: boolean; skipBackgroundScan?: boolean }): Promise<HygieneSnapshot> {
+  async scanFast(options?: {
+    forceRefresh?: boolean
+    includeMainRoots?: boolean
+    skipBackgroundScan?: boolean
+  }): Promise<HygieneSnapshot> {
     const startedAt = this.now()
     await this.ensureCacheLoaded()
     const warnings: string[] = []
@@ -277,10 +290,29 @@ export class HygieneService {
     }
 
     const nowMs = this.now()
-    const worktrees = await mapWithConcurrency(rawWorktrees, 6, async (raw): Promise<WorktreeItem> => {
+    const includeMainRoots = Boolean(options?.includeMainRoots)
+    const worktrees = await mapWithConcurrency(rawWorktrees, 8, async (raw): Promise<WorktreeItem> => {
       const branch = stripRefsHeads(raw.branch)
+      const isMainWorktree = Boolean(raw.isMainWorktree)
       const ps = psById.get(raw.id) ?? psByPath.get(normalizeFsPath(raw.path))
-      const gitInfo = await this.inspectGitWorktree(raw.path, branch)
+      const preliminaryOccupancy = evaluateOccupancy(ps, 0)
+      const shouldInspectGit =
+        !isMainWorktree ||
+        includeMainRoots ||
+        preliminaryOccupancy.isWorking ||
+        preliminaryOccupancy.totalSessionCount > 0 ||
+        preliminaryOccupancy.liveTerminalCount > 0
+
+      const gitInfo = shouldInspectGit
+        ? await this.inspectGitWorktree(raw.path, branch, { skipRevList: isMainWorktree })
+        : {
+            dirtyCount: 0,
+            stagedCount: 0,
+            unstagedCount: 0,
+            untrackedCount: 0,
+            aheadCount: 0,
+            baseRef: branch
+          }
       const occupancy = evaluateOccupancy(ps, gitInfo.dirtyCount)
       const lastActivityAt = Math.max(
         raw.lastActivityAt ?? 0,
@@ -294,7 +326,6 @@ export class HygieneService {
         aheadCount: gitInfo.aheadCount,
         idleDays
       })
-      const isMainWorktree = Boolean(raw.isMainWorktree)
       const guard = evaluateDeleteGuard({ isMainWorktree, isWorking: occupancy.isWorking })
       const cacheEntry = !options?.forceRefresh ? this.diskCache[normalizeCacheKey(raw.path)] : undefined
 
@@ -475,11 +506,9 @@ export class HygieneService {
         }
       }
 
-      // 1. Scan non-main worktrees first (most actionable), then main checkouts
-      const orderedWorktrees = [...params.worktrees].sort(
-        (a, b) => Number(a.isMainWorktree) - Number(b.isMainWorktree)
-      )
-      for (const wt of orderedWorktrees) {
+      // 1. Scan non-main child worktrees first (focus on Orca workspaces)
+      const childWorktrees = params.worktrees.filter((wt) => !wt.isMainWorktree)
+      for (const wt of childWorktrees) {
         if (token !== this.bgScanToken) return
         const res = await getOrComputeDirSize(wt.path, this.diskCache, {
           fsAdapter: this.fsAdapter,

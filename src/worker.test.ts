@@ -12,6 +12,7 @@ import {
   assertAppDataCleanAllowed,
   assertWorktreeDeleteAllowed,
   classifyWorktreeBucket,
+  computeCounts,
   evaluateOccupancy,
   parseGitPorcelain,
   sortWorktrees
@@ -102,16 +103,74 @@ test('four-bucket classification, occupancy conflicts, and sorting', () => {
   )
 })
 
-test('git porcelain parsing handles staged, unstaged, and untracked files', () => {
-  const parsed = parseGitPorcelain('M  src/a.ts\n M src/b.ts\n?? notes.txt\n')
+test('git porcelain parsing handles staged, unstaged, untracked, and --branch ahead header', () => {
+  const parsed = parseGitPorcelain(
+    '## feat/demo...origin/feat/demo [ahead 3]\nM  src/a.ts\n M src/b.ts\n?? notes.txt\n'
+  )
   assert.equal(parsed.dirtyCount, 3)
   assert.equal(parsed.stagedCount, 1)
   assert.equal(parsed.unstagedCount, 1)
   assert.equal(parsed.untrackedCount, 1)
+  assert.equal(parsed.aheadFromBranchHeader, 3)
+  assert.equal(parsed.upstreamFromBranchHeader, 'origin/feat/demo')
   assert.deepEqual(
     parsed.files.map((f) => f.category),
     ['staged', 'unstaged', 'untracked']
   )
+})
+
+test('computeCounts excludes main root worktrees from reclaimable/dirtyZombie/aheadBranch/active counts', () => {
+  const counts = computeCounts([
+    {
+      id: 'main-clean',
+      isMainWorktree: true,
+      bucket: 'reclaimable',
+      occupancy: { conflict: false }
+    } as WorktreeItem,
+    {
+      id: 'main-dirty',
+      isMainWorktree: true,
+      bucket: 'dirty_zombie',
+      occupancy: { conflict: true }
+    } as WorktreeItem,
+    {
+      id: 'main-ahead',
+      isMainWorktree: true,
+      bucket: 'ahead_branch',
+      occupancy: { conflict: false }
+    } as WorktreeItem,
+    {
+      id: 'child-reclaimable',
+      isMainWorktree: false,
+      bucket: 'reclaimable',
+      occupancy: { conflict: false }
+    } as WorktreeItem,
+    {
+      id: 'child-zombie',
+      isMainWorktree: false,
+      bucket: 'dirty_zombie',
+      occupancy: { conflict: false }
+    } as WorktreeItem,
+    {
+      id: 'child-ahead',
+      isMainWorktree: false,
+      bucket: 'ahead_branch',
+      occupancy: { conflict: false }
+    } as WorktreeItem,
+    {
+      id: 'child-active',
+      isMainWorktree: false,
+      bucket: 'active',
+      occupancy: { conflict: false }
+    } as WorktreeItem
+  ])
+  assert.equal(counts.total, 4)
+  assert.equal(counts.mainRoots, 3)
+  assert.equal(counts.reclaimable, 1)
+  assert.equal(counts.dirtyZombie, 1)
+  assert.equal(counts.aheadBranch, 1)
+  assert.equal(counts.active, 1)
+  assert.equal(counts.conflicts, 1)
 })
 
 test('safety guardrails block main root, working worktree, and protected AppData dirs', () => {
@@ -284,9 +343,11 @@ test('HygieneService: dirty detail, patch backup + delete, guardrails, and AppDa
 
     const snap = await svc.scanFast({ skipBackgroundScan: true })
     assert.equal(snap.worktrees.length, 3)
+    assert.equal(snap.counts.total, 2)
+    assert.equal(snap.counts.mainRoots, 1)
     assert.equal(snap.counts.dirtyZombie, 1)
     assert.equal(snap.counts.active, 1)
-    assert.equal(snap.counts.reclaimable, 1)
+    assert.equal(snap.counts.reclaimable, 0)
 
     const detail = await svc.getDirtyDetail('repo::zombie', wtDirty)
     assert.equal(detail.files.length, 2)

@@ -7,8 +7,9 @@ function buildSampleSnapshot(): HygieneSnapshot {
     scannedAt: 1_798_600_000_000,
     scanDurationMs: 42,
     counts: {
-      total: 3,
-      reclaimable: 1,
+      total: 2,
+      mainRoots: 1,
+      reclaimable: 0,
       dirtyZombie: 1,
       aheadBranch: 0,
       active: 1,
@@ -207,11 +208,17 @@ test('renders KPI strip, conflict banner, lazy dirty detail, two-step delete, an
 
   const view = await mount(panel, { host })
 
-  // Heading, conflict callout, and guardrail messages visible
+  // Heading, conflict callout, and child guardrail visible; main root hidden by default
   assert.ok(view.find({ text: /Workspace Hygiene/ }))
   assert.ok(view.find({ text: /存在多活跃会话或带脏改动交叉占用/ }))
-  assert.ok(view.find({ text: /主仓 Root 受保护，禁止删除/ }))
+  assert.equal(view.find({ text: /主仓 Root 受保护，禁止删除/ }), null)
   assert.ok(view.find({ text: /当前工作区处于活跃占用状态/ }))
+
+  // Toggle "包含主仓 Root" switch to reveal main root card (still delete-protected)
+  await view.toggle({ label: /包含主仓 Root/ })
+  assert.ok(view.find({ text: /主仓 Root 受保护，禁止删除/ }))
+  await view.toggle({ label: /包含主仓 Root/ })
+  assert.equal(view.find({ text: /主仓 Root 受保护，禁止删除/ }), null)
 
   // Background disk size update event updates pending size
   const sizeUpdate: SizesUpdatedPayload = {

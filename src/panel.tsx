@@ -22,6 +22,7 @@ import {
   set,
   Spinner,
   Stack,
+  Switch,
   Tab,
   Tabs,
   Text,
@@ -60,6 +61,7 @@ const errorMsg = atom<string | null>(null)
 const activeTab = atom<TabKey>('tab', 'worktrees', { persist: 'plugin' })
 const bucketFilter = atom<BucketFilter>('bucketFilter', 'all', { persist: 'plugin' })
 const sortBy = atom<WorktreeSortBy>('sortBy', 'size', { persist: 'plugin' })
+const includeMainRoots = atom<boolean>('includeMainRoots', false, { persist: 'plugin' })
 const searchQuery = atom<string>('')
 
 const expandedDirtyIds = atom<Record<string, boolean>>({})
@@ -103,11 +105,14 @@ function applySizesUpdate(payload: SizesUpdatedPayload): void {
   })
 }
 
-async function runScan(forceRefresh = false): Promise<void> {
+async function runScan(forceRefresh = false, showMainRoots?: boolean): Promise<void> {
   set(loading, true)
   set(errorMsg, null)
   try {
-    const res = await plugin.request('hygiene.scan', { forceRefresh })
+    const res = await plugin.request('hygiene.scan', {
+      forceRefresh,
+      includeMainRoots: showMainRoots ?? read(includeMainRoots)
+    })
     set(snapshot, res)
   } catch (err) {
     set(errorMsg, err instanceof Error ? err.message : String(err))
@@ -704,12 +709,14 @@ export default function Panel() {
   const currentTab = read(activeTab)
   const currentBucket = read(bucketFilter)
   const currentSort = read(sortBy)
+  const showMainRoots = read(includeMainRoots)
   const query = read(searchQuery).trim().toLowerCase()
   const currentNotice = read(notice)
 
   const filteredWorktrees = data
     ? sortWorktrees(
         data.worktrees.filter((wt) => {
+          if (!showMainRoots && wt.isMainWorktree) return false
           if (currentBucket === 'conflict' && !wt.occupancy.conflict) return false
           if (
             currentBucket !== 'all' &&
@@ -870,6 +877,17 @@ export default function Panel() {
                   placeholder="按仓库、分支或路径筛选..."
                   value={read(searchQuery)}
                   onChange={(v) => set(searchQuery, v)}
+                />
+
+                <Switch
+                  label={`包含主仓 Root (${data.counts.mainRoots})`}
+                  checked={showMainRoots}
+                  onChange={(checked) => {
+                    set(includeMainRoots, checked)
+                    if (checked) {
+                      void runScan(false, true)
+                    }
+                  }}
                 />
 
                 {filteredWorktrees.length === 0 ? (

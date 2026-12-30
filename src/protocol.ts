@@ -103,6 +103,7 @@ export type OperationLogEntry = {
 
 export type HygieneCounts = {
   total: number
+  mainRoots: number
   reclaimable: number
   dirtyZombie: number
   aheadBranch: number
@@ -154,7 +155,7 @@ export type SizesUpdatedPayload = {
 declare module 'orca' {
   interface PluginRequests {
     /** Fast scan of worktrees, occupancy radar, and cached storage sizes. */
-    'hygiene.scan': { input?: { forceRefresh?: boolean }; output: HygieneSnapshot }
+    'hygiene.scan': { input?: { forceRefresh?: boolean; includeMainRoots?: boolean }; output: HygieneSnapshot }
     /** On-demand dirty file list and compact diff/untracked preview for a worktree. */
     'hygiene.dirtyDetail': { input: { worktreeId: string; path: string }; output: DirtyDetail }
     /** Safely deletes a non-root, non-working worktree (optionally backing up a .patch first). */

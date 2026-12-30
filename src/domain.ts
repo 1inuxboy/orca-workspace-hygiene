@@ -84,15 +84,28 @@ export function parseGitPorcelain(stdout: string): {
   stagedCount: number
   unstagedCount: number
   untrackedCount: number
+  aheadFromBranchHeader: number | null
+  upstreamFromBranchHeader: string | null
   files: DirtyFileEntry[]
 } {
   const files: DirtyFileEntry[] = []
   let stagedCount = 0
   let unstagedCount = 0
   let untrackedCount = 0
+  let aheadFromBranchHeader: number | null = null
+  let upstreamFromBranchHeader: string | null = null
 
   const lines = stdout.split(/\r?\n/)
   for (const rawLine of lines) {
+    if (rawLine.startsWith('## ')) {
+      const trackMatch = rawLine.match(/\.\.\.([^\s\[]+)/)
+      if (trackMatch?.[1]) {
+        upstreamFromBranchHeader = trackMatch[1]
+        const aheadMatch = rawLine.match(/\[[^\]]*ahead\s+(\d+)/i)
+        aheadFromBranchHeader = aheadMatch ? Number.parseInt(aheadMatch[1], 10) : 0
+      }
+      continue
+    }
     if (rawLine.length < 3) {
       continue
     }
@@ -127,6 +140,8 @@ export function parseGitPorcelain(stdout: string): {
     stagedCount,
     unstagedCount,
     untrackedCount,
+    aheadFromBranchHeader,
+    upstreamFromBranchHeader,
     files
   }
 }
@@ -308,20 +323,28 @@ export function assertAppDataCleanAllowed(dirName: string): void {
 }
 
 export function computeCounts(worktrees: readonly WorktreeItem[]): HygieneCounts {
+  let total = 0
+  let mainRoots = 0
   let reclaimable = 0
   let dirtyZombie = 0
   let aheadBranch = 0
   let active = 0
   let conflicts = 0
   for (const wt of worktrees) {
+    if (wt.occupancy.conflict) conflicts += 1
+    if (wt.isMainWorktree) {
+      mainRoots += 1
+      continue
+    }
+    total += 1
     if (wt.bucket === 'reclaimable') reclaimable += 1
     else if (wt.bucket === 'dirty_zombie') dirtyZombie += 1
     else if (wt.bucket === 'ahead_branch') aheadBranch += 1
     else active += 1
-    if (wt.occupancy.conflict) conflicts += 1
   }
   return {
-    total: worktrees.length,
+    total,
+    mainRoots,
     reclaimable,
     dirtyZombie,
     aheadBranch,
