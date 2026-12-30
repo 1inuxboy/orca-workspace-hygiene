@@ -107,7 +107,12 @@ export type StorageOverview = {
 export type OperationLogEntry = {
   id: string
   at: number
-  action: 'delete_worktree' | 'backup_and_delete' | 'clean_cache' | 'open_folder'
+  action:
+    | 'delete_worktree'
+    | 'backup_and_delete'
+    | 'batch_delete_worktree'
+    | 'clean_cache'
+    | 'open_folder'
   target: string
   ok: boolean
   detail: string
@@ -155,6 +160,62 @@ export type DeleteWorktreeResult = {
   detail: string
 }
 
+export type BatchDeleteTarget = {
+  worktreeId: string
+  path: string
+  displayName?: string
+  sizeBytes?: number | null
+}
+
+export type BatchDeleteWorktreesInput = {
+  batchId?: string
+  environment?: string
+  deleteBranch?: boolean
+  targets: BatchDeleteTarget[]
+}
+
+export type BatchDeleteItemStatus = 'queued' | 'deleting' | 'deleted' | 'failed'
+
+export type BatchDeleteItemResult = {
+  worktreeId: string
+  path: string
+  displayName: string
+  status: 'deleted' | 'failed'
+  sizeBytes: number | null
+  branchDeleted: boolean | null
+  detail: string
+  error: string | null
+}
+
+export type BatchDeleteProgressEvent = {
+  batchId: string
+  environment: string
+  phase: 'started' | 'item_deleting' | 'item_deleted' | 'item_failed' | 'completed'
+  total: number
+  completed: number
+  succeeded: number
+  failed: number
+  freedBytes: number
+  freedHasUnknown: boolean
+  currentWorktreeId: string | null
+  currentDisplayName: string | null
+  itemStatuses: Record<string, BatchDeleteItemStatus>
+  itemErrors: Record<string, string>
+  results?: BatchDeleteItemResult[]
+}
+
+export type BatchDeleteWorktreesResult = {
+  batchId: string
+  ok: boolean
+  total: number
+  succeeded: number
+  failed: number
+  freedBytes: number
+  freedHasUnknown: boolean
+  results: BatchDeleteItemResult[]
+  detail: string
+}
+
 export type CleanCacheResult = {
   ok: boolean
   dirName: string
@@ -182,6 +243,11 @@ declare module 'orca' {
     'hygiene.dirtyDetail': { input: { worktreeId: string; path: string }; output: DirtyDetail }
     /** Safely deletes a non-root, non-working worktree (optionally backing up a .patch first). */
     'hygiene.deleteWorktree': { input: DeleteWorktreeInput; output: DeleteWorktreeResult }
+    /** Safely batch-deletes local reclaimable worktrees with streaming progress events. */
+    'hygiene.batchDeleteWorktrees': {
+      input: BatchDeleteWorktreesInput
+      output: BatchDeleteWorktreesResult
+    }
     /** Opens a folder in the OS file manager. */
     'hygiene.openFolder': { input: { path: string }; output: { ok: boolean; detail: string } }
     /** Cleans a whitelisted stateless cache directory under %APPDATA%/orca. */
@@ -194,5 +260,7 @@ declare module 'orca' {
     'hygiene.sizesUpdated': SizesUpdatedPayload
     /** Pushed after a mutating action refreshes the snapshot. */
     'hygiene.snapshotUpdated': HygieneSnapshot
+    /** Pushed incrementally while hygiene.batchDeleteWorktrees processes each item. */
+    'hygiene.batchDeleteProgress': BatchDeleteProgressEvent
   }
 }

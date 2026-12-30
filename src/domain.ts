@@ -475,3 +475,129 @@ export function formatClockTime(tsMs: number | null | undefined): string {
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
+
+export const DEFAULT_BATCH_MIN_IDLE_DAYS = 1
+
+export function isBatchReclaimEligible(wt: WorktreeItem): boolean {
+  return (
+    !wt.isRemote &&
+    !wt.isMainWorktree &&
+    wt.bucket === 'reclaimable' &&
+    wt.canDelete &&
+    !wt.occupancy.isWorking
+  )
+}
+
+export type SmartPreselectionResult = {
+  selectedIds: string[]
+  eligibleIds: string[]
+  skippedFreshCount: number
+  freshIds: string[]
+}
+
+export function computeSmartBatchPreselection(
+  items: readonly WorktreeItem[],
+  minIdleDays = DEFAULT_BATCH_MIN_IDLE_DAYS
+): SmartPreselectionResult {
+  const eligible = items.filter(isBatchReclaimEligible)
+  const selectedIds: string[] = []
+  const freshIds: string[] = []
+  for (const wt of eligible) {
+    if (wt.idleDays >= minIdleDays) {
+      selectedIds.push(wt.id)
+    } else {
+      freshIds.push(wt.id)
+    }
+  }
+  return {
+    selectedIds,
+    eligibleIds: eligible.map((wt) => wt.id),
+    skippedFreshCount: freshIds.length,
+    freshIds
+  }
+}
+
+export type BatchSelectionSummary = {
+  selectedCount: number
+  knownBytes: number
+  unknownCount: number
+  formattedTotal: string
+}
+
+export function formatFreedSpaceSummary(
+  knownBytes: number,
+  unknownCount: number
+): string {
+  if (unknownCount <= 0) {
+    return formatBytes(Math.max(0, knownBytes))
+  }
+  if (knownBytes > 0) {
+    return `${formatBytes(knownBytes)}（另有 ${unknownCount} 项未知）`
+  }
+  return `含 ${unknownCount} 项未知体积`
+}
+
+export function summarizeBatchSelection(
+  items: readonly WorktreeItem[],
+  selectedIds: ReadonlySet<string>
+): BatchSelectionSummary {
+  let selectedCount = 0
+  let knownBytes = 0
+  let unknownCount = 0
+  for (const wt of items) {
+    if (!selectedIds.has(wt.id) || !isBatchReclaimEligible(wt)) continue
+    selectedCount += 1
+    if (typeof wt.sizeBytes === 'number' && Number.isFinite(wt.sizeBytes)) {
+      knownBytes += wt.sizeBytes
+    } else {
+      unknownCount += 1
+    }
+  }
+  const formattedTotal =
+    selectedCount === 0 ? '0 B' : formatFreedSpaceSummary(knownBytes, unknownCount)
+  return {
+    selectedCount,
+    knownBytes,
+    unknownCount,
+    formattedTotal
+  }
+}
+
+export function evaluateBatchDeleteGuard(input: {
+  environment: string
+  existsInLiveList: boolean
+  isMainWorktree: boolean
+  isWorking: boolean
+  dirtyCount: number | null
+  aheadCount: number | null
+}): { allowed: boolean; reason: string | null } {
+  if (normalizeEnvironment(input.environment) !== 'local') {
+    return { allowed: false, reason: '远端环境不支持批量一键回收，请逐项核验后删除' }
+  }
+  if (!input.existsInLiveList) {
+    return { allowed: false, reason: '工作区已不存在或已被移除，已跳过' }
+  }
+  const baseGuard = evaluateDeleteGuard({
+    isMainWorktree: input.isMainWorktree,
+    isWorking: input.isWorking
+  })
+  if (!baseGuard.canDelete) {
+    return { allowed: false, reason: baseGuard.reason }
+  }
+  if (input.dirtyCount === null) {
+    return { allowed: false, reason: '无法确认工作区 Git 状态，安全拦截批量回收' }
+  }
+  if (input.dirtyCount > 0) {
+    return {
+      allowed: false,
+      reason: `工作区存在 ${input.dirtyCount} 项未提交改动（Dirty），已移出批量回收保护范围`
+    }
+  }
+  if (typeof input.aheadCount === 'number' && input.aheadCount > 0) {
+    return {
+      allowed: false,
+      reason: `工作区存在 ${input.aheadCount} 个未推送提交（Ahead），已移出批量回收保护范围`
+    }
+  }
+  return { allowed: true, reason: null }
+}

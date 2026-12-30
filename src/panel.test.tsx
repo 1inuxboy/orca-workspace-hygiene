@@ -1,6 +1,12 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel.tsx'
-import type { DirtyDetail, HygieneSnapshot, SizesUpdatedPayload } from './protocol.ts'
+import type {
+  BatchDeleteProgressEvent,
+  BatchDeleteWorktreesResult,
+  DirtyDetail,
+  HygieneSnapshot,
+  SizesUpdatedPayload
+} from './protocol.ts'
 
 function buildSampleSnapshot(): HygieneSnapshot {
   return {
@@ -393,6 +399,245 @@ test('remote environment switching shows honest degradation, strong delete warni
   // Storage tab shows honest remote degradation
   await view.select({ label: '体检模块' }, 'storage')
   assert.ok(view.find({ text: /远端环境不支持 C 盘存储体检/ }))
+
+  // Remote mode must NEVER show batch reclaim controls
+  await view.select({ label: '体检模块' }, 'worktrees')
+  assert.equal(view.find({ text: /一键回收/ }), null)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('batch safe reclaim: smart preselection, manual toggle, two-step manifest, streaming progress, and partial failure retention', async () => {
+  const mkReclaimable = (
+    id: string,
+    displayName: string,
+    idleDays: number,
+    sizeBytes: number | null
+  ) => ({
+    id,
+    environment: 'local',
+    isRemote: false,
+    repoName: 'demo-repo',
+    displayName,
+    path: `C:/ws/demo-repo/${displayName}`,
+    branch: `feat/${displayName}`,
+    isMainWorktree: false,
+    isArchived: false,
+    bucket: 'reclaimable' as const,
+    dirtyCount: 0,
+    stagedCount: 0,
+    unstagedCount: 0,
+    untrackedCount: 0,
+    aheadCount: 0,
+    baseRef: 'origin/main',
+    idleDays,
+    lastActivityAt: 1_798_000_000_000,
+    sizeBytes,
+    sizeCached: sizeBytes !== null,
+    occupancy: {
+      status: 'inactive',
+      isWorking: false,
+      liveTerminalCount: 0,
+      activeSessionCount: 0,
+      totalSessionCount: 0,
+      sessions: [],
+      conflict: false,
+      conflictReason: null
+    },
+    canDelete: true,
+    deleteBlockedReason: null
+  })
+
+  const wtOld1 = mkReclaimable('r1', 'elephantfish', 5, 2 * 1024 * 1024 * 1024)
+  const wtOld2 = mkReclaimable('r2', 'silverfox', 2, null)
+  const wtFresh = mkReclaimable('r3', 'fresh-today', 0, 512 * 1024 * 1024)
+
+  const initialSnap: HygieneSnapshot = {
+    scanId: 10,
+    environment: 'local',
+    isRemote: false,
+    environments: [{ id: 'local', label: '本机', isRemote: false, platform: 'win32' }],
+    scannedAt: 1_798_600_000_000,
+    scanDurationMs: 28,
+    counts: {
+      total: 3,
+      mainRoots: 0,
+      reclaimable: 3,
+      dirtyZombie: 0,
+      aheadBranch: 0,
+      active: 0,
+      remote: 0,
+      conflicts: 0
+    },
+    worktrees: [wtOld1, wtOld2, wtFresh],
+    storage: {
+      workspacesRoot: 'C:/ws',
+      workspacesTotalBytes: 2.5 * 1024 * 1024 * 1024,
+      workspacesByRepo: [],
+      appDataRoot: 'C:/appdata',
+      appDataTotalBytes: 1024,
+      appDataTopDirs: [],
+      scanning: false,
+      scannedAt: 1_798_600_000_000,
+      cacheHits: 2,
+      cacheMisses: 0
+    },
+    logs: [],
+    warnings: []
+  }
+
+  let capturedDeleteBranch: boolean | undefined
+
+  const host = mockHost({
+    requests: {
+      'hygiene.scan': () => initialSnap,
+      'hygiene.batchDeleteWorktrees': (input) => {
+        capturedDeleteBranch = input.deleteBranch
+        return {
+          batchId: 'b1',
+          ok: false,
+          total: 2,
+          succeeded: 1,
+          failed: 1,
+          freedBytes: 2 * 1024 * 1024 * 1024,
+          freedHasUnknown: false,
+          detail: '回收完成：成功 1 项，失败 1 项，已释放 2.0 GB',
+          results: [
+            {
+              worktreeId: 'r1',
+              path: wtOld1.path,
+              displayName: 'elephantfish',
+              status: 'deleted',
+              sizeBytes: wtOld1.sizeBytes,
+              branchDeleted: true,
+              detail: '[batch] 已回收 elephantfish',
+              error: null
+            },
+            {
+              worktreeId: 'r2',
+              path: wtOld2.path,
+              displayName: 'silverfox',
+              status: 'failed',
+              sizeBytes: null,
+              branchDeleted: null,
+              detail: '工作区存在 1 项未提交改动（Dirty），已移出批量回收保护范围',
+              error: '工作区存在 1 项未提交改动（Dirty），已移出批量回收保护范围'
+            }
+          ]
+        }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  await view.settled()
+
+  // In "all" bucket, batch reclaim bar is hidden
+  assert.equal(view.find({ text: /一键回收/ }), null)
+
+  // Switch to "可回收" bucket -> smart preselection activates (2 idle >=1d selected, 1 fresh 0d skipped)
+  await view.press({ text: '可回收 3' })
+  assert.ok(view.find({ text: /已选 2\/3 项 · 已跳过 1 个今日新建 · 预计释放 2\.0 GB（另有 1 项未知）/ }))
+  assert.ok(view.find({ text: '一键回收 (2)' }))
+
+  // Select all includes fresh 0-day item
+  await view.press({ text: '全选 (3)' })
+  assert.ok(view.find({ text: /已选 3\/3 项 · 含 1 个今日新建 · 预计释放 2\.5 GB（另有 1 项未知）/ }))
+
+  // Restore idle >=1d selection
+  await view.press({ text: '仅选闲置≥1天' })
+  assert.ok(view.find({ text: '一键回收 (2)' }))
+
+  // Clear selection disables CTA, then re-select via idle>=1d + manual checkbox toggle
+  await view.press({ text: '清空' })
+  assert.ok(view.find({ text: '一键回收 (0)' }))
+  await view.press({ text: '仅选闲置≥1天' })
+  await view.toggle({ label: 'demo-repo / fresh-today' }, true)
+  assert.ok(view.find({ text: '一键回收 (3)' }))
+  await view.toggle({ label: 'demo-repo / fresh-today' }, false)
+  assert.ok(view.find({ text: '一键回收 (2)' }))
+
+  // Open two-step confirmation manifest
+  await view.press({ text: '一键回收 (2)' })
+  assert.ok(view.find({ text: '确认批量回收 2 个可回收工作区' }))
+  assert.ok(view.find({ label: /同步删除本地分支/ }))
+
+  // Cancel closes confirmation manifest
+  await view.press({ text: '取消' })
+  assert.equal(view.find({ text: '确认批量回收 2 个可回收工作区' }), null)
+
+  // Verify streaming progress events drive deterministic progress bar, per-card badges, and global lock
+  const ev1: BatchDeleteProgressEvent = {
+    batchId: 'b1',
+    environment: 'local',
+    phase: 'item_deleting',
+    total: 2,
+    completed: 0,
+    succeeded: 0,
+    failed: 0,
+    freedBytes: 0,
+    freedHasUnknown: false,
+    currentWorktreeId: 'r1',
+    currentDisplayName: 'elephantfish',
+    itemStatuses: { r1: 'deleting', r2: 'queued' },
+    itemErrors: {}
+  }
+  await view.post('hygiene.batchDeleteProgress', ev1)
+  assert.ok(view.find({ text: /正在回收 1\/2 · elephantfish/ }))
+  assert.ok(view.find({ text: '回收中…' }))
+  assert.ok(view.find({ text: '排队中' }))
+  assert.equal(view.find({ text: '可回收 3' })?.disabled, true)
+
+  const ev2: BatchDeleteProgressEvent = {
+    batchId: 'b1',
+    environment: 'local',
+    phase: 'item_failed',
+    total: 2,
+    completed: 2,
+    succeeded: 1,
+    failed: 1,
+    freedBytes: 2 * 1024 * 1024 * 1024,
+    freedHasUnknown: false,
+    currentWorktreeId: 'r2',
+    currentDisplayName: 'silverfox',
+    itemStatuses: { r1: 'deleted', r2: 'failed' },
+    itemErrors: { r2: '工作区存在 1 项未提交改动（Dirty），已移出批量回收保护范围' }
+  }
+  await view.post('hygiene.batchDeleteProgress', ev2)
+  assert.ok(view.find({ text: '已回收 ✓' }))
+  assert.ok(view.find({ text: '失败 ✕' }))
+
+  await view.post('hygiene.batchDeleteProgress', {
+    ...ev2,
+    phase: 'completed',
+    currentWorktreeId: null,
+    currentDisplayName: null
+  })
+  assert.equal(view.find({ text: '可回收 3' })?.disabled, false)
+
+  // Re-open and confirm batch delete RPC
+  await view.press({ text: '一键回收 (2)' })
+  await view.press({ text: '确认批量回收 (2)' })
+  assert.equal(capturedDeleteBranch, true)
+
+  // Push refreshed snapshot (r1 removed, r2 & r3 retained)
+  await view.post('hygiene.snapshotUpdated', {
+    ...initialSnap,
+    scanId: 11,
+    counts: { ...initialSnap.counts, total: 2, reclaimable: 2 },
+    worktrees: [wtOld2, wtFresh]
+  })
+
+  // Result summary lists failed item reason & keeps failed item visible in list
+  assert.ok(view.find({ text: /回收完成：成功 1 项，失败 1 项，已释放 2\.0 GB/ }))
+  assert.ok(view.find({ text: /✕ silverfox：工作区存在 1 项未提交改动/ }))
+  assert.ok(view.find({ text: '可回收 2' }))
+
+  // Dismiss result summary
+  await view.press({ text: '关闭汇总' })
+  assert.equal(view.find({ text: /回收完成：成功 1 项，失败 1 项，已释放 2\.0 GB/ }), null)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])

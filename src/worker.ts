@@ -148,6 +148,22 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   track(
+    orca.panels.handle('hygiene.batchDeleteWorktrees', async (input) => {
+      const result = await service.batchDeleteWorktrees(input, (event) => {
+        orca.panels.post('hygiene.batchDeleteProgress', event)
+      })
+      if (result.succeeded > 0) {
+        const refreshed = await service.scanFast({
+          forceRefresh: false,
+          environment: 'local'
+        })
+        orca.panels.post('hygiene.snapshotUpdated', refreshed)
+      }
+      return result
+    })
+  )
+
+  track(
     orca.panels.handle('hygiene.openFolder', async (input) => {
       return service.openFolder(input.path)
     })

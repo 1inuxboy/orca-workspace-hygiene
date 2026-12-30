@@ -26,8 +26,10 @@ import {
   computeCounts,
   computeIdleDays,
   deriveRepoName,
+  evaluateBatchDeleteGuard,
   evaluateDeleteGuard,
   evaluateOccupancy,
+  formatFreedSpaceSummary,
   normalizeEnvironment,
   normalizeFsPath,
   parseGitPorcelain,
@@ -36,6 +38,11 @@ import {
 } from './domain.ts'
 import type {
   AppDataDirEntry,
+  BatchDeleteItemResult,
+  BatchDeleteItemStatus,
+  BatchDeleteProgressEvent,
+  BatchDeleteWorktreesInput,
+  BatchDeleteWorktreesResult,
   CleanCacheResult,
   DeleteWorktreeInput,
   DeleteWorktreeResult,
@@ -905,6 +912,265 @@ export class HygieneService {
       path: input.path,
       patchPath,
       branchDeleted,
+      detail
+    }
+  }
+
+  async batchDeleteWorktrees(
+    input: BatchDeleteWorktreesInput,
+    onProgress?: (event: BatchDeleteProgressEvent) => void
+  ): Promise<BatchDeleteWorktreesResult> {
+    const environment = normalizeEnvironment(input.environment)
+    if (environment !== 'local') {
+      const err = new Error('远端环境不支持批量一键回收，请逐项核验后删除') as Error & {
+        code?: string
+      }
+      err.code = 'not_permitted'
+      throw err
+    }
+
+    const rawTargets = Array.isArray(input.targets) ? input.targets : []
+    const seen = new Set<string>()
+    const targets = rawTargets.filter((t) => {
+      if (!t || !t.worktreeId || !t.path || seen.has(t.worktreeId)) return false
+      seen.add(t.worktreeId)
+      return true
+    })
+    if (targets.length === 0) {
+      const err = new Error('批量回收清单为空') as Error & { code?: string }
+      err.code = 'invalid_params'
+      throw err
+    }
+
+    const batchId =
+      typeof input.batchId === 'string' && input.batchId.trim()
+        ? input.batchId.trim()
+        : `batch-${this.now()}-${Math.random().toString(36).slice(2, 7)}`
+    const deleteBranch = input.deleteBranch ?? true
+
+    const itemStatuses: Record<string, BatchDeleteItemStatus> = {}
+    const itemErrors: Record<string, string> = {}
+    for (const target of targets) {
+      itemStatuses[target.worktreeId] = 'queued'
+    }
+
+    let completed = 0
+    let succeeded = 0
+    let failed = 0
+    let freedBytes = 0
+    let freedUnknownCount = 0
+    const results: BatchDeleteItemResult[] = []
+
+    const emit = (
+      phase: BatchDeleteProgressEvent['phase'],
+      currentWorktreeId: string | null,
+      currentDisplayName: string | null,
+      finalResults?: BatchDeleteItemResult[]
+    ): void => {
+      onProgress?.({
+        batchId,
+        environment: 'local',
+        phase,
+        total: targets.length,
+        completed,
+        succeeded,
+        failed,
+        freedBytes,
+        freedHasUnknown: freedUnknownCount > 0,
+        currentWorktreeId,
+        currentDisplayName,
+        itemStatuses: { ...itemStatuses },
+        itemErrors: { ...itemErrors },
+        results: finalResults
+      })
+    }
+
+    emit('started', null, null)
+
+    const [listRes, psRes] = await Promise.all([
+      this.runner.runOrcaJson<{ worktrees?: RawListWorktree[] }>(
+        ['worktree', 'list', '--json'],
+        12_000
+      ),
+      this.runner.runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
+        ['worktree', 'ps', '--since', '30d', '--json'],
+        12_000
+      )
+    ])
+
+    let cacheDirty = false
+
+    for (const target of targets) {
+      const targetList = (listRes.worktrees ?? []).find(
+        (w) =>
+          w.id === target.worktreeId || normalizeFsPath(w.path) === normalizeFsPath(target.path)
+      )
+      const targetPs = (psRes.worktrees ?? []).find(
+        (p) =>
+          p.worktreeId === target.worktreeId ||
+          (p.path ? normalizeFsPath(p.path) === normalizeFsPath(target.path) : false)
+      )
+      const cachedWt = this.lastWorktrees.find(
+        (w) =>
+          w.environment === 'local' &&
+          (w.id === target.worktreeId || normalizeFsPath(w.path) === normalizeFsPath(target.path))
+      )
+      const displayName =
+        target.displayName ||
+        targetList?.displayName ||
+        cachedWt?.displayName ||
+        path.basename(target.path)
+      const livePath = targetList?.path || target.path
+      const knownSize =
+        cachedWt?.sizeBytes ??
+        this.diskCache[normalizeCacheKey(livePath)]?.sizeBytes ??
+        target.sizeBytes ??
+        null
+
+      itemStatuses[target.worktreeId] = 'deleting'
+      emit('item_deleting', target.worktreeId, displayName)
+
+      const isMainWorktree = Boolean(targetList?.isMainWorktree) || Boolean(cachedWt?.isMainWorktree)
+      const preliminaryOccupancy = evaluateOccupancy(targetPs, 0)
+
+      let dirtyCount: number | null = null
+      let aheadCount: number | null = null
+      if (targetList && !isMainWorktree && !preliminaryOccupancy.isWorking) {
+        const branch = stripRefsHeads(targetList.branch)
+        const gitInfo = await this.inspectGitWorktree(livePath, branch)
+        dirtyCount = gitInfo.dirtyCount
+        aheadCount = gitInfo.aheadCount
+      }
+
+      const guard = evaluateBatchDeleteGuard({
+        environment,
+        existsInLiveList: Boolean(targetList),
+        isMainWorktree,
+        isWorking: preliminaryOccupancy.isWorking,
+        dirtyCount,
+        aheadCount
+      })
+
+      if (!guard.allowed) {
+        const reason = guard.reason || '安全护栏拦截，未执行删除'
+        itemStatuses[target.worktreeId] = 'failed'
+        itemErrors[target.worktreeId] = reason
+        failed += 1
+        completed += 1
+        results.push({
+          worktreeId: target.worktreeId,
+          path: livePath,
+          displayName,
+          status: 'failed',
+          sizeBytes: knownSize,
+          branchDeleted: null,
+          detail: reason,
+          error: reason
+        })
+        await this.appendLog({
+          action: 'batch_delete_worktree',
+          target: livePath,
+          ok: false,
+          detail: `[batch] 护栏拦截 ${displayName}：${reason}`
+        })
+        emit('item_failed', target.worktreeId, displayName)
+        continue
+      }
+
+      const rmArgs = ['worktree', 'rm', '--worktree', `id:${target.worktreeId}`, '--json']
+      if (deleteBranch) {
+        rmArgs.push('--delete-branch')
+      }
+
+      try {
+        const rmRes = await this.runner.runOrcaJson<{ branchDeleted?: boolean }>(rmArgs, 20_000)
+        const branchDeleted =
+          typeof rmRes?.branchDeleted === 'boolean' ? rmRes.branchDeleted : null
+
+        delete this.diskCache[normalizeCacheKey(livePath)]
+        cacheDirty = true
+
+        if (typeof knownSize === 'number' && Number.isFinite(knownSize)) {
+          freedBytes += knownSize
+        } else {
+          freedUnknownCount += 1
+        }
+
+        const detailParts = [`[batch] 已回收 ${displayName}`]
+        if (deleteBranch) {
+          detailParts.push(
+            branchDeleted === true ? '分支已安全删除' : '分支已保留（未合并或受保护）'
+          )
+        }
+        const detail = detailParts.join('；')
+
+        itemStatuses[target.worktreeId] = 'deleted'
+        succeeded += 1
+        completed += 1
+        results.push({
+          worktreeId: target.worktreeId,
+          path: livePath,
+          displayName,
+          status: 'deleted',
+          sizeBytes: knownSize,
+          branchDeleted,
+          detail,
+          error: null
+        })
+        await this.appendLog({
+          action: 'batch_delete_worktree',
+          target: livePath,
+          ok: true,
+          detail
+        })
+        emit('item_deleted', target.worktreeId, displayName)
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err)
+        itemStatuses[target.worktreeId] = 'failed'
+        itemErrors[target.worktreeId] = errMsg
+        failed += 1
+        completed += 1
+        results.push({
+          worktreeId: target.worktreeId,
+          path: livePath,
+          displayName,
+          status: 'failed',
+          sizeBytes: knownSize,
+          branchDeleted: null,
+          detail: `删除失败：${errMsg}`,
+          error: errMsg
+        })
+        await this.appendLog({
+          action: 'batch_delete_worktree',
+          target: livePath,
+          ok: false,
+          detail: `[batch] 回收失败 ${displayName}：${errMsg}`
+        })
+        emit('item_failed', target.worktreeId, displayName)
+      }
+    }
+
+    if (cacheDirty) {
+      await this.persistCache()
+    }
+
+    const freedText = formatFreedSpaceSummary(freedBytes, freedUnknownCount)
+    const detail =
+      failed === 0
+        ? `回收完成：成功 ${succeeded} 项，释放 ${freedText}`
+        : `回收完成：成功 ${succeeded} 项，失败 ${failed} 项，已释放 ${freedText}`
+
+    emit('completed', null, null, results)
+
+    return {
+      batchId,
+      ok: failed === 0,
+      total: targets.length,
+      succeeded,
+      failed,
+      freedBytes,
+      freedHasUnknown: freedUnknownCount > 0,
+      results,
       detail
     }
   }

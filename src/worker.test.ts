@@ -14,14 +14,21 @@ import {
   buildEnvironmentArgs,
   classifyWorktreeBucket,
   computeCounts,
+  computeSmartBatchPreselection,
   evaluateOccupancy,
   formatBytes,
   parseGitPorcelain,
   parseHostListEnvironments,
-  sortWorktrees
+  sortWorktrees,
+  summarizeBatchSelection
 } from './domain.ts'
 import { HygieneService, STORAGE_KEY_OP_LOGS } from './hygiene-service.ts'
-import { COMMAND_OPEN_HYGIENE, PANEL_ID, type WorktreeItem } from './protocol.ts'
+import {
+  type BatchDeleteProgressEvent,
+  COMMAND_OPEN_HYGIENE,
+  PANEL_ID,
+  type WorktreeItem
+} from './protocol.ts'
 import * as main from './worker.ts'
 
 function createMemoryStore() {
@@ -691,6 +698,294 @@ test('workspaceHygiene.open reports not_found when plugin key is missing from pl
       assert.equal(worker.logs.length, 1)
       assert.match(worker.logs[0], /plugin key not found/)
       assert.deepEqual(worker.refusals, [])
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    main.setWorkerTestDeps(undefined)
+  }
+})
+
+test('smart batch preselection skips fresh (0-day) items and honest size summary reports unknown entries', () => {
+  const mkReclaimable = (
+    id: string,
+    idleDays: number,
+    sizeBytes: number | null,
+    extra?: Partial<WorktreeItem>
+  ): WorktreeItem => ({
+    id,
+    environment: 'local',
+    isRemote: false,
+    repoName: 'demo',
+    displayName: id,
+    path: `C:/ws/demo/${id}`,
+    branch: `feat/${id}`,
+    isMainWorktree: false,
+    isArchived: false,
+    bucket: 'reclaimable',
+    dirtyCount: 0,
+    stagedCount: 0,
+    unstagedCount: 0,
+    untrackedCount: 0,
+    aheadCount: 0,
+    baseRef: 'origin/main',
+    idleDays,
+    lastActivityAt: 1_798_000_000_000,
+    sizeBytes,
+    sizeCached: sizeBytes !== null,
+    occupancy: {
+      status: 'inactive',
+      isWorking: false,
+      liveTerminalCount: 0,
+      activeSessionCount: 0,
+      totalSessionCount: 0,
+      sessions: [],
+      conflict: false,
+      conflictReason: null
+    },
+    canDelete: true,
+    deleteBlockedReason: null,
+    ...extra
+  })
+
+  const items: WorktreeItem[] = [
+    mkReclaimable('old-1', 5, 2 * 1024 * 1024 * 1024),
+    mkReclaimable('old-2', 1, 512 * 1024 * 1024),
+    mkReclaimable('old-unknown', 3, null),
+    mkReclaimable('fresh-today', 0, 1024 * 1024 * 1024),
+    mkReclaimable('main-root', 10, 900 * 1024 * 1024, { isMainWorktree: true, canDelete: false }),
+    mkReclaimable('remote-1', 10, null, { isRemote: true, environment: 'dev-1', bucket: 'remote' })
+  ]
+
+  const pre = computeSmartBatchPreselection(items)
+  assert.deepEqual(pre.selectedIds, ['old-1', 'old-2', 'old-unknown'])
+  assert.deepEqual(pre.freshIds, ['fresh-today'])
+  assert.equal(pre.skippedFreshCount, 1)
+  assert.deepEqual(pre.eligibleIds, ['old-1', 'old-2', 'old-unknown', 'fresh-today'])
+
+  const mixedSummary = summarizeBatchSelection(items, new Set(pre.selectedIds))
+  assert.equal(mixedSummary.selectedCount, 3)
+  assert.equal(mixedSummary.unknownCount, 1)
+  assert.match(mixedSummary.formattedTotal, /2\.5 GB（另有 1 项未知）/)
+
+  const unknownOnly = summarizeBatchSelection(items, new Set(['old-unknown']))
+  assert.equal(unknownOnly.formattedTotal, '含 1 项未知体积')
+
+  const knownOnly = summarizeBatchSelection(items, new Set(['old-1', 'fresh-today']))
+  assert.equal(knownOnly.unknownCount, 0)
+  assert.equal(knownOnly.formattedTotal, '3.0 GB')
+
+  const empty = summarizeBatchSelection(items, new Set())
+  assert.equal(empty.selectedCount, 0)
+  assert.equal(empty.formattedTotal, '0 B')
+})
+
+test('HygieneService.batchDeleteWorktrees streams per-item progress, enforces worker guardrails, and preserves failed items', async () => {
+  const store = createMemoryStore()
+  const rmCalls: string[][] = []
+  const events: BatchDeleteProgressEvent[] = []
+
+  const mockRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return {
+          worktrees: [
+            {
+              id: 'wt-safe-1',
+              projectId: 'p1',
+              displayName: 'alpha',
+              path: 'C:/ws/repo/alpha',
+              branch: 'refs/heads/feat/alpha',
+              isMainWorktree: false
+            },
+            {
+              id: 'wt-main',
+              projectId: 'p1',
+              displayName: 'main',
+              path: 'E:/repo',
+              branch: 'refs/heads/main',
+              isMainWorktree: true
+            },
+            {
+              id: 'wt-working',
+              projectId: 'p1',
+              displayName: 'busy-agent',
+              path: 'C:/ws/repo/busy-agent',
+              branch: 'refs/heads/feat/busy',
+              isMainWorktree: false
+            },
+            {
+              id: 'wt-now-dirty',
+              projectId: 'p1',
+              displayName: 'turned-dirty',
+              path: 'C:/ws/repo/turned-dirty',
+              branch: 'refs/heads/feat/dirty',
+              isMainWorktree: false
+            },
+            {
+              id: 'wt-safe-2',
+              projectId: 'p1',
+              displayName: 'beta',
+              path: 'C:/ws/repo/beta',
+              branch: 'refs/heads/feat/beta',
+              isMainWorktree: false
+            }
+          ]
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return {
+          worktrees: [
+            {
+              worktreeId: 'wt-working',
+              path: 'C:/ws/repo/busy-agent',
+              status: 'working',
+              agents: [{ name: 'Codex', state: 'running' }]
+            }
+          ]
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'rm') {
+        rmCalls.push([...args])
+        return { branchDeleted: true } as T
+      }
+      throw new Error(`Unexpected orca args: ${args.join(' ')}`)
+    },
+    async runGit(cwd: string, args: readonly string[]): Promise<CommandResult> {
+      if (args[0] === 'status') {
+        if (cwd.includes('turned-dirty')) {
+          return { stdout: '## feat/dirty...origin/main\n M src/app.ts\n', stderr: '', exitCode: 0 }
+        }
+        return { stdout: '## feat/clean...origin/main\n', stderr: '', exitCode: 0 }
+      }
+      return { stdout: '0\n', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+
+  const service = new HygieneService({
+    runner: mockRunner,
+    storage: store,
+    now: () => 1_798_600_000_000
+  })
+
+  await assert.rejects(
+    () =>
+      service.batchDeleteWorktrees({
+        environment: 'remote-dev',
+        targets: [{ worktreeId: 'wt-safe-1', path: '/remote/alpha' }]
+      }),
+    /远端环境不支持批量一键回收/
+  )
+
+  const res = await service.batchDeleteWorktrees(
+    {
+      batchId: 'batch-test-1',
+      environment: 'local',
+      deleteBranch: true,
+      targets: [
+        { worktreeId: 'wt-safe-1', path: 'C:/ws/repo/alpha', displayName: 'alpha', sizeBytes: 1024 * 1024 * 500 },
+        { worktreeId: 'wt-main', path: 'E:/repo', displayName: 'main', sizeBytes: 1024 * 1024 * 200 },
+        { worktreeId: 'wt-working', path: 'C:/ws/repo/busy-agent', displayName: 'busy-agent', sizeBytes: 1024 * 1024 * 100 },
+        { worktreeId: 'wt-now-dirty', path: 'C:/ws/repo/turned-dirty', displayName: 'turned-dirty', sizeBytes: 1024 * 1024 * 100 },
+        { worktreeId: 'wt-safe-2', path: 'C:/ws/repo/beta', displayName: 'beta', sizeBytes: null }
+      ]
+    },
+    (ev) => events.push(ev)
+  )
+
+  assert.equal(res.ok, false)
+  assert.equal(res.total, 5)
+  assert.equal(res.succeeded, 2)
+  assert.equal(res.failed, 3)
+  assert.equal(res.freedBytes, 1024 * 1024 * 500)
+  assert.equal(res.freedHasUnknown, true)
+
+  assert.equal(rmCalls.length, 2)
+  assert.ok(rmCalls[0].includes('id:wt-safe-1'))
+  assert.ok(rmCalls[0].includes('--delete-branch'))
+  assert.ok(rmCalls[1].includes('id:wt-safe-2'))
+
+  assert.deepEqual(
+    events.map((e) => `${e.phase}:${e.currentWorktreeId ?? 'none'}`),
+    [
+      'started:none',
+      'item_deleting:wt-safe-1',
+      'item_deleted:wt-safe-1',
+      'item_deleting:wt-main',
+      'item_failed:wt-main',
+      'item_deleting:wt-working',
+      'item_failed:wt-working',
+      'item_deleting:wt-now-dirty',
+      'item_failed:wt-now-dirty',
+      'item_deleting:wt-safe-2',
+      'item_deleted:wt-safe-2',
+      'completed:none'
+    ]
+  )
+
+  const byId = new Map(res.results.map((r) => [r.worktreeId, r]))
+  assert.match(byId.get('wt-main')?.error ?? '', /主仓 Root 受保护/)
+  assert.match(byId.get('wt-working')?.error ?? '', /活跃占用状态/)
+  assert.match(byId.get('wt-now-dirty')?.error ?? '', /未提交改动/)
+})
+
+test('worker entrypoint streams hygiene.batchDeleteProgress and pushes hygiene.snapshotUpdated', async () => {
+  let remaining = [
+    {
+      id: 'wt-1',
+      projectId: 'p1',
+      displayName: 'clean-1',
+      path: 'C:/ws/repo/clean-1',
+      branch: 'refs/heads/feat/clean-1',
+      isMainWorktree: false,
+      lastActivityAt: 1_798_000_000_000
+    }
+  ]
+
+  const mockRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'host' && args[1] === 'list') {
+        return { hosts: [] } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return { worktrees: remaining } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return { worktrees: [] } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'rm') {
+        remaining = []
+        return { branchDeleted: true } as T
+      }
+      throw new Error(`Unexpected orca args: ${args.join(' ')}`)
+    },
+    async runGit(): Promise<CommandResult> {
+      return { stdout: '## feat/clean-1...origin/main\n', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+
+  main.setWorkerTestDeps({ runner: mockRunner, isCheckMode: true })
+  try {
+    const worker = await mountWorker(main, { host: mockHost() })
+    try {
+      const res = await worker.request('hygiene.batchDeleteWorktrees', {
+        environment: 'local',
+        deleteBranch: true,
+        targets: [{ worktreeId: 'wt-1', path: 'C:/ws/repo/clean-1', displayName: 'clean-1', sizeBytes: 1024 }]
+      })
+      assert.equal(res.ok, true)
+      assert.equal(res.succeeded, 1)
+
+      const progressEvents = worker.posts.filter((m) => m.event === 'hygiene.batchDeleteProgress')
+      assert.ok(progressEvents.length >= 4)
+      const snapEvents = worker.posts.filter((m) => m.event === 'hygiene.snapshotUpdated')
+      assert.equal(snapEvents.length, 1)
     } finally {
       await worker.deactivate()
     }

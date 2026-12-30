@@ -16,6 +16,7 @@ import {
   Input,
   KeyValue,
   plugin,
+  Progress,
   read,
   Row,
   Select,
@@ -31,9 +32,20 @@ import {
   type PanelContext,
   type Tone
 } from 'orca'
-import { formatBytes, formatClockTime, sortWorktrees } from './domain.ts'
+import {
+  computeSmartBatchPreselection,
+  formatBytes,
+  formatClockTime,
+  formatFreedSpaceSummary,
+  isBatchReclaimEligible,
+  sortWorktrees,
+  summarizeBatchSelection
+} from './domain.ts'
 import type {
   AppDataDirEntry,
+  BatchDeleteItemStatus,
+  BatchDeleteProgressEvent,
+  BatchDeleteWorktreesResult,
   DirtyDetail,
   EnvironmentOption,
   HygieneSnapshot,
@@ -83,8 +95,186 @@ const pendingCacheClean = atom<string | null>(null)
 const busyTargetId = atom<string | null>(null)
 const notice = atom<BannerNotice | null>(null)
 
+// Batch safe reclaim state (local + reclaimable bucket only).
+const batchSelectedIds = atom<Record<string, boolean>>({})
+const batchSelectionInitialized = atom<boolean>(false)
+const batchConfirmOpen = atom<boolean>(false)
+const batchDeleteBranch = atom<boolean>(true)
+const batchRunning = atom<boolean>(false)
+const batchProgress = atom<BatchDeleteProgressEvent | null>(null)
+const batchResult = atom<BatchDeleteWorktreesResult | null>(null)
+const batchItemStatuses = atom<Record<string, BatchDeleteItemStatus>>({})
+const batchItemErrors = atom<Record<string, string>>({})
+
 // Monotonic request generation guard: stale async responses never overwrite newer state.
 let scanRequestSeq = 0
+
+function resetBatchState(options?: { keepResult?: boolean }): void {
+  set(batchSelectedIds, {})
+  set(batchSelectionInitialized, false)
+  set(batchConfirmOpen, false)
+  set(batchProgress, null)
+  set(batchItemStatuses, {})
+  set(batchItemErrors, {})
+  if (!options?.keepResult) {
+    set(batchResult, null)
+  }
+}
+
+function initializeBatchPreselection(items: readonly WorktreeItem[]): void {
+  const pre = computeSmartBatchPreselection(items)
+  const next: Record<string, boolean> = {}
+  for (const id of pre.selectedIds) {
+    next[id] = true
+  }
+  set(batchSelectedIds, next)
+  set(batchSelectionInitialized, true)
+}
+
+function pruneBatchSelection(items: readonly WorktreeItem[]): void {
+  const eligibleSet = new Set(items.filter(isBatchReclaimEligible).map((w) => w.id))
+  const current = read(batchSelectedIds)
+  let changed = false
+  const next: Record<string, boolean> = {}
+  for (const [id, selected] of Object.entries(current)) {
+    if (selected && eligibleSet.has(id)) {
+      next[id] = true
+    } else if (selected) {
+      changed = true
+    }
+  }
+  if (changed) {
+    set(batchSelectedIds, next)
+  }
+}
+
+function selectBucket(nextBucket: BucketFilter): void {
+  if (read(batchRunning)) return
+  set(bucketFilter, nextBucket)
+  set(pendingDelete, null)
+  if (nextBucket === 'reclaimable') {
+    set(batchConfirmOpen, false)
+    const data = read(snapshot)
+    if (data && !data.isRemote) {
+      initializeBatchPreselection(data.worktrees)
+    } else {
+      set(batchSelectionInitialized, false)
+      set(batchSelectedIds, {})
+    }
+  } else {
+    resetBatchState()
+  }
+}
+
+function toggleBatchItem(wtId: string, checked: boolean): void {
+  if (read(batchRunning)) return
+  const next = { ...read(batchSelectedIds) }
+  if (checked) {
+    next[wtId] = true
+  } else {
+    delete next[wtId]
+  }
+  set(batchSelectedIds, next)
+  set(batchSelectionInitialized, true)
+  if (Object.keys(next).length === 0) {
+    set(batchConfirmOpen, false)
+  }
+}
+
+function selectAllBatchItems(eligibleItems: readonly WorktreeItem[]): void {
+  if (read(batchRunning)) return
+  const next: Record<string, boolean> = {}
+  for (const wt of eligibleItems) {
+    next[wt.id] = true
+  }
+  set(batchSelectedIds, next)
+  set(batchSelectionInitialized, true)
+}
+
+function selectIdleBatchItems(eligibleItems: readonly WorktreeItem[]): void {
+  if (read(batchRunning)) return
+  initializeBatchPreselection(eligibleItems)
+}
+
+function clearBatchSelection(): void {
+  if (read(batchRunning)) return
+  set(batchSelectedIds, {})
+  set(batchSelectionInitialized, true)
+  set(batchConfirmOpen, false)
+}
+
+async function executeBatchDelete(targets: readonly WorktreeItem[]): Promise<void> {
+  if (read(batchRunning) || read(busyTargetId) !== null || targets.length === 0) return
+  const data = read(snapshot)
+  if (!data || data.isRemote) return
+
+  const initialStatuses: Record<string, BatchDeleteItemStatus> = {}
+  for (const wt of targets) {
+    initialStatuses[wt.id] = 'queued'
+  }
+
+  set(batchRunning, true)
+  set(batchConfirmOpen, false)
+  set(batchResult, null)
+  set(pendingDelete, null)
+  set(batchItemStatuses, initialStatuses)
+  set(batchItemErrors, {})
+  set(batchProgress, {
+    batchId: 'pending',
+    environment: 'local',
+    phase: 'started',
+    total: targets.length,
+    completed: 0,
+    succeeded: 0,
+    failed: 0,
+    freedBytes: 0,
+    freedHasUnknown: false,
+    currentWorktreeId: targets[0]?.id ?? null,
+    currentDisplayName: targets[0]?.displayName ?? null,
+    itemStatuses: initialStatuses,
+    itemErrors: {}
+  })
+
+  try {
+    const res = await plugin.request('hygiene.batchDeleteWorktrees', {
+      environment: 'local',
+      deleteBranch: read(batchDeleteBranch),
+      targets: targets.map((wt) => ({
+        worktreeId: wt.id,
+        path: wt.path,
+        displayName: wt.displayName,
+        sizeBytes: wt.sizeBytes
+      }))
+    })
+
+    const nextSelected: Record<string, boolean> = {}
+    const finalStatuses: Record<string, BatchDeleteItemStatus> = {}
+    const finalErrors: Record<string, string> = {}
+    for (const item of res.results) {
+      if (item.status === 'failed') {
+        finalStatuses[item.worktreeId] = 'failed'
+        if (item.error) {
+          finalErrors[item.worktreeId] = item.error
+        }
+        nextSelected[item.worktreeId] = true
+      }
+    }
+
+    set(batchItemStatuses, finalStatuses)
+    set(batchItemErrors, finalErrors)
+    set(batchSelectedIds, nextSelected)
+    set(batchResult, res)
+  } catch (err) {
+    set(notice, {
+      tone: 'danger',
+      title: '批量回收未能执行',
+      detail: err instanceof Error ? err.message : String(err)
+    })
+  } finally {
+    set(batchRunning, false)
+    set(batchProgress, null)
+  }
+}
 
 function bucketMeta(bucket: WorktreeBucket): { label: string; tone: Tone } {
   switch (bucket) {
@@ -132,6 +322,7 @@ async function runScan(
   showMainRoots?: boolean,
   envOverride?: string
 ): Promise<void> {
+  if (read(batchRunning)) return
   const mySeq = ++scanRequestSeq
   const targetEnv = envOverride ?? read(selectedEnvironment)
   const prevSnap = read(snapshot)
@@ -153,6 +344,13 @@ async function runScan(
       set(knownEnvironments, res.environments)
     }
     set(snapshot, res)
+    if (!res.isRemote && read(bucketFilter) === 'reclaimable') {
+      if (!read(batchSelectionInitialized)) {
+        initializeBatchPreselection(res.worktrees)
+      } else {
+        pruneBatchSelection(res.worktrees)
+      }
+    }
   } catch (err) {
     if (mySeq !== scanRequestSeq) return
     set(errorMsg, err instanceof Error ? err.message : String(err))
@@ -164,11 +362,13 @@ async function runScan(
 }
 
 function switchEnvironment(nextEnv: string): Promise<void> {
+  if (read(batchRunning)) return Promise.resolve()
   set(selectedEnvironment, nextEnv)
   set(bucketFilter, 'all')
   set(pendingDelete, null)
   set(pendingCacheClean, null)
   set(expandedDirtyIds, {})
+  resetBatchState()
   return runScan(false, undefined, nextEnv)
 }
 
@@ -274,8 +474,16 @@ async function confirmCleanCache(dirName: string): Promise<void> {
 
 export function setup(ctx: PanelContext): void {
   scanRequestSeq = 0
+  set(batchRunning, false)
+  resetBatchState()
   ctx.subscriptions.push(
     plugin.on('hygiene.sizesUpdated', (payload) => applySizesUpdate(payload)),
+    plugin.on('hygiene.batchDeleteProgress', (event) => {
+      set(batchRunning, event.phase !== 'completed')
+      set(batchProgress, event.phase === 'completed' ? null : event)
+      set(batchItemStatuses, event.itemStatuses)
+      set(batchItemErrors, event.itemErrors)
+    }),
     plugin.on('hygiene.snapshotUpdated', (next) => {
       if (next.environment !== read(selectedEnvironment)) {
         return
@@ -293,6 +501,9 @@ export function setup(ctx: PanelContext): void {
         set(knownEnvironments, next.environments)
       }
       set(snapshot, next)
+      if (!next.isRemote && read(bucketFilter) === 'reclaimable') {
+        pruneBatchSelection(next.worktrees)
+      }
     })
   )
   void runScan(false)
@@ -303,6 +514,7 @@ function BucketChip(props: {
   count: number
   selected: boolean
   tone?: Tone
+  disabled?: boolean
   onPress: () => void
 }) {
   return (
@@ -310,6 +522,7 @@ function BucketChip(props: {
       size="xs"
       variant={props.selected ? 'solid' : 'ghost'}
       tone={props.selected ? 'accent' : (props.tone ?? 'neutral')}
+      disabled={props.disabled}
       onPress={props.onPress}
     >
       {`${props.label} ${props.count}`}
@@ -317,8 +530,12 @@ function BucketChip(props: {
   )
 }
 
-function WorktreeCard(props: { wt: WorktreeItem; scanningSizes: boolean }) {
-  const { wt, scanningSizes } = props
+function WorktreeCard(props: {
+  wt: WorktreeItem
+  scanningSizes: boolean
+  batchSelectable?: boolean
+}) {
+  const { wt, scanningSizes, batchSelectable } = props
   const meta = bucketMeta(wt.bucket)
   const isExpanded = Boolean(read(expandedDirtyIds)[wt.id])
   const isDirtyLoading = Boolean(read(dirtyLoadingIds)[wt.id])
@@ -327,8 +544,12 @@ function WorktreeCard(props: { wt: WorktreeItem; scanningSizes: boolean }) {
   const currentPending = read(pendingDelete)
   const isConfirming = currentPending?.worktreeId === wt.id
   const busyId = read(busyTargetId)
+  const isBatchBusy = read(batchRunning)
   const isThisBusy = busyId === wt.id
-  const isAnyBusy = busyId !== null
+  const isAnyBusy = busyId !== null || isBatchBusy
+  const isSelected = Boolean(batchSelectable && read(batchSelectedIds)[wt.id])
+  const itemBatchStatus = read(batchItemStatuses)[wt.id]
+  const itemBatchError = read(batchItemErrors)[wt.id]
 
   const sizeLabel = wt.isRemote
     ? '体积 —'
@@ -338,29 +559,81 @@ function WorktreeCard(props: { wt: WorktreeItem; scanningSizes: boolean }) {
   const dirtyCount = wt.dirtyCount
   const aheadCount = wt.aheadCount
 
+  const cardBorder: boolean | Tone =
+    itemBatchStatus === 'deleting'
+      ? 'accent'
+      : itemBatchStatus === 'deleted'
+        ? 'success'
+        : itemBatchStatus === 'failed' || wt.occupancy.conflict
+          ? 'danger'
+          : isSelected
+            ? 'accent'
+            : true
+
+  const cardBackground: 'card' | Tone =
+    itemBatchStatus === 'deleting'
+      ? 'accent'
+      : itemBatchStatus === 'deleted'
+        ? 'success'
+        : itemBatchStatus === 'failed'
+          ? 'danger'
+          : isSelected
+            ? 'accent'
+            : 'card'
+
   return (
     <Box
       key={wt.id}
-      border={wt.occupancy.conflict ? 'danger' : true}
+      border={cardBorder}
       padding="sm"
       radius="md"
-      background="card"
+      background={cardBackground}
       gap="xs"
     >
       <Row justify="between" align="center" gap="xs">
         <Box grow minWidth={0}>
-          <Text weight="semibold" size="sm" truncate>
-            {`${wt.repoName} / ${wt.displayName}`}
-          </Text>
+          {batchSelectable ? (
+            <Checkbox
+              label={`${wt.repoName} / ${wt.displayName}`}
+              checked={isSelected}
+              disabled={isAnyBusy}
+              onChange={(checked) => toggleBatchItem(wt.id, checked)}
+            />
+          ) : (
+            <Text weight="semibold" size="sm" truncate>
+              {`${wt.repoName} / ${wt.displayName}`}
+            </Text>
+          )}
         </Box>
         <Box shrink={false}>
           <Row gap="xs" align="center">
-            {wt.isMainWorktree ? <Badge tone="neutral">主仓 Root</Badge> : null}
-            {!wt.isMainWorktree ? <Badge tone={meta.tone}>{meta.label}</Badge> : null}
-            {wt.occupancy.conflict ? <Badge tone="danger">冲突预警</Badge> : null}
+            {itemBatchStatus === 'queued' ? (
+              <Badge tone="neutral">排队中</Badge>
+            ) : itemBatchStatus === 'deleting' ? (
+              <>
+                <Spinner label="回收中" labelHidden />
+                <Badge tone="accent">回收中…</Badge>
+              </>
+            ) : itemBatchStatus === 'deleted' ? (
+              <Badge tone="success">已回收 ✓</Badge>
+            ) : itemBatchStatus === 'failed' ? (
+              <Badge tone="danger">失败 ✕</Badge>
+            ) : (
+              <>
+                {wt.isMainWorktree ? <Badge tone="neutral">主仓 Root</Badge> : null}
+                {!wt.isMainWorktree ? <Badge tone={meta.tone}>{meta.label}</Badge> : null}
+                {wt.occupancy.conflict ? <Badge tone="danger">冲突预警</Badge> : null}
+              </>
+            )}
           </Row>
         </Box>
       </Row>
+
+      {itemBatchStatus === 'failed' && itemBatchError ? (
+        <Text size="xs" tone="danger">
+          {`批量回收失败：${itemBatchError}`}
+        </Text>
+      ) : null}
 
       <Row gap="xs" wrap align="center">
         <Badge tone="neutral">{wt.branch}</Badge>
@@ -897,6 +1170,234 @@ function StorageTab(props: { data: HygieneSnapshot }) {
   )
 }
 
+function BatchReclaimBar(props: {
+  eligibleItems: readonly WorktreeItem[]
+  scanningSizes: boolean
+}) {
+  const { eligibleItems, scanningSizes } = props
+  const selectedMap = read(batchSelectedIds)
+  const confirmOpen = read(batchConfirmOpen)
+  const deleteBranch = read(batchDeleteBranch)
+  const isBatchBusy = read(batchRunning)
+  const isAnyBusy = read(busyTargetId) !== null || isBatchBusy
+  const progress = read(batchProgress)
+  const result = read(batchResult)
+
+  const selectedSet = new Set(
+    Object.entries(selectedMap)
+      .filter(([, checked]) => checked)
+      .map(([id]) => id)
+  )
+  const selectedItems = eligibleItems.filter((wt) => selectedSet.has(wt.id))
+  const preselection = computeSmartBatchPreselection(eligibleItems)
+  const summary = summarizeBatchSelection(eligibleItems, selectedSet)
+
+  const freshSet = new Set(preselection.freshIds)
+  let unselectedFreshCount = 0
+  let selectedFreshCount = 0
+  for (const id of freshSet) {
+    if (selectedSet.has(id)) selectedFreshCount += 1
+    else unselectedFreshCount += 1
+  }
+
+  const allSelected = eligibleItems.length > 0 && summary.selectedCount === eligibleItems.length
+
+  const summaryParts = [`已选 ${summary.selectedCount}/${eligibleItems.length} 项`]
+  if (unselectedFreshCount > 0) {
+    summaryParts.push(`已跳过 ${unselectedFreshCount} 个今日新建`)
+  } else if (selectedFreshCount > 0) {
+    summaryParts.push(`含 ${selectedFreshCount} 个今日新建`)
+  }
+  summaryParts.push(`预计释放 ${summary.formattedTotal}`)
+
+  const progressPercent =
+    progress && progress.total > 0 ? Math.round((progress.completed / progress.total) * 100) : 0
+  const progressFreedText = progress
+    ? formatFreedSpaceSummary(progress.freedBytes, progress.freedHasUnknown ? 1 : 0)
+    : '0 B'
+  const failedResults = result ? result.results.filter((r) => r.status === 'failed') : []
+
+  return (
+    <Stack gap="xs">
+      {isBatchBusy && progress ? (
+        <Box border="accent" background="accent" padding="sm" radius="md" gap="xs">
+          <Row justify="between" align="center" gap="xs">
+            <Row gap="xs" align="center">
+              <Spinner label="批量回收进行中" labelHidden />
+              <Text size="xs" weight="semibold">
+                {`正在回收 ${Math.min(progress.completed + 1, progress.total)}/${progress.total}${
+                  progress.currentDisplayName ? ` · ${progress.currentDisplayName}` : ''
+                } · 已释放 ${progressFreedText}`}
+              </Text>
+            </Row>
+            <Badge tone="accent">{`${progressPercent}%`}</Badge>
+          </Row>
+          <Progress label="批量回收进度" labelHidden value={progressPercent} />
+          <Text size="xs" muted>
+            {`已处理 ${progress.completed}/${progress.total}（成功 ${progress.succeeded} · 失败 ${progress.failed}）· 执行期间已锁定环境与分桶切换`}
+          </Text>
+        </Box>
+      ) : null}
+
+      {!isBatchBusy && result ? (
+        <Callout
+          tone={result.failed === 0 ? 'success' : result.succeeded > 0 ? 'warning' : 'danger'}
+          title={result.detail}
+        >
+          <Stack gap="xs">
+            {failedResults.length > 0 ? (
+              <Stack gap="xs">
+                <Text size="xs" muted>
+                  以下失败项已保留在列表中（未静默消失），可查看原因后逐项处理：
+                </Text>
+                {failedResults.map((item) => (
+                  <Text key={item.worktreeId} size="xs" tone="danger">
+                    {`✕ ${item.displayName}：${item.error || item.detail}`}
+                  </Text>
+                ))}
+              </Stack>
+            ) : null}
+            <Row justify="end">
+              <Button
+                size="xs"
+                variant="ghost"
+                onPress={() => {
+                  set(batchResult, null)
+                  set(batchItemStatuses, {})
+                  set(batchItemErrors, {})
+                }}
+              >
+                关闭汇总
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : null}
+
+      {!isBatchBusy && eligibleItems.length > 0 ? (
+        <Box
+          border={summary.selectedCount > 0 ? 'accent' : true}
+          background="card"
+          padding="sm"
+          radius="md"
+          gap="xs"
+        >
+          <Text size="xs" weight="medium">
+            {summaryParts.join(' · ')}
+          </Text>
+          <Row justify="between" align="center" wrap gap="xs">
+            <Row gap="xs" wrap align="center">
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={allSelected || isAnyBusy}
+                onPress={() => selectAllBatchItems(eligibleItems)}
+              >
+                {`全选 (${eligibleItems.length})`}
+              </Button>
+              {preselection.freshIds.length > 0 ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={isAnyBusy}
+                  onPress={() => selectIdleBatchItems(eligibleItems)}
+                >
+                  仅选闲置≥1天
+                </Button>
+              ) : null}
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={summary.selectedCount === 0 || isAnyBusy}
+                onPress={() => clearBatchSelection()}
+              >
+                清空
+              </Button>
+            </Row>
+
+            <Button
+              size="xs"
+              variant="solid"
+              tone="danger"
+              icon="delete"
+              disabled={summary.selectedCount === 0 || isAnyBusy}
+              onPress={() => set(batchConfirmOpen, !confirmOpen)}
+            >
+              {`一键回收 (${summary.selectedCount})`}
+            </Button>
+          </Row>
+        </Box>
+      ) : null}
+
+      {!isBatchBusy && confirmOpen && selectedItems.length > 0 ? (
+        <Box border="danger" background="danger" padding="sm" radius="md" gap="xs">
+          <Text size="xs" weight="semibold" tone="danger">
+            {`确认批量回收 ${selectedItems.length} 个可回收工作区`}
+          </Text>
+          <Text size="xs" muted>
+            {`Worker 端将在删除前逐项复核非主仓、非活跃且无脏改动。预计释放总空间：${summary.formattedTotal}`}
+          </Text>
+          <Box
+            maxHeight={160}
+            scroll="y"
+            padding="xs"
+            radius="sm"
+            background="card"
+            border={true}
+            gap="xs"
+          >
+            {selectedItems.map((wt) => (
+              <Row key={wt.id} justify="between" align="center" gap="xs">
+                <Box grow minWidth={0}>
+                  <Text size="xs" weight="medium" truncate>
+                    {`${wt.repoName} / ${wt.displayName}`}
+                  </Text>
+                </Box>
+                <Box shrink={false}>
+                  <Text size="xs" muted>
+                    {`${formatBytes(wt.sizeBytes, { scanning: scanningSizes })} · 闲置 ${wt.idleDays} 天`}
+                  </Text>
+                </Box>
+              </Row>
+            ))}
+          </Box>
+          <Switch
+            label="同步删除本地分支（仅当分支已安全合并时删除）"
+            checked={deleteBranch}
+            disabled={isAnyBusy}
+            onChange={(checked) => set(batchDeleteBranch, checked)}
+          />
+          <Row justify="between" align="center" wrap gap="xs">
+            <Text size="xs" muted>
+              可随时点击取消收起清单
+            </Text>
+            <Row gap="xs">
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={isAnyBusy}
+                onPress={() => set(batchConfirmOpen, false)}
+              >
+                取消
+              </Button>
+              <Button
+                size="xs"
+                variant="solid"
+                tone="danger"
+                icon="delete"
+                disabled={isAnyBusy}
+                onPress={() => void executeBatchDelete(selectedItems)}
+              >
+                {`确认批量回收 (${selectedItems.length})`}
+              </Button>
+            </Row>
+          </Row>
+        </Box>
+      ) : null}
+    </Stack>
+  )
+}
+
 export default function Panel() {
   const data = read(snapshot)
   const isLoading = read(loading)
@@ -910,6 +1411,8 @@ export default function Panel() {
   const rawQuery = read(searchQuery)
   const query = rawQuery.trim().toLowerCase()
   const currentNotice = read(notice)
+  const isBatchBusy = read(batchRunning)
+  const currentBatchResult = read(batchResult)
 
   const hasActiveFilter = currentBucket !== 'all' || query.length > 0
 
@@ -958,7 +1461,7 @@ export default function Panel() {
             tooltip="重新扫描 Worktree、占用态与缓存体积"
             size="xs"
             variant="ghost"
-            disabled={isLoading}
+            disabled={isLoading || isBatchBusy}
             onPress={() => runScan(true)}
           />
         </Row>
@@ -974,6 +1477,7 @@ export default function Panel() {
               label="运行环境"
               labelHidden
               value={currentEnv}
+              disabled={isBatchBusy}
               onChange={(nextEnv) => void switchEnvironment(nextEnv)}
               options={envOptions.map((e) => ({ value: e.id, label: e.label }))}
             />
@@ -1033,7 +1537,10 @@ export default function Panel() {
           <Tabs
             label="体检模块"
             value={currentTab}
-            onChange={(val) => set(activeTab, val as TabKey)}
+            onChange={(val) => {
+              if (isBatchBusy) return
+              set(activeTab, val as TabKey)
+            }}
           >
             <Tab value="worktrees" label={`体检 (${data.counts.total})`} icon="layers">
               <Stack gap="xs">
@@ -1050,7 +1557,8 @@ export default function Panel() {
                     label="全部"
                     count={data.counts.total}
                     selected={currentBucket === 'all'}
-                    onPress={() => set(bucketFilter, 'all')}
+                    disabled={isBatchBusy}
+                    onPress={() => selectBucket('all')}
                   />
                   {data.isRemote ? (
                     <>
@@ -1058,13 +1566,15 @@ export default function Panel() {
                         label="远端"
                         count={data.counts.remote}
                         selected={currentBucket === 'remote'}
-                        onPress={() => set(bucketFilter, 'remote')}
+                        disabled={isBatchBusy}
+                        onPress={() => selectBucket('remote')}
                       />
                       <BucketChip
                         label="活跃"
                         count={data.counts.active}
                         selected={currentBucket === 'active'}
-                        onPress={() => set(bucketFilter, 'active')}
+                        disabled={isBatchBusy}
+                        onPress={() => selectBucket('active')}
                       />
                     </>
                   ) : (
@@ -1074,26 +1584,30 @@ export default function Panel() {
                         count={data.counts.reclaimable}
                         selected={currentBucket === 'reclaimable'}
                         tone="success"
-                        onPress={() => set(bucketFilter, 'reclaimable')}
+                        disabled={isBatchBusy}
+                        onPress={() => selectBucket('reclaimable')}
                       />
                       <BucketChip
                         label="Dirty"
                         count={data.counts.dirtyZombie}
                         selected={currentBucket === 'dirty_zombie'}
                         tone="warning"
-                        onPress={() => set(bucketFilter, 'dirty_zombie')}
+                        disabled={isBatchBusy}
+                        onPress={() => selectBucket('dirty_zombie')}
                       />
                       <BucketChip
                         label="挂起"
                         count={data.counts.aheadBranch}
                         selected={currentBucket === 'ahead_branch'}
-                        onPress={() => set(bucketFilter, 'ahead_branch')}
+                        disabled={isBatchBusy}
+                        onPress={() => selectBucket('ahead_branch')}
                       />
                       <BucketChip
                         label="活跃"
                         count={data.counts.active}
                         selected={currentBucket === 'active'}
-                        onPress={() => set(bucketFilter, 'active')}
+                        disabled={isBatchBusy}
+                        onPress={() => selectBucket('active')}
                       />
                     </>
                   )}
@@ -1103,7 +1617,8 @@ export default function Panel() {
                       count={data.counts.conflicts}
                       selected={currentBucket === 'conflict'}
                       tone="danger"
-                      onPress={() => set(bucketFilter, 'conflict')}
+                      disabled={isBatchBusy}
+                      onPress={() => selectBucket('conflict')}
                     />
                   ) : null}
                 </Toolbar>
@@ -1116,6 +1631,7 @@ export default function Panel() {
                       type="search"
                       placeholder="搜索仓库、分支或路径"
                       value={rawQuery}
+                      disabled={isBatchBusy}
                       onChange={(v) => set(searchQuery, v)}
                     />
                   </Box>
@@ -1124,6 +1640,7 @@ export default function Panel() {
                       label="排序方式"
                       labelHidden
                       value={currentSort}
+                      disabled={isBatchBusy}
                       onChange={(v) => set(sortBy, v as WorktreeSortBy)}
                       options={[
                         { value: 'size', label: '按体积' },
@@ -1137,6 +1654,7 @@ export default function Panel() {
                   <Switch
                     label={`包含主仓 Root (${data.counts.mainRoots})`}
                     checked={showMainRoots}
+                    disabled={isBatchBusy}
                     onChange={(checked) => {
                       set(includeMainRoots, checked)
                       if (checked) {
@@ -1148,8 +1666,9 @@ export default function Panel() {
                     <Button
                       size="xs"
                       variant="ghost"
+                      disabled={isBatchBusy}
                       onPress={() => {
-                        set(bucketFilter, 'all')
+                        selectBucket('all')
                         set(searchQuery, '')
                       }}
                     >
@@ -1157,6 +1676,17 @@ export default function Panel() {
                     </Button>
                   ) : null}
                 </Row>
+
+                {!data.isRemote &&
+                currentBucket === 'reclaimable' &&
+                (filteredWorktrees.some(isBatchReclaimEligible) ||
+                  isBatchBusy ||
+                  currentBatchResult !== null) ? (
+                  <BatchReclaimBar
+                    eligibleItems={filteredWorktrees.filter(isBatchReclaimEligible)}
+                    scanningSizes={data.storage.scanning}
+                  />
+                ) : null}
 
                 {filteredWorktrees.length === 0 ? (
                   data.counts.total === 0 && !showMainRoots ? (
@@ -1174,8 +1704,9 @@ export default function Panel() {
                       <Button
                         size="xs"
                         variant="outline"
+                        disabled={isBatchBusy}
                         onPress={() => {
-                          set(bucketFilter, 'all')
+                          selectBucket('all')
                           set(searchQuery, '')
                         }}
                       >
@@ -1190,6 +1721,11 @@ export default function Panel() {
                         key={wt.id}
                         wt={wt}
                         scanningSizes={data.storage.scanning}
+                        batchSelectable={
+                          !data.isRemote &&
+                          currentBucket === 'reclaimable' &&
+                          isBatchReclaimEligible(wt)
+                        }
                       />
                     ))}
                   </Stack>
