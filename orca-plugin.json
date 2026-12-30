@@ -43,11 +43,58 @@
         "title": "Open Workspace Hygiene",
         "when": "global"
       }
+    ],
+    "settings": [
+      {
+        "key": "dailyReminderEnabled",
+        "title": "开启每日清理提醒",
+        "description": "每日最多提醒一次可安全回收的 Worktree、长期 Dirty 僵尸或白名单 C 盘缓存。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "reminderHour",
+        "title": "每日最早提醒时段",
+        "description": "按本机时间判断，早于该整点不会触发自动提醒。",
+        "type": "integer",
+        "default": 9,
+        "enum": [0, 8, 9, 10, 12, 14, 18],
+        "enumLabels": [
+          "00:00 后（全天）",
+          "08:00 后",
+          "09:00 后（默认）",
+          "10:00 后",
+          "12:00 后",
+          "14:00 后",
+          "18:00 后"
+        ]
+      },
+      {
+        "key": "minReclaimableCount",
+        "title": "最少可处理项数",
+        "description": "当可回收与 Dirty 僵尸工作区总数达到该阈值时触发提醒。",
+        "type": "integer",
+        "default": 1,
+        "enum": [1, 2, 3, 5, 10],
+        "enumLabels": ["1 项（默认）", "2 项", "3 项", "5 项", "10 项"]
+      },
+      {
+        "key": "minReclaimableMB",
+        "title": "最低预计可释放体积（MB）",
+        "description": "默认 0（不限体积）；设为正值后，需等待安全可释放体积达标再提醒。",
+        "type": "integer",
+        "default": 0,
+        "enum": [0, 100, 500, 1024, 2048],
+        "enumLabels": ["不限（默认）", "100 MB", "500 MB", "1 GB", "2 GB"]
+      }
     ]
   },
   "capabilities": [
     {
       "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
     }
   ]
 }

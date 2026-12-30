@@ -34,6 +34,7 @@ import {
 import { formatBytes, formatClockTime, sortWorktrees } from './domain.ts'
 import type {
   AppDataDirEntry,
+  DailyReminderState,
   DirtyDetail,
   EnvironmentOption,
   HygieneSnapshot,
@@ -81,6 +82,7 @@ const dirtyErrorIds = atom<Record<string, string>>({})
 const pendingDelete = atom<PendingDelete | null>(null)
 const pendingCacheClean = atom<string | null>(null)
 const busyTargetId = atom<string | null>(null)
+const dismissingReminder = atom<boolean>(false)
 const notice = atom<BannerNotice | null>(null)
 
 // Monotonic request generation guard: stale async responses never overwrite newer state.
@@ -123,8 +125,45 @@ function applySizesUpdate(payload: SizesUpdatedPayload): void {
   set(snapshot, {
     ...current,
     worktrees: nextWorktrees,
-    storage: payload.storage
+    storage: payload.storage,
+    reminder: payload.reminder ?? current.reminder
   })
+}
+
+function handleReminderAction(reminder: DailyReminderState): void {
+  if (reminder.actionKind === 'reclaimable') {
+    set(activeTab, 'worktrees')
+    set(bucketFilter, 'reclaimable')
+    set(searchQuery, '')
+    return
+  }
+  if (reminder.actionKind === 'dirty_zombie') {
+    set(activeTab, 'worktrees')
+    set(bucketFilter, 'dirty_zombie')
+    set(searchQuery, '')
+    return
+  }
+  set(activeTab, 'storage')
+}
+
+async function handleDismissDailyReminder(): Promise<void> {
+  if (read(dismissingReminder)) return
+  set(dismissingReminder, true)
+  try {
+    const updated = await plugin.request('hygiene.dismissDailyReminder')
+    const current = read(snapshot)
+    if (current && !current.isRemote) {
+      set(snapshot, { ...current, reminder: updated })
+    }
+  } catch (err) {
+    set(notice, {
+      tone: 'danger',
+      title: '静默提醒失败',
+      detail: err instanceof Error ? err.message : String(err)
+    })
+  } finally {
+    set(dismissingReminder, false)
+  }
 }
 
 async function runScan(
@@ -276,6 +315,11 @@ export function setup(ctx: PanelContext): void {
   scanRequestSeq = 0
   ctx.subscriptions.push(
     plugin.on('hygiene.sizesUpdated', (payload) => applySizesUpdate(payload)),
+    plugin.on('hygiene.reminderUpdated', (nextReminder) => {
+      const current = read(snapshot)
+      if (!current || current.isRemote) return
+      set(snapshot, { ...current, reminder: nextReminder })
+    }),
     plugin.on('hygiene.snapshotUpdated', (next) => {
       if (next.environment !== read(selectedEnvironment)) {
         return
@@ -296,6 +340,44 @@ export function setup(ctx: PanelContext): void {
     })
   )
   void runScan(false)
+}
+
+function DailyReminderBanner(props: { reminder: DailyReminderState; busy: boolean }) {
+  const { reminder, busy } = props
+  return (
+    <Box key="daily-reminder-banner" padding="xs" radius="sm" border background="muted">
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Box grow minWidth={0}>
+          <Row gap="xs" align="center" wrap>
+            <Badge tone={reminder.tone}>今日提醒</Badge>
+            <Text size="xs" truncate>
+              {reminder.summary}
+            </Text>
+          </Row>
+        </Box>
+        <Box shrink={false}>
+          <Row gap="xs" align="center">
+            <Button
+              size="xs"
+              variant="outline"
+              tone={reminder.tone}
+              onPress={() => handleReminderAction(reminder)}
+            >
+              {reminder.actionLabel}
+            </Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={busy}
+              onPress={() => void handleDismissDailyReminder()}
+            >
+              今日不再提醒
+            </Button>
+          </Row>
+        </Box>
+      </Row>
+    </Box>
+  )
 }
 
 function BucketChip(props: {
@@ -1028,6 +1110,13 @@ export default function Panel() {
                 </Button>
               </Row>
             </Callout>
+          ) : null}
+
+          {!err && !data.isRemote && data.reminder?.visible ? (
+            <DailyReminderBanner
+              reminder={data.reminder}
+              busy={read(dismissingReminder)}
+            />
           ) : null}
 
           <Tabs

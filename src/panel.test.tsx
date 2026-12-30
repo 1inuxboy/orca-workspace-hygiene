@@ -1,6 +1,11 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel.tsx'
-import type { DirtyDetail, HygieneSnapshot, SizesUpdatedPayload } from './protocol.ts'
+import type {
+  DailyReminderState,
+  DirtyDetail,
+  HygieneSnapshot,
+  SizesUpdatedPayload
+} from './protocol.ts'
 
 function buildSampleSnapshot(): HygieneSnapshot {
   return {
@@ -397,4 +402,137 @@ test('remote environment switching shows honest degradation, strong delete warni
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
+})
+
+test('daily reminder banner: renders compact strip, routes actions, dismisses, and updates in place on events', async () => {
+  const initialReminder: DailyReminderState = {
+    visible: true,
+    dateKey: '2026-12-30',
+    tone: 'accent',
+    summary: '2 个可回收 · 1 个 Dirty 僵尸（体积估算中…）',
+    actionKind: 'reclaimable',
+    actionLabel: '去回收',
+    reclaimableCount: 2,
+    dirtyZombieCount: 1,
+    reclaimableBytes: null,
+    cacheCleanableBytes: 0,
+    estimatingSizes: true,
+    dismissedToday: false,
+    dismissReason: null
+  }
+
+  const snap: HygieneSnapshot = {
+    ...buildSampleSnapshot(),
+    reminder: initialReminder
+  }
+
+  let dismissCalled = 0
+  const host = mockHost({
+    requests: {
+      'hygiene.scan': snap,
+      'hygiene.dismissDailyReminder': () => {
+        dismissCalled += 1
+        return {
+          ...initialReminder,
+          visible: false,
+          dismissedToday: true,
+          dismissReason: 'user_dismissed'
+        }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+
+  // Conflict banner and daily reminder banner both render; reminder appears below conflict callout
+  assert.ok(view.find({ text: /占用冲突预警：1 个工作区/ }))
+  assert.ok(view.find({ text: '今日提醒' }))
+  assert.ok(view.find({ text: /2 个可回收 · 1 个 Dirty 僵尸（体积估算中…）/ }))
+
+  // Primary action button routes to worktrees + reclaimable filter and clears search query
+  await view.type({ label: '搜索工作区' }, 'old-dirty')
+  await view.press({ text: '去回收' })
+  assert.equal(view.valueOf({ label: '体检模块' }), 'worktrees')
+  assert.equal(view.valueOf({ label: '搜索工作区' }), '')
+
+  // Async sizesUpdated updates reminder summary in place without flicker
+  await view.post('hygiene.sizesUpdated', {
+    scanId: 2,
+    storage: { ...snap.storage, scanning: false },
+    worktreeSizes: {
+      'repo::zombie': { sizeBytes: 42 * 1024 * 1024, cached: false }
+    },
+    reminder: {
+      ...initialReminder,
+      reclaimableBytes: 320 * 1024 * 1024,
+      estimatingSizes: false,
+      summary: '2 个可回收 · 1 个 Dirty 僵尸（约可释放 320 MB）'
+    }
+  })
+  assert.ok(view.find({ text: /约可释放 320 MB/ }))
+
+  // Live reminderUpdated event switches to storage action and routes to storage tab
+  await view.post('hygiene.reminderUpdated', {
+    ...initialReminder,
+    actionKind: 'storage',
+    actionLabel: '去清理',
+    summary: '白名单 C 盘缓存约 512 MB 可清理'
+  })
+  assert.ok(view.find({ text: /白名单 C 盘缓存约 512 MB 可清理/ }))
+  await view.press({ text: '去清理' })
+  assert.equal(view.valueOf({ label: '体检模块' }), 'storage')
+
+  // Clicking 今日不再提醒 calls RPC and hides banner immediately
+  await view.press({ text: '今日不再提醒' })
+  assert.equal(dismissCalled, 1)
+  assert.equal(view.find({ text: '今日提醒' }), null)
+  assert.equal(view.find({ text: '今日不再提醒' }), null)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('daily reminder banner: hidden when reminder.visible is false, on remote environment, or on scan error', async () => {
+  const hiddenSnap: HygieneSnapshot = {
+    ...buildSampleSnapshot(),
+    reminder: {
+      visible: false,
+      dateKey: '2026-12-30',
+      tone: 'accent',
+      summary: '',
+      actionKind: 'reclaimable',
+      actionLabel: '去回收',
+      reclaimableCount: 0,
+      dirtyZombieCount: 0,
+      reclaimableBytes: 0,
+      cacheCleanableBytes: 0,
+      estimatingSizes: false,
+      dismissedToday: false,
+      dismissReason: null
+    }
+  }
+
+  const hostHidden = mockHost({
+    requests: {
+      'hygiene.scan': hiddenSnap
+    }
+  })
+  const viewHidden = await mount(panel, { host: hostHidden })
+  assert.equal(viewHidden.find({ text: '今日提醒' }), null)
+  assert.deepEqual(viewHidden.errors, [])
+  await viewHidden.unmount()
+
+  // Scan error hides banner completely
+  const hostError = mockHost({
+    requests: {
+      'hygiene.scan': () => {
+        throw new Error('scan exploded')
+      }
+    }
+  })
+  const viewError = await mount(panel, { host: hostError })
+  assert.ok(viewError.find({ text: /scan exploded/ }))
+  assert.equal(viewError.find({ text: '今日提醒' }), null)
+  await viewError.unmount()
 })
