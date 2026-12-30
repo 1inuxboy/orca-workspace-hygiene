@@ -11,11 +11,11 @@ To keep Workspace Hygiene focused on real multi-worktree pain points rather than
 
 Map upstream `stablyai/orca` issues into four explicit buckets:
 
-### Adopted for `v0.3`
-- **`stablyai/orca#86751` & `#92886` — Explainable Classification**: Add a concise 1-line human-readable reason per worktree card explaining why it was placed in `Reclaimable`, `Dirty Zombie`, `Ahead Branch`, or `Active`.
-- **`stablyai/orca#27019` — Ghost Worktree Detection & Prune**: Parse `git worktree list --porcelain` to surface `prunable` ghost worktree entries and offer a one-click safe `git worktree prune` action with confirmation.
-- **`stablyai/orca#92328` — Windows File-Handle Lock Resilience**: Add short backoff retry on Windows worktree removal failures caused by transient file locks, plus an actionable hint identifying likely lock holders (terminals, watchers, editors).
-- **`stablyai/orca#54579` & `#86003` — Read-Only SQLite & Free-Disk Visibility**: Surface read-only size visibility for large Orca SQLite files (e.g., `agent-session-domain.db`, stale `agent-session-journal.db`) in the Storage tab and add an optional low-free-disk warning threshold. Strictly read-only: never mutate, vacuum, or delete live DB files.
+### Shipped in `v0.3.0`
+- [x] **`stablyai/orca#86751` & `#92886` — Explainable Classification** (`v0.3.0`): Added deterministic 1-line human-readable reasons (`src/explain.ts`) per worktree card explaining why it was placed in `Reclaimable`, `Dirty Zombie`, `Ahead Branch`, `Active`, `Main Root`, or `Remote`.
+- [x] **`stablyai/orca#27019` — Ghost Worktree Detection & Prune** (`v0.3.0`): Parses `git worktree list --porcelain` (read-only) to surface `prunable` ghost worktree entries and offers a compact expandable bar with two-step confirmed `git worktree prune`.
+- [x] **`stablyai/orca#92328` — Windows File-Handle Lock Resilience** (`v0.3.0`): Added controlled backoff retry on transient local worktree removal lock errors (`EBUSY`/`EPERM`/`EACCES`), plus actionable lock-holder hints in both single and batch deletion.
+- [x] **`stablyai/orca#54579` & `#86003` — Read-Only SQLite & Free-Disk Visibility** (`v0.3.0`): Added read-only `fs.stat` size visibility for Orca SQLite files (`agent-session-domain.db`, stale `agent-session-journal.db`, `*.db*`) in the Storage tab and an optional `lowDiskWarningGB` free-disk warning threshold via `fs.statfs`. Strictly read-only: never opens, vacuums, or deletes live DB files.
 
 ### Adopted for `v0.4`
 - **`stablyai/orca#94166` — Local Squash-Merge Heuristic & Pin/Protect List**: Add a zero-network local heuristic to detect likely squash-merged branches and a user-managed pin/protect ignore list for long-lived workspaces.
