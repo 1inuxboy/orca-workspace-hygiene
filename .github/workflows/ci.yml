@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main, '1inuxboy/**']
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Validate manifest and visual assets
+        run: |
+          node -e "
+            const fs = require('fs');
+            const m = JSON.parse(fs.readFileSync('orca-plugin.json', 'utf8'));
+            if (m.manifestVersion !== 2) throw new Error('manifestVersion must be 2');
+            if (!m.id || !m.version) throw new Error('missing id/version');
+            const files = [m.icon, m.cover?.path, ...(m.screenshots || []).map(s => s.path)].filter(Boolean);
+            let total = 0;
+            for (const f of files) {
+              if (!fs.existsSync(f)) throw new Error('Missing asset: ' + f);
+              total += fs.statSync(f).size;
+            }
+            if (total >= 2.5 * 1024 * 1024) throw new Error('Total assets exceed 2.5 MB: ' + total);
+            console.log('Manifest OK:', m.id + '@' + m.version, 'assets:', files.length, 'bytes:', total);
+          "
+
+      - name: TypeScript typecheck
+        run: |
+          if [ -f .orca/types/tsconfig.json ]; then
+            npx --yes --package=typescript@5.8.3 tsc --noEmit
+          else
+            printf "declare module 'orca' {}\n" > /tmp/orca-ci-shim.d.ts
+            npx --yes --package=typescript@5.8.3 tsc --noEmit --target ES2022 --module NodeNext --moduleResolution NodeNext --strict --skipLibCheck --allowImportingTsExtensions /tmp/orca-ci-shim.d.ts src/domain.ts src/reminder.ts
+          fi

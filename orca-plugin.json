@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "workspace-hygiene",
   "name": "Workspace Hygiene",
-  "version": "0.1.0",
-  "description": "0 Token、纯 TS、秒级响应的 Orca 工作区体检插件：Worktree 四态分桶与安全清理、占用冲突雷达、Orca C 盘存储异步体检与跨机远端环境切换。",
+  "version": "0.2.0",
+  "description": "Zero-token, pure-TypeScript Orca workspace hygiene plugin: four-bucket worktree health check, smart safe batch reclaim with streaming progress, once-daily UI reminder with auto-silencing status bar, multi-session occupancy radar, async disk cache audit, and cross-machine remote host switching.｜0 Token、纯 TS、秒级响应的 Orca 工作区体检插件：Worktree 四态分桶、智能预选安全批量回收、每日一次提醒与状态栏自动静默联动、占用冲突雷达、异步存储体检与跨机远端环境切换。",
   "author": {
     "name": "1inuxboy",
     "url": "https://github.com/1inuxboy"
@@ -11,6 +11,28 @@
   "repository": "https://github.com/1inuxboy/orca-workspace-hygiene",
   "homepage": "https://github.com/1inuxboy/orca-workspace-hygiene#readme",
   "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Workspace Hygiene v0.2.0 cover: Zero-token worktree cleanup, safe batch reclaim, occupancy radar, async disk audit, and once-daily reminder"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-hygiene-batch.png",
+      "alt": "Four-bucket worktree health check, once-daily reminder bar, smart preselection, batch reclaim manifest, and auto-silencing status bar",
+      "caption": "四态分桶 + 每日提醒 + 智能预选安全批量回收，清完自动静默状态栏 | Four-bucket check, daily reminder & safe batch reclaim"
+    },
+    {
+      "path": "assets/screenshot-radar-dirty.png",
+      "alt": "Multi-session worktree occupancy conflict radar locking active sessions with on-demand dirty diff preview and .patch backup guardrail",
+      "caption": "占用冲突雷达置顶锁删 + 脏改动按需 Diff 预览与 .patch 备份护栏 | Multi-session radar & dirty diff .patch guardrail"
+    },
+    {
+      "path": "assets/screenshot-storage-remote.png",
+      "alt": "Async Orca disk cache audit separating whitelisted caches from protected dirs, plus honest remote --environment host switching",
+      "caption": "异步存储体检（白名单缓存可清 vs 核心目录强保护）+ 远端诚实降级切换 | Async disk audit & honest remote switching"
+    }
+  ],
   "engines": {
     "orca": ">=1.4.248"
   },

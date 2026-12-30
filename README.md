@@ -1,46 +1,73 @@
 # Orca Workspace Hygiene
 
-0 Token、纯 TypeScript、秒级响应的 Orca 侧栏插件，面向多工作区与多 Agent 并行开发场景，提供 Worktree 体检与安全清理、占用冲突雷达、C 盘存储体检与跨机远端环境切换能力。
+> **Zero-Token · Pure TypeScript · Local-First** Orca sidebar plugin for multi-worktree & multi-agent workflows: four-bucket worktree health check, safe batch reclaim, once-daily UI reminder with auto-silencing status bar, multi-session occupancy radar, async disk audit, and cross-machine remote host switching.
+>
+> **0 Token · 纯 TypeScript · 本地优先**的 Orca 侧栏插件，面向多工作区与多 Agent 并行开发场景，提供 Worktree 四态分桶体检、智能预选安全批量回收、每日一次无打扰提醒、占用冲突雷达、异步存储体检与跨机远端环境切换。
 
-## 核心功能
+![Workspace Hygiene Cover](./assets/cover.png)
 
-1. **Worktree 体检与安全清理**
-   - 整合 `orca worktree list`、`orca worktree ps --since 30d` 与有界并发 `git status --porcelain --branch`，按「可回收 / Dirty 僵尸（闲置 ≥ 3 天）/ 挂起分支 / 活跃占用」四态精准分桶（主仓 Root 自动排除在回收统计之外，提供默认关闭的「包含主仓 Root」开关）。
-   - 支持按体积或闲置天数排序、关键词筛选、按需展开脏文件清单与精简 Diff。
-   - 提供「删除工作区（可选 `--delete-branch` 安全删已合并分支）」「先导出 `.patch` 备份再删除」「打开目录」操作，所有删除均需二次确认并写入审计日志。
-2. **Worktree 占用雷达**
-   - 实时标注每个工作区挂载的 Agent 会话、终端数与分支状态；当同一工作区存在 `>= 2` 活跃会话或带脏改动被交叉占用时高亮「占用冲突预警」。
-3. **Orca C 盘存储体检**
-   - 后台异步渐进计算 + 基于 `mtime` 的本地缓存，保证首屏快速渲染不阻塞 UI。
-   - 汇总 `workspaces` 按仓体积与 `%APPDATA%/orca`（macOS / Linux 自动回退至对应配置目录）Top 目录体积。
-4. **跨机远端环境切换（`--environment`）**
-   - 自动发现 `orca host list` 中已配对的远端 Orca Server，顶栏支持一键切换本机与远端环境。
-   - 远端模式下诚实降级：不触碰本地 Git 或磁盘，体积与脏状态显示为 `—`，支持远端工作区列表、占用雷达与带强提示二次确认的远端删除；远端离线/超时提供重试与一键切回本机。
+## Highlights / 核心亮点 (`v0.2.0`)
 
-## 安装
+1. **Safe Batch Reclaim with Smart Preselection / 智能预选安全批量一键回收**
+   - Strictly scoped to local **Reclaimable** (clean, merged/synced, non-working, non-root) worktrees.
+   - Smart preselection automatically skips fresh `0-day` worktrees created today to avoid accidental cleanup; supports one-click `Select Idle ≥ 1d`, `Select All`, `Clear`, and individual toggles.
+   - Two-step confirmation manifest (optional `--delete-branch`), real-time per-item streaming progress (`hygiene.batchDeleteProgress`), and live Worker-side safety re-verification before each deletion (any newly dirty, active, or root item is blocked and preserved).
+
+2. **0-Token Once-Daily Reminder & Status Bar Linkage / 每日一次提醒与状态栏动态联动**
+   - Pure local rule evaluation with zero LLM calls and zero background polling storm (single lightweight daily check gated by local `reminderHour` and persisted local date key).
+   - Compact in-panel reminder bar with one-click jump to reclaim/dirty/storage views or `Dismiss Today`.
+   - Dynamic bottom status bar (`Hygiene` / `Hygiene · N 可回收` / `Hygiene · N 冲突`, where active conflicts always take top priority); completing a single or batch reclaim automatically silences today's reminder (`dismissReason: cleared`) and resets the status bar to `neutral`.
+
+3. **Multi-Session Occupancy Radar & Dirty Zombie Guardrails / 占用冲突雷达与脏改动护栏**
+   - Combines `orca worktree list`, `orca worktree ps --since 30d`, and bounded-concurrency `git status --porcelain --branch` to bucket worktrees into **Reclaimable / Dirty Zombie (idle ≥ 3d) / Ahead Branch / Active** (main repo roots are excluded from reclaim stats by default).
+   - Highlights multi-session occupancy conflicts (`≥ 2` active sessions or dirty cross-occupancy) and locks deletion while working.
+   - On-demand dirty file list and compact diff preview, with default-on **Backup `.patch` before Delete** so uncommitted work is never silently lost.
+
+4. **Async Disk Storage Audit / 异步 C 盘存储体检**
+   - Background `mtime`-cached sizing keeps first paint instant without blocking the sidebar UI.
+   - Summarizes `workspaces` usage by repository and `%APPDATA%/orca` (or macOS/Linux config dir) top directories, separating whitelisted cleanable caches from permanently protected core directories.
+
+5. **Cross-Machine Remote Host Switching (`--environment`) / 跨机远端环境切换**
+   - Auto-discovers paired remote Orca hosts via `orca host list --json` and switches seamlessly from the panel header.
+   - **Honest degradation**: skips local Git/FS probes in remote mode (never fabricates `Clean` or `0 B`), never triggers local daily reminders or overwrites the local status bar, and requires strong confirmation before passing `--environment` to `orca worktree rm`.
+
+## Installation / 安装
 
 ```sh
 orca plugin install 1inuxboy/orca-workspace-hygiene
 ```
 
-安装时按提示确认插件权限指纹（`--approve <fingerprint>`）即可在 Orca 右侧栏打开 **Workspace Hygiene**。
+Confirm the permission fingerprint when prompted (`--approve <fingerprint>`), then click **Hygiene** in the Orca status bar or run the `Open Workspace Hygiene` command.
 
-## 权限与安全护栏
+## Plugin Settings / 插件设置
 
-- **执行模式**：`trusted-worker`（本地 Node.js Worker 进程调用 `orca` / `git` CLI，零外部网络请求、零 LLM Token 消耗）。
-- **声明能力**：仅 `storage:own`（用于持久化目录体积 `mtime` 缓存与操作审计日志）。
-- **强制护栏**：
-  - 永不允许删除主仓 Root 或处于 `working` 活跃占用状态的工作区（Worker 侧每次删除前均按实时态二次校验）。
-  - `%APPDATA%/orca` 默认只读展示，仅严格白名单内的无状态缓存（`logs`、`acp-temp`、`Cache`、`Code Cache`、`GPUCache`）允许可选清理，永不触碰 `agy-sessions`、`ai-vault`、`bot-memory-history`、`antigravity-accounts`、`codex-accounts` 等核心目录。
-  - 远端删除二次确认框强制提示「远端环境未探测本地未提交改动，请确认无未保存工作后再删除」。
+| Setting Key | Default | Description / 说明 |
+| --- | --- | --- |
+| `dailyReminderEnabled` | `true` | Enable once-daily cleanup reminder / 开启每日清理提醒（每日最多 1 次） |
+| `reminderHour` | `9` | Earliest local hour (`0–18`) to trigger automatic daily check / 每日最早触发提醒的本机整点 |
+| `minReclaimableCount` | `1` | Minimum reclaimable + dirty zombie count to surface reminder / 触发提醒的最少可处理项数 |
+| `minReclaimableMB` | `0` | Minimum safely reclaimable size in MB (`0` = unlimited) / 最低预计可释放体积（MB，0 为不限） |
 
-## 本地开发与验证
+## Privacy & Local Access Disclosure / 隐私与本地权限说明
+
+- **Execution Model (`trusted-worker`)**: Runs locally in Orca's Node.js plugin worker using your OS user account.
+- **CLI Invocation Only (`shell: false`)**: Invokes only local `orca` and `git` binaries via argument arrays with `shell: false` (no shell interpolation, no arbitrary script execution).
+- **Zero External Network & Zero Telemetry**: Makes **no** outbound HTTP/HTTPS requests, sends **no** telemetry, analytics, repository names, paths, or git diffs anywhere, and consumes **0 LLM tokens**.
+- **Zero Mutation of Orca Internal Data**: Never modifies Orca databases, session stores, or account files. AppData cleanup is strictly restricted to a hardcoded stateless cache whitelist (`logs`, `acp-temp`, `Cache`, `Code Cache`, `GPUCache`); core directories (`agy-sessions`, `ai-vault`, `bot-memory-history`, `antigravity-accounts`, `codex-accounts`, `Local Storage`, `IndexedDB`, `Session Storage`, etc.) are permanently protected.
+- **Declared Capabilities**:
+  - `storage:own`: Persists local `mtime` disk-size cache, daily reminder date state, and local operation audit logs in the plugin's own storage folder.
+  - `settings:own`: Reads the four reminder preference settings listed above.
+- **Deletion Guardrails**: Main repository roots and `working` worktrees are always blocked at the Worker layer; every single/batch deletion requires explicit two-step confirmation; dirty worktrees default to exporting a `.patch` backup before deletion.
+
+## Local Development & Verification / 本地开发与验证
 
 ```sh
-orca plugin test .
-orca plugin validate .
-orca plugin check .
-orca plugin dev load .
+orca plugin types .
+npx --yes --package=typescript@5.8.3 tsc --noEmit
+orca plugin validate . --json
+orca plugin test . --json
+orca plugin check . --json
+orca plugin release-entry . --json
 ```
 
 ## License
