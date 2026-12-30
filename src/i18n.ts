@@ -580,8 +580,8 @@ const ZH_MESSAGES: Messages = {
   reminderKnownEstimatingSuffix: (base, sizeStr) => `${base}（已知约 ${sizeStr}，估算中…）`,
   reminderEstimatedFreeSuffix: (base, sizeStr) => `${base}（约可释放 ${sizeStr}）`,
   reminderDirtyOnly: (count) => `${count} 个长期 Dirty 僵尸待检视`,
-  reminderCacheWithSize: (sizeStr) => `白名单 C 盘缓存约 ${sizeStr} 可清理`,
-  reminderCacheGeneric: '白名单 C 盘缓存可清理',
+  reminderCacheWithSize: (sizeStr) => `白名单本地缓存约 ${sizeStr} 可清理`,
+  reminderCacheGeneric: '白名单本地缓存可清理',
   reminderActionReclaim: '去回收',
   reminderActionInspect: '去检视',
   reminderActionClean: '去清理',
@@ -662,10 +662,10 @@ const ZH_MESSAGES: Messages = {
   appDataTotalLabel: 'AppData/orca 总占用',
   noteLabel: '说明',
   remoteStorageUnsupportedValue: '远端环境不支持直读远端磁盘',
-  remoteStorageUnsupportedTitle: '远端环境不支持 C 盘存储体检',
+  remoteStorageUnsupportedTitle: '远端环境不支持本地存储体检',
   remoteStorageUnsupportedDesc: '远端环境不支持直读远端磁盘，已提供工作区列表、占用雷达与远端删除。',
   switchLocalForStorageBtn: '切回本机查看存储体检',
-  storageOverviewLocalLabel: 'C 盘存储概览',
+  storageOverviewLocalLabel: '本地存储概览',
   sizeStatusLabel: '体积状态',
   sizeStatusScanning: '后台渐进计算中…',
   sizeStatusSynced: (time, hits, misses) => `已同步 ${time}（命中 ${hits} / 新算 ${misses}）`,
@@ -747,7 +747,7 @@ const ZH_MESSAGES: Messages = {
   emptyNoMatchDesc: '可切换状态分桶或重置搜索条件恢复列表。',
   tabRadarConflictLabel: (count) => `雷达 (${count} 冲突)`,
   tabRadarLabel: '占用雷达',
-  tabStorageLabel: 'C 盘体检'
+  tabStorageLabel: '存储体检'
 }
 
 const MESSAGES: Record<SupportedLocale, Messages> = {

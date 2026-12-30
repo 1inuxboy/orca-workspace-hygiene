@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "workspace-hygiene",
   "name": "Workspace Hygiene",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Zero-token, pure-TypeScript Orca workspace hygiene plugin: four-bucket worktree health check, smart safe batch reclaim with streaming progress, once-daily UI reminder with auto-silencing status bar, multi-session occupancy radar, async disk cache audit, and cross-machine remote host switching.",
   "author": {
     "name": "1inuxboy",
@@ -14,7 +14,7 @@
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Workspace Hygiene v0.2.0 cover: Zero-token worktree cleanup, safe batch reclaim, occupancy radar, async disk audit, and once-daily reminder"
+    "alt": "Workspace Hygiene v0.2.1 cover: Zero-token worktree cleanup, safe batch reclaim, occupancy radar, async disk audit, and once-daily reminder"
   },
   "screenshots": [
     {

@@ -23,7 +23,7 @@ import {
   summarizeBatchSelection
 } from './domain.ts'
 import { HygieneService, STORAGE_KEY_OP_LOGS } from './hygiene-service.ts'
-import { STORAGE_KEY_HOST_LOCALE } from './i18n.ts'
+import { getMessages, STORAGE_KEY_HOST_LOCALE } from './i18n.ts'
 import {
   type BatchDeleteProgressEvent,
   COMMAND_OPEN_HYGIENE,
@@ -1998,5 +1998,21 @@ test('worker i18n: syncs host locale, persists to storage, and language setting 
   } finally {
     main.setWorkerTestDeps(undefined)
     await fsp.rm(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('zh-CN i18n messages stay cross-platform neutral without Windows drive-letter copy', () => {
+  const driveLetterCopyRe = /C\s*\u76d8/i
+  const zh = getMessages('zh-CN')
+  for (const [key, entry] of Object.entries(zh)) {
+    const rendered =
+      typeof entry === 'function'
+        ? (entry as (...args: unknown[]) => string)('sample', 2, 1, '512 MB')
+        : entry
+    assert.equal(
+      driveLetterCopyRe.test(String(rendered)),
+      false,
+      `zh-CN message "${key}" should not contain Windows-specific drive letter wording: ${rendered}`
+    )
   }
 })

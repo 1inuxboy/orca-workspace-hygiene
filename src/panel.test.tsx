@@ -399,7 +399,7 @@ test('remote environment switching shows honest degradation, strong delete warni
 
   // Storage tab shows honest remote degradation
   await view.select({ label: '体检模块' }, 'storage')
-  assert.ok(view.find({ text: /远端环境不支持 C 盘存储体检/ }))
+  assert.ok(view.find({ text: /远端环境不支持本地存储体检/ }))
 
   // Remote mode must NEVER show batch reclaim controls
   await view.select({ label: '体检模块' }, 'worktrees')
@@ -717,9 +717,9 @@ test('daily reminder banner: renders compact strip, routes actions, dismisses, a
     ...initialReminder,
     actionKind: 'storage',
     actionLabel: '去清理',
-    summary: '白名单 C 盘缓存约 512 MB 可清理'
+    summary: '白名单本地缓存约 512 MB 可清理'
   })
-  assert.ok(view.find({ text: /白名单 C 盘缓存约 512 MB 可清理/ }))
+  assert.ok(view.find({ text: /白名单本地缓存约 512 MB 可清理/ }))
   await view.press({ text: '去清理' })
   assert.equal(view.valueOf({ label: '体检模块' }), 'storage')
 
@@ -955,7 +955,7 @@ test('i18n: en-US renders zero CJK characters across tabs, zh-CN renders Chinese
   })
   const viewZh = await mount(panel, { host: hostZh, locale: 'zh-CN' })
   assert.ok(viewZh.find({ text: '今日提醒' }))
-  assert.ok(viewZh.find({ text: 'C 盘体检' }))
+  assert.ok(viewZh.find({ text: '存储体检' }))
   await viewZh.unmount()
 
   // 3. language='en' override under zh-CN host locale forces pure English (zero CJK)
@@ -975,6 +975,6 @@ test('i18n: en-US renders zero CJK characters across tabs, zh-CN renders Chinese
   })
   const viewForceZh = await mount(panel, { host: hostForceZh, locale: 'en-US' })
   assert.ok(viewForceZh.find({ text: '今日提醒' }))
-  assert.ok(viewForceZh.find({ text: 'C 盘体检' }))
+  assert.ok(viewForceZh.find({ text: '存储体检' }))
   await viewForceZh.unmount()
 })

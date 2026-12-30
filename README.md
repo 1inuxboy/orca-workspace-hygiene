@@ -6,7 +6,7 @@ English | [简体中文](./README.zh-CN.md)
 
 ![Workspace Hygiene Cover](./assets/cover.png)
 
-## Highlights (`v0.2.0`)
+## Highlights (`v0.2.1`)
 
 1. **Safe Batch Reclaim with Smart Preselection**
    - Strictly scoped to local **Reclaimable** (clean, synced, non-working, non-root) worktrees.
