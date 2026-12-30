@@ -1,8 +1,15 @@
 // Shared panel <-> worker contract and domain types for Workspace Hygiene.
 
-export type WorktreeBucket = 'reclaimable' | 'dirty_zombie' | 'ahead_branch' | 'active'
+export type WorktreeBucket = 'reclaimable' | 'dirty_zombie' | 'ahead_branch' | 'active' | 'remote'
 
 export type WorktreeSortBy = 'size' | 'idleDays'
+
+export type EnvironmentOption = {
+  id: string
+  label: string
+  isRemote: boolean
+  platform: string | null
+}
 
 export type SessionSummary = {
   label: string
@@ -23,6 +30,8 @@ export type WorktreeOccupancy = {
 
 export type WorktreeItem = {
   id: string
+  environment: string
+  isRemote: boolean
   repoName: string
   displayName: string
   path: string
@@ -30,12 +39,12 @@ export type WorktreeItem = {
   isMainWorktree: boolean
   isArchived: boolean
   bucket: WorktreeBucket
-  dirtyCount: number
-  stagedCount: number
-  unstagedCount: number
-  untrackedCount: number
-  aheadCount: number
-  baseRef: string
+  dirtyCount: number | null
+  stagedCount: number | null
+  unstagedCount: number | null
+  untrackedCount: number | null
+  aheadCount: number | null
+  baseRef: string | null
   idleDays: number
   lastActivityAt: number
   sizeBytes: number | null
@@ -108,11 +117,15 @@ export type HygieneCounts = {
   dirtyZombie: number
   aheadBranch: number
   active: number
+  remote: number
   conflicts: number
 }
 
 export type HygieneSnapshot = {
   scanId?: number
+  environment: string
+  isRemote: boolean
+  environments: EnvironmentOption[]
   scannedAt: number
   scanDurationMs: number
   worktrees: WorktreeItem[]
@@ -125,6 +138,7 @@ export type HygieneSnapshot = {
 export type DeleteWorktreeInput = {
   worktreeId: string
   path: string
+  environment?: string
   deleteBranch?: boolean
   backupPatchFirst?: boolean
 }
@@ -157,7 +171,10 @@ export type SizesUpdatedPayload = {
 declare module 'orca' {
   interface PluginRequests {
     /** Fast scan of worktrees, occupancy radar, and cached storage sizes. */
-    'hygiene.scan': { input?: { forceRefresh?: boolean; includeMainRoots?: boolean }; output: HygieneSnapshot }
+    'hygiene.scan': {
+      input?: { forceRefresh?: boolean; includeMainRoots?: boolean; environment?: string }
+      output: HygieneSnapshot
+    }
     /** On-demand dirty file list and compact diff/untracked preview for a worktree. */
     'hygiene.dirtyDetail': { input: { worktreeId: string; path: string }; output: DirtyDetail }
     /** Safely deletes a non-root, non-working worktree (optionally backing up a .patch first). */

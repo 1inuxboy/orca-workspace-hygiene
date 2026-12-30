@@ -5,6 +5,12 @@ import type { DirtyDetail, HygieneSnapshot, SizesUpdatedPayload } from './protoc
 function buildSampleSnapshot(): HygieneSnapshot {
   return {
     scanId: 2,
+    environment: 'local',
+    isRemote: false,
+    environments: [
+      { id: 'local', label: '本机', isRemote: false, platform: 'win32' },
+      { id: 'remote-dev', label: 'remote-dev (linux)', isRemote: true, platform: 'linux' }
+    ],
     scannedAt: 1_798_600_000_000,
     scanDurationMs: 42,
     counts: {
@@ -14,11 +20,14 @@ function buildSampleSnapshot(): HygieneSnapshot {
       dirtyZombie: 1,
       aheadBranch: 0,
       active: 1,
+      remote: 0,
       conflicts: 1
     },
     worktrees: [
       {
         id: 'repo::main',
+        environment: 'local',
+        isRemote: false,
         repoName: 'demo-repo',
         displayName: 'main',
         path: 'E:/code/demo-repo',
@@ -51,6 +60,8 @@ function buildSampleSnapshot(): HygieneSnapshot {
       },
       {
         id: 'repo::zombie',
+        environment: 'local',
+        isRemote: false,
         repoName: 'demo-repo',
         displayName: 'old-dirty',
         path: 'C:/Users/Admin/orca/workspaces/demo-repo/old-dirty',
@@ -83,6 +94,8 @@ function buildSampleSnapshot(): HygieneSnapshot {
       },
       {
         id: 'repo::active',
+        environment: 'local',
+        isRemote: false,
         repoName: 'demo-repo',
         displayName: 'hot-branch',
         path: 'C:/Users/Admin/orca/workspaces/demo-repo/hot-branch',
@@ -267,6 +280,119 @@ test('renders KPI strip, conflict banner, lazy dirty detail, two-step delete, an
   await view.press({ text: '安全清理' })
   await view.press({ text: '确认清理缓存' })
   assert.equal(cleanedDir, 'logs')
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('remote environment switching shows honest degradation, strong delete warning, and guards stale responses', async () => {
+  const localSnap = buildSampleSnapshot()
+  const remoteSnap: HygieneSnapshot = {
+    scanId: 3,
+    environment: 'remote-dev',
+    isRemote: true,
+    environments: localSnap.environments,
+    scannedAt: 1_798_600_010_000,
+    scanDurationMs: 120,
+    counts: {
+      total: 1,
+      mainRoots: 0,
+      reclaimable: 0,
+      dirtyZombie: 0,
+      aheadBranch: 0,
+      active: 0,
+      remote: 1,
+      conflicts: 0
+    },
+    worktrees: [
+      {
+        id: 'remote::feat-1',
+        environment: 'remote-dev',
+        isRemote: true,
+        repoName: 'sample-app',
+        displayName: 'feat-remote',
+        path: '/home/dev/orca/workspaces/sample-app/feat-remote',
+        branch: 'feat/remote',
+        isMainWorktree: false,
+        isArchived: false,
+        bucket: 'remote',
+        dirtyCount: null,
+        stagedCount: null,
+        unstagedCount: null,
+        untrackedCount: null,
+        aheadCount: null,
+        baseRef: null,
+        idleDays: 4,
+        lastActivityAt: 1_798_200_000_000,
+        sizeBytes: null,
+        sizeCached: false,
+        occupancy: {
+          status: 'inactive',
+          isWorking: false,
+          liveTerminalCount: 0,
+          activeSessionCount: 0,
+          totalSessionCount: 0,
+          sessions: [],
+          conflict: false,
+          conflictReason: null
+        },
+        canDelete: true,
+        deleteBlockedReason: null
+      }
+    ],
+    storage: {
+      workspacesRoot: '',
+      workspacesTotalBytes: null,
+      workspacesByRepo: [],
+      appDataRoot: '',
+      appDataTotalBytes: null,
+      appDataTopDirs: [],
+      scanning: false,
+      scannedAt: null,
+      cacheHits: 0,
+      cacheMisses: 0
+    },
+    logs: [],
+    warnings: []
+  }
+
+  let deletedEnv = ''
+  const host = mockHost({
+    requests: {
+      'hygiene.scan': (input) => (input?.environment === 'remote-dev' ? remoteSnap : localSnap),
+      'hygiene.deleteWorktree': (input) => {
+        deletedEnv = input.environment ?? ''
+        return {
+          ok: true,
+          worktreeId: input.worktreeId,
+          path: input.path,
+          patchPath: null,
+          branchDeleted: false,
+          detail: '[remote-dev] 已移除工作区 feat-remote'
+        }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  // Environment selector is visible and switches to remote-dev
+  await view.select({ label: '运行环境' }, 'remote-dev')
+  await view.settled()
+
+  assert.ok(view.find({ text: /远端环境（remote-dev）不支持直读远端磁盘/ }))
+  assert.ok(view.find({ text: /体积 —/ }))
+  assert.equal(view.find({ text: '打开' }), null)
+
+  // Remote delete confirmation shows mandatory strong warning
+  await view.press({ text: '删除' })
+  assert.ok(view.find({ text: /远端环境未探测本地未提交改动，请确认无未保存工作后再删除/ }))
+  await view.press({ text: '确认删除' })
+  assert.equal(deletedEnv, 'remote-dev')
+
+  // Storage tab shows honest remote degradation
+  await view.select({ label: '体检模块' }, 'storage')
+  assert.ok(view.find({ text: /远端环境不支持 C 盘存储体检/ }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])

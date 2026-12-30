@@ -35,6 +35,7 @@ import { formatBytes, formatClockTime, sortWorktrees } from './domain.ts'
 import type {
   AppDataDirEntry,
   DirtyDetail,
+  EnvironmentOption,
   HygieneSnapshot,
   SizesUpdatedPayload,
   WorktreeBucket,
@@ -48,6 +49,8 @@ type PendingDelete = {
   worktreeId: string
   path: string
   displayName: string
+  environment: string
+  isRemote: boolean
   backupPatchFirst: boolean
   deleteBranch: boolean
 }
@@ -64,6 +67,10 @@ const activeTab = atom<TabKey>('tab', 'worktrees', { persist: 'plugin' })
 const bucketFilter = atom<BucketFilter>('bucketFilter', 'all', { persist: 'plugin' })
 const sortBy = atom<WorktreeSortBy>('sortBy', 'size', { persist: 'plugin' })
 const includeMainRoots = atom<boolean>('includeMainRoots', false, { persist: 'plugin' })
+const selectedEnvironment = atom<string>('environment', 'local', { persist: 'plugin' })
+const knownEnvironments = atom<EnvironmentOption[]>([
+  { id: 'local', label: '本机', isRemote: false, platform: null }
+])
 const searchQuery = atom<string>('')
 
 const expandedDirtyIds = atom<Record<string, boolean>>({})
@@ -87,6 +94,8 @@ function bucketMeta(bucket: WorktreeBucket): { label: string; tone: Tone } {
       return { label: 'Dirty 僵尸', tone: 'warning' }
     case 'ahead_branch':
       return { label: '挂起分支', tone: 'neutral' }
+    case 'remote':
+      return { label: '远端工作区', tone: 'neutral' }
     case 'active':
       return { label: '活跃占用', tone: 'neutral' }
   }
@@ -94,7 +103,7 @@ function bucketMeta(bucket: WorktreeBucket): { label: string; tone: Tone } {
 
 function applySizesUpdate(payload: SizesUpdatedPayload): void {
   const current = read(snapshot)
-  if (!current) return
+  if (!current || current.isRemote) return
   if (
     typeof payload.scanId === 'number' &&
     typeof current.scanId === 'number' &&
@@ -118,16 +127,31 @@ function applySizesUpdate(payload: SizesUpdatedPayload): void {
   })
 }
 
-async function runScan(forceRefresh = false, showMainRoots?: boolean): Promise<void> {
+async function runScan(
+  forceRefresh = false,
+  showMainRoots?: boolean,
+  envOverride?: string
+): Promise<void> {
   const mySeq = ++scanRequestSeq
+  const targetEnv = envOverride ?? read(selectedEnvironment)
+  const prevSnap = read(snapshot)
+  const switchingEnv = Boolean(prevSnap && prevSnap.environment !== targetEnv)
+  if (switchingEnv) {
+    // Switching data scope clears previous environment snapshot so old host data is never misread.
+    set(snapshot, null)
+  }
   set(loading, true)
   set(errorMsg, null)
   try {
     const res = await plugin.request('hygiene.scan', {
       forceRefresh,
-      includeMainRoots: showMainRoots ?? read(includeMainRoots)
+      includeMainRoots: showMainRoots ?? read(includeMainRoots),
+      environment: targetEnv
     })
     if (mySeq !== scanRequestSeq) return
+    if (Array.isArray(res.environments) && res.environments.length > 0) {
+      set(knownEnvironments, res.environments)
+    }
     set(snapshot, res)
   } catch (err) {
     if (mySeq !== scanRequestSeq) return
@@ -137,6 +161,15 @@ async function runScan(forceRefresh = false, showMainRoots?: boolean): Promise<v
       set(loading, false)
     }
   }
+}
+
+function switchEnvironment(nextEnv: string): Promise<void> {
+  set(selectedEnvironment, nextEnv)
+  set(bucketFilter, 'all')
+  set(pendingDelete, null)
+  set(pendingCacheClean, null)
+  set(expandedDirtyIds, {})
+  return runScan(false, undefined, nextEnv)
 }
 
 async function toggleDirtyDetail(wt: WorktreeItem): Promise<void> {
@@ -196,6 +229,7 @@ async function confirmDeleteWorktree(): Promise<void> {
     const res = await plugin.request('hygiene.deleteWorktree', {
       worktreeId: target.worktreeId,
       path: target.path,
+      environment: target.environment,
       deleteBranch: target.deleteBranch,
       backupPatchFirst: target.backupPatchFirst
     })
@@ -243,6 +277,9 @@ export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('hygiene.sizesUpdated', (payload) => applySizesUpdate(payload)),
     plugin.on('hygiene.snapshotUpdated', (next) => {
+      if (next.environment !== read(selectedEnvironment)) {
+        return
+      }
       const current = read(snapshot)
       if (
         current &&
@@ -251,6 +288,9 @@ export function setup(ctx: PanelContext): void {
         next.scanId < current.scanId
       ) {
         return
+      }
+      if (Array.isArray(next.environments) && next.environments.length > 0) {
+        set(knownEnvironments, next.environments)
       }
       set(snapshot, next)
     })
@@ -290,9 +330,13 @@ function WorktreeCard(props: { wt: WorktreeItem; scanningSizes: boolean }) {
   const isThisBusy = busyId === wt.id
   const isAnyBusy = busyId !== null
 
-  const sizeLabel = formatBytes(wt.sizeBytes, {
-    scanning: scanningSizes && !wt.isMainWorktree
-  })
+  const sizeLabel = wt.isRemote
+    ? '体积 —'
+    : formatBytes(wt.sizeBytes, {
+        scanning: scanningSizes && !wt.isMainWorktree
+      })
+  const dirtyCount = wt.dirtyCount
+  const aheadCount = wt.aheadCount
 
   return (
     <Box
@@ -323,8 +367,20 @@ function WorktreeCard(props: { wt: WorktreeItem; scanningSizes: boolean }) {
         <Text size="xs" muted>
           {`${sizeLabel} · 闲置 ${wt.idleDays} 天`}
         </Text>
-        {wt.dirtyCount > 0 ? <Badge tone="warning">{`Dirty ${wt.dirtyCount}`}</Badge> : null}
-        {wt.aheadCount > 0 ? <Badge tone="neutral">{`Ahead +${wt.aheadCount}`}</Badge> : null}
+        {wt.isRemote ? (
+          <Text size="xs" muted>
+            · 脏状态 —
+          </Text>
+        ) : (
+          <>
+            {dirtyCount !== null && dirtyCount > 0 ? (
+              <Badge tone="warning">{`Dirty ${dirtyCount}`}</Badge>
+            ) : null}
+            {aheadCount !== null && aheadCount > 0 ? (
+              <Badge tone="neutral">{`Ahead +${aheadCount}`}</Badge>
+            ) : null}
+          </>
+        )}
       </Row>
 
       {wt.occupancy.conflict && wt.occupancy.conflictReason ? (
@@ -343,16 +399,18 @@ function WorktreeCard(props: { wt: WorktreeItem; scanningSizes: boolean }) {
 
       <Row justify="between" align="center" wrap gap="xs">
         <Row gap="xs" wrap align="center">
-          <Button
-            size="xs"
-            variant="ghost"
-            icon="folder"
-            tooltip="在资源管理器中打开目录"
-            onPress={() => handleOpenFolder(wt.path)}
-          >
-            打开
-          </Button>
-          {wt.dirtyCount > 0 ? (
+          {!wt.isRemote ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              icon="folder"
+              tooltip="在资源管理器中打开目录"
+              onPress={() => handleOpenFolder(wt.path)}
+            >
+              打开
+            </Button>
+          ) : null}
+          {!wt.isRemote && dirtyCount !== null && dirtyCount > 0 ? (
             <Button
               size="xs"
               variant="ghost"
@@ -360,14 +418,14 @@ function WorktreeCard(props: { wt: WorktreeItem; scanningSizes: boolean }) {
               tooltip="按需展开脏文件清单与精简 Diff"
               onPress={() => toggleDirtyDetail(wt)}
             >
-              {isExpanded ? '收起改动' : `脏改动 (${wt.dirtyCount})`}
+              {isExpanded ? '收起改动' : `脏改动 (${dirtyCount})`}
             </Button>
           ) : null}
         </Row>
 
         {wt.canDelete ? (
           <Row gap="xs" wrap align="center">
-            {wt.dirtyCount > 0 ? (
+            {!wt.isRemote && dirtyCount !== null && dirtyCount > 0 ? (
               <Button
                 size="xs"
                 variant="ghost"
@@ -380,6 +438,8 @@ function WorktreeCard(props: { wt: WorktreeItem; scanningSizes: boolean }) {
                     worktreeId: wt.id,
                     path: wt.path,
                     displayName: wt.displayName,
+                    environment: wt.environment,
+                    isRemote: false,
                     backupPatchFirst: true,
                     deleteBranch: false
                   })
@@ -393,13 +453,19 @@ function WorktreeCard(props: { wt: WorktreeItem; scanningSizes: boolean }) {
               variant="ghost"
               tone="danger"
               icon="delete"
-              tooltip="移除此 Orca 子工作区（需二次确认）"
+              tooltip={
+                wt.isRemote
+                  ? '通过 Orca 远端移除此子工作区（需二次确认）'
+                  : '移除此 Orca 子工作区（需二次确认）'
+              }
               disabled={isAnyBusy}
               onPress={() =>
                 set(pendingDelete, {
                   worktreeId: wt.id,
                   path: wt.path,
                   displayName: wt.displayName,
+                  environment: wt.environment,
+                  isRemote: wt.isRemote,
                   backupPatchFirst: false,
                   deleteBranch: false
                 })
@@ -472,12 +538,19 @@ function WorktreeCard(props: { wt: WorktreeItem; scanningSizes: boolean }) {
         <Callout
           tone="warning"
           title={
-            currentPending.backupPatchFirst
-              ? `二次确认：导出 .patch 后删除「${wt.displayName}」`
-              : `二次确认：删除工作区「${wt.displayName}」`
+            currentPending.isRemote
+              ? `二次确认：远端删除「${wt.displayName}」（${currentPending.environment}）`
+              : currentPending.backupPatchFirst
+                ? `二次确认：导出 .patch 后删除「${wt.displayName}」`
+                : `二次确认：删除工作区「${wt.displayName}」`
           }
         >
           <Stack gap="xs">
+            {currentPending.isRemote ? (
+              <Text size="xs" tone="warning" weight="medium">
+                远端环境未探测本地未提交改动，请确认无未保存工作后再删除
+              </Text>
+            ) : null}
             <Text size="xs">{`目标路径：${wt.path}`}</Text>
             <Checkbox
               label="同时安全删除已合并本地分支（--delete-branch）"
@@ -574,7 +647,9 @@ function RadarTab(props: { worktrees: readonly WorktreeItem[] }) {
             <Text size="xs" muted>
               {`活跃 ${wt.occupancy.activeSessionCount}/${wt.occupancy.totalSessionCount} · 终端 ${wt.occupancy.liveTerminalCount}`}
             </Text>
-            {wt.dirtyCount > 0 ? <Badge tone="warning">{`Dirty ${wt.dirtyCount}`}</Badge> : null}
+            {!wt.isRemote && wt.dirtyCount !== null && wt.dirtyCount > 0 ? (
+              <Badge tone="warning">{`Dirty ${wt.dirtyCount}`}</Badge>
+            ) : null}
           </Row>
 
           {wt.occupancy.conflictReason ? (
@@ -608,6 +683,30 @@ function StorageTab(props: { data: HygieneSnapshot }) {
   const confirmingDir = read(pendingCacheClean)
   const busyId = read(busyTargetId)
   const isAnyBusy = busyId !== null
+
+  if (props.data.isRemote) {
+    return (
+      <Stack gap="sm">
+        <KeyValue
+          label={`存储概览（远端：${props.data.environment}）`}
+          items={[
+            { label: 'Workspaces 总占用', value: '—' },
+            { label: 'AppData/orca 总占用', value: '—' },
+            { label: '说明', value: '远端环境不支持直读远端磁盘' }
+          ]}
+        />
+        <EmptyState
+          icon="cloud"
+          title="远端环境不支持 C 盘存储体检"
+          description="远端环境不支持直读远端磁盘，已提供工作区列表、占用雷达与远端删除。"
+        >
+          <Button size="xs" variant="outline" onPress={() => switchEnvironment('local')}>
+            切回本机查看存储体检
+          </Button>
+        </EmptyState>
+      </Stack>
+    )
+  }
 
   return (
     <Stack gap="sm">
@@ -806,6 +905,8 @@ export default function Panel() {
   const currentBucket = read(bucketFilter)
   const currentSort = read(sortBy)
   const showMainRoots = read(includeMainRoots)
+  const currentEnv = read(selectedEnvironment)
+  const envOptions = read(knownEnvironments)
   const rawQuery = read(searchQuery)
   const query = rawQuery.trim().toLowerCase()
   const currentNotice = read(notice)
@@ -838,7 +939,7 @@ export default function Panel() {
 
   return (
     <Stack gap="sm">
-      <Row justify="between" align="center" gap="xs">
+      <Row justify="between" align="center" gap="xs" wrap>
         <Row gap="xs" align="center">
           <Heading level={2}>Workspace Hygiene</Heading>
           {data ? <Badge tone="neutral">{`${data.counts.total} 子工作区`}</Badge> : null}
@@ -863,14 +964,38 @@ export default function Panel() {
         </Row>
       </Row>
 
+      {envOptions.length > 1 ? (
+        <Row justify="between" align="center" gap="xs">
+          <Text size="xs" muted>
+            运行环境
+          </Text>
+          <Box grow minWidth={140}>
+            <Select
+              label="运行环境"
+              labelHidden
+              value={currentEnv}
+              onChange={(nextEnv) => void switchEnvironment(nextEnv)}
+              options={envOptions.map((e) => ({ value: e.id, label: e.label }))}
+            />
+          </Box>
+        </Row>
+      ) : null}
+
       {err ? (
-        <Callout tone="danger" title="扫描失败">
-          <Row justify="between" align="center" gap="xs">
+        <Callout tone="danger" title={currentEnv !== 'local' ? `远端环境「${currentEnv}」连接失败` : '扫描失败'}>
+          <Stack gap="xs">
             <Text size="xs">{err}</Text>
-            <Button size="xs" variant="ghost" onPress={() => runScan(true)}>
-              重试
-            </Button>
-          </Row>
+            <Row gap="xs">
+              <Button size="xs" variant="outline" onPress={() => runScan(true)}>
+                重试
+              </Button>
+              {currentEnv !== 'local' ? (
+                <Button size="xs" variant="ghost" onPress={() => switchEnvironment('local')}>
+                  切回本机
+                </Button>
+              ) : null}
+            </Row>
+          </Stack>
         </Callout>
       ) : null}
 
@@ -912,6 +1037,14 @@ export default function Panel() {
           >
             <Tab value="worktrees" label={`体检 (${data.counts.total})`} icon="layers">
               <Stack gap="xs">
+                {data.isRemote ? (
+                  <Box padding="xs" radius="sm" background="muted">
+                    <Text size="xs" muted>
+                      {`远端环境（${data.environment}）不支持直读远端磁盘，体积与脏状态显示为 —；已提供工作区列表、占用雷达与远端删除。`}
+                    </Text>
+                  </Box>
+                ) : null}
+
                 <Toolbar label="状态分桶筛选" gap="xs">
                   <BucketChip
                     label="全部"
@@ -919,32 +1052,51 @@ export default function Panel() {
                     selected={currentBucket === 'all'}
                     onPress={() => set(bucketFilter, 'all')}
                   />
-                  <BucketChip
-                    label="可回收"
-                    count={data.counts.reclaimable}
-                    selected={currentBucket === 'reclaimable'}
-                    tone="success"
-                    onPress={() => set(bucketFilter, 'reclaimable')}
-                  />
-                  <BucketChip
-                    label="Dirty"
-                    count={data.counts.dirtyZombie}
-                    selected={currentBucket === 'dirty_zombie'}
-                    tone="warning"
-                    onPress={() => set(bucketFilter, 'dirty_zombie')}
-                  />
-                  <BucketChip
-                    label="挂起"
-                    count={data.counts.aheadBranch}
-                    selected={currentBucket === 'ahead_branch'}
-                    onPress={() => set(bucketFilter, 'ahead_branch')}
-                  />
-                  <BucketChip
-                    label="活跃"
-                    count={data.counts.active}
-                    selected={currentBucket === 'active'}
-                    onPress={() => set(bucketFilter, 'active')}
-                  />
+                  {data.isRemote ? (
+                    <>
+                      <BucketChip
+                        label="远端"
+                        count={data.counts.remote}
+                        selected={currentBucket === 'remote'}
+                        onPress={() => set(bucketFilter, 'remote')}
+                      />
+                      <BucketChip
+                        label="活跃"
+                        count={data.counts.active}
+                        selected={currentBucket === 'active'}
+                        onPress={() => set(bucketFilter, 'active')}
+                      />
+                    </>
+                  ) : (
+                    <>
+                      <BucketChip
+                        label="可回收"
+                        count={data.counts.reclaimable}
+                        selected={currentBucket === 'reclaimable'}
+                        tone="success"
+                        onPress={() => set(bucketFilter, 'reclaimable')}
+                      />
+                      <BucketChip
+                        label="Dirty"
+                        count={data.counts.dirtyZombie}
+                        selected={currentBucket === 'dirty_zombie'}
+                        tone="warning"
+                        onPress={() => set(bucketFilter, 'dirty_zombie')}
+                      />
+                      <BucketChip
+                        label="挂起"
+                        count={data.counts.aheadBranch}
+                        selected={currentBucket === 'ahead_branch'}
+                        onPress={() => set(bucketFilter, 'ahead_branch')}
+                      />
+                      <BucketChip
+                        label="活跃"
+                        count={data.counts.active}
+                        selected={currentBucket === 'active'}
+                        onPress={() => set(bucketFilter, 'active')}
+                      />
+                    </>
+                  )}
                   {data.counts.conflicts > 0 ? (
                     <BucketChip
                       label="冲突"

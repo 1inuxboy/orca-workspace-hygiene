@@ -16,9 +16,11 @@ import {
   sanitizeDiskCache
 } from './disk-cache.ts'
 import {
+  type RawHostEntry,
   type RawPsWorktree,
   assertAppDataCleanAllowed,
   assertWorktreeDeleteAllowed,
+  buildEnvironmentArgs,
   classifyAppDataDir,
   classifyWorktreeBucket,
   computeCounts,
@@ -26,8 +28,10 @@ import {
   deriveRepoName,
   evaluateDeleteGuard,
   evaluateOccupancy,
+  normalizeEnvironment,
   normalizeFsPath,
   parseGitPorcelain,
+  parseHostListEnvironments,
   stripRefsHeads
 } from './domain.ts'
 import type {
@@ -36,6 +40,7 @@ import type {
   DeleteWorktreeInput,
   DeleteWorktreeResult,
   DirtyDetail,
+  EnvironmentOption,
   HygieneSnapshot,
   OperationLogEntry,
   RepoStorageEntry,
@@ -248,33 +253,61 @@ export class HygieneService {
     }
   }
 
+  async listEnvironments(): Promise<EnvironmentOption[]> {
+    try {
+      const res = await this.runner.runOrcaJson<{ hosts?: RawHostEntry[] }>(
+        ['host', 'list', '--json'],
+        6_000
+      )
+      return parseHostListEnvironments(res.hosts, process.platform)
+    } catch {
+      return parseHostListEnvironments(undefined, process.platform)
+    }
+  }
+
   /**
-   * Fast scan (<300ms target for cached/git-only): returns worktrees, occupancy radar,
-   * and cached storage sizes immediately, then kicks off async progressive disk sizing.
+   * Fast scan: returns worktrees, occupancy radar, and cached storage sizes immediately,
+   * then kicks off async progressive disk sizing (local environment only).
    */
   async scanFast(options?: {
     forceRefresh?: boolean
     includeMainRoots?: boolean
+    environment?: string
     skipBackgroundScan?: boolean
   }): Promise<HygieneSnapshot> {
     const startedAt = this.now()
-    await this.ensureCacheLoaded()
+    const environment = normalizeEnvironment(options?.environment)
+    const isRemote = environment !== 'local'
+    const envArgs = buildEnvironmentArgs(environment)
     const warnings: string[] = []
 
-    const [listRes, psRes] = await Promise.all([
+    if (!isRemote) {
+      await this.ensureCacheLoaded()
+    }
+
+    const [environments, listRes, psRes] = await Promise.all([
+      this.listEnvironments(),
       this.runner
-        .runOrcaJson<{ worktrees?: RawListWorktree[] }>(['worktree', 'list', '--json'], 12_000)
+        .runOrcaJson<{ worktrees?: RawListWorktree[] }>(
+          ['worktree', 'list', '--json', ...envArgs],
+          isRemote ? 15_000 : 12_000
+        )
         .catch((err) => {
+          if (isRemote) {
+            throw new Error(
+              `远端环境 "${environment}" 连接失败或已离线：${err instanceof Error ? err.message : String(err)}`
+            )
+          }
           warnings.push(`读取 worktree 列表失败：${String(err)}`)
           return { worktrees: [] as RawListWorktree[] }
         }),
       this.runner
         .runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
-          ['worktree', 'ps', '--since', '30d', '--json'],
-          12_000
+          ['worktree', 'ps', '--since', '30d', '--json', ...envArgs],
+          isRemote ? 15_000 : 12_000
         )
         .catch((err) => {
-          warnings.push(`读取 worktree ps 占用态失败：${String(err)}`)
+          warnings.push(`读取占用态失败：${String(err)}`)
           return { worktrees: [] as RawPsWorktree[] }
         })
     ])
@@ -295,6 +328,50 @@ export class HygieneService {
       const branch = stripRefsHeads(raw.branch)
       const isMainWorktree = Boolean(raw.isMainWorktree)
       const ps = psById.get(raw.id) ?? psByPath.get(normalizeFsPath(raw.path))
+
+      if (isRemote) {
+        const occupancy = evaluateOccupancy(ps, null)
+        const lastActivityAt = Math.max(
+          raw.lastActivityAt ?? 0,
+          ps?.lastActivityAt ?? 0,
+          ps?.lastOutputAt ?? 0
+        )
+        const idleDays = computeIdleDays(lastActivityAt, nowMs)
+        const bucket = classifyWorktreeBucket({
+          isWorking: occupancy.isWorking,
+          dirtyCount: null,
+          aheadCount: null,
+          idleDays,
+          isRemote: true
+        })
+        const guard = evaluateDeleteGuard({ isMainWorktree, isWorking: occupancy.isWorking })
+        return {
+          id: raw.id,
+          environment,
+          isRemote: true,
+          repoName: deriveRepoName(raw.projectId, raw.path),
+          displayName: raw.displayName || path.basename(raw.path) || branch,
+          path: raw.path,
+          branch,
+          isMainWorktree,
+          isArchived: Boolean(raw.isArchived),
+          bucket,
+          dirtyCount: null,
+          stagedCount: null,
+          unstagedCount: null,
+          untrackedCount: null,
+          aheadCount: null,
+          baseRef: null,
+          idleDays,
+          lastActivityAt,
+          sizeBytes: null,
+          sizeCached: false,
+          occupancy,
+          canDelete: guard.canDelete,
+          deleteBlockedReason: guard.reason
+        }
+      }
+
       const preliminaryOccupancy = evaluateOccupancy(ps, 0)
       const shouldInspectGit =
         !isMainWorktree ||
@@ -324,13 +401,16 @@ export class HygieneService {
         isWorking: occupancy.isWorking,
         dirtyCount: gitInfo.dirtyCount,
         aheadCount: gitInfo.aheadCount,
-        idleDays
+        idleDays,
+        isRemote: false
       })
       const guard = evaluateDeleteGuard({ isMainWorktree, isWorking: occupancy.isWorking })
       const cacheEntry = !options?.forceRefresh ? this.diskCache[normalizeCacheKey(raw.path)] : undefined
 
       return {
         id: raw.id,
+        environment: 'local',
+        isRemote: false,
         repoName: deriveRepoName(raw.projectId, raw.path),
         displayName: raw.displayName || path.basename(raw.path) || branch,
         path: raw.path,
@@ -356,11 +436,41 @@ export class HygieneService {
 
     this.lastWorktrees = worktrees
 
+    const scanId = ++this.bgScanToken
+    const logs = await this.getLogs()
+
+    if (isRemote) {
+      const remoteStorage: StorageOverview = {
+        workspacesRoot: '',
+        workspacesTotalBytes: null,
+        workspacesByRepo: [],
+        appDataRoot: '',
+        appDataTotalBytes: null,
+        appDataTopDirs: [],
+        scanning: false,
+        scannedAt: null,
+        cacheHits: 0,
+        cacheMisses: 0
+      }
+      return {
+        scanId,
+        environment,
+        isRemote: true,
+        environments,
+        scannedAt: this.now(),
+        scanDurationMs: Math.max(0, this.now() - startedAt),
+        worktrees,
+        counts: computeCounts(worktrees),
+        storage: remoteStorage,
+        logs,
+        warnings
+      }
+    }
+
     const workspacesRoot = inferWorkspacesRootFromList(rawWorktrees, this.defaultWorkspacesRoot)
-    const [wsRepoDirs, appDataDirNames, logs] = await Promise.all([
+    const [wsRepoDirs, appDataDirNames] = await Promise.all([
       this.listTopDirNames(workspacesRoot),
-      this.listTopDirNames(this.appDataRoot),
-      this.getLogs()
+      this.listTopDirNames(this.appDataRoot)
     ])
 
     const wtCountByRepo = new Map<string, number>()
@@ -410,9 +520,11 @@ export class HygieneService {
       cacheMisses: 0
     }
 
-    const scanId = ++this.bgScanToken
     const snapshot: HygieneSnapshot = {
       scanId,
+      environment: 'local',
+      isRemote: false,
+      environments,
       scannedAt: this.now(),
       scanDurationMs: Math.max(0, this.now() - startedAt),
       worktrees,
@@ -689,12 +801,27 @@ export class HygieneService {
       throw err
     }
 
+    const environment = normalizeEnvironment(input.environment)
+    const isRemote = environment !== 'local'
+    const envArgs = buildEnvironmentArgs(environment)
+
+    if (isRemote && input.backupPatchFirst) {
+      const err = new Error('远端环境不支持导出本地 .patch 备份，请直接确认远端删除或在远端处理') as Error & {
+        code?: string
+      }
+      err.code = 'not_permitted'
+      throw err
+    }
+
     // Re-verify against live Orca state so main root or working worktrees can NEVER be deleted.
     const [listRes, psRes] = await Promise.all([
-      this.runner.runOrcaJson<{ worktrees?: RawListWorktree[] }>(['worktree', 'list', '--json'], 10_000),
+      this.runner.runOrcaJson<{ worktrees?: RawListWorktree[] }>(
+        ['worktree', 'list', '--json', ...envArgs],
+        12_000
+      ),
       this.runner.runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
-        ['worktree', 'ps', '--since', '30d', '--json'],
-        10_000
+        ['worktree', 'ps', '--since', '30d', '--json', ...envArgs],
+        12_000
       )
     ])
 
@@ -711,10 +838,11 @@ export class HygieneService {
       Boolean(targetList?.isMainWorktree) ||
       this.lastWorktrees.some(
         (w) =>
+          w.environment === environment &&
           (w.id === input.worktreeId || normalizeFsPath(w.path) === normalizeFsPath(input.path)) &&
           w.isMainWorktree
       )
-    const occupancy = evaluateOccupancy(targetPs, 0)
+    const occupancy = evaluateOccupancy(targetPs, isRemote ? null : 0)
     assertWorktreeDeleteAllowed({
       isMainWorktree,
       isWorking: occupancy.isWorking,
@@ -722,13 +850,13 @@ export class HygieneService {
     })
 
     let patchPath: string | null = null
-    if (input.backupPatchFirst) {
+    if (!isRemote && input.backupPatchFirst) {
       const label = targetList?.displayName || path.basename(input.path)
       patchPath = await this.exportPatchBackup(input.path, label)
     }
 
-    const rmArgs = ['worktree', 'rm', '--worktree', `id:${input.worktreeId}`, '--json']
-    if (input.backupPatchFirst) {
+    const rmArgs = ['worktree', 'rm', '--worktree', `id:${input.worktreeId}`, ...envArgs, '--json']
+    if (!isRemote && input.backupPatchFirst) {
       rmArgs.push('--force')
     }
     if (input.deleteBranch) {
@@ -742,7 +870,7 @@ export class HygieneService {
         branchDeleted = rmRes.branchDeleted
       }
     } catch (err) {
-      const detail = `删除工作区失败：${String(err)}`
+      const detail = `[${environment}] 删除工作区失败：${String(err)}`
       await this.appendLog({
         action: input.backupPatchFirst ? 'backup_and_delete' : 'delete_worktree',
         target: input.path,
@@ -752,10 +880,12 @@ export class HygieneService {
       throw err
     }
 
-    delete this.diskCache[normalizeCacheKey(input.path)]
-    await this.persistCache()
+    if (!isRemote) {
+      delete this.diskCache[normalizeCacheKey(input.path)]
+      await this.persistCache()
+    }
 
-    const detailParts = [`已移除工作区 ${path.basename(input.path)}`]
+    const detailParts = [`[${environment}] 已移除工作区 ${path.basename(input.path)}`]
     if (patchPath) detailParts.push(`备份：${patchPath}`)
     if (input.deleteBranch) {
       detailParts.push(branchDeleted === true ? '分支已安全删除' : '分支已保留（未合并或受保护）')

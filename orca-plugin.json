@@ -3,7 +3,14 @@
   "id": "orca-workspace-hygiene",
   "name": "Workspace Hygiene",
   "version": "0.1.0",
-  "description": "0 Token、纯 TS、秒级响应的 Orca 工作区体检插件：Worktree 四态分桶与安全清理、占用冲突雷达、Orca C 盘存储异步体检。",
+  "description": "0 Token、纯 TS、秒级响应的 Orca 工作区体检插件：Worktree 四态分桶与安全清理、占用冲突雷达、Orca C 盘存储异步体检与跨机远端环境切换。",
+  "author": {
+    "name": "1inuxboy",
+    "url": "https://github.com/1inuxboy"
+  },
+  "repository": "https://github.com/1inuxboy/orca-workspace-hygiene",
+  "homepage": "https://github.com/1inuxboy/orca-workspace-hygiene#readme",
+  "license": "MIT",
   "engines": {
     "orca": ">=1.4.248"
   },

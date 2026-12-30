@@ -26,7 +26,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('hygiene.scan', async (input) => {
     return service.scanFast({
       forceRefresh: Boolean(input?.forceRefresh),
-      includeMainRoots: Boolean(input?.includeMainRoots)
+      includeMainRoots: Boolean(input?.includeMainRoots),
+      environment: input?.environment
     })
   })
 
@@ -37,7 +38,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('hygiene.deleteWorktree', async (input) => {
     const result = await service.deleteWorktree(input)
     if (result.ok) {
-      const refreshed = await service.scanFast({ forceRefresh: false })
+      const refreshed = await service.scanFast({
+        forceRefresh: false,
+        environment: input.environment
+      })
       orca.panels.post('hygiene.snapshotUpdated', refreshed)
     }
     return result

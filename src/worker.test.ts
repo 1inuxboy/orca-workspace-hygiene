@@ -11,11 +11,13 @@ import {
 import {
   assertAppDataCleanAllowed,
   assertWorktreeDeleteAllowed,
+  buildEnvironmentArgs,
   classifyWorktreeBucket,
   computeCounts,
   evaluateOccupancy,
   formatBytes,
   parseGitPorcelain,
+  parseHostListEnvironments,
   sortWorktrees
 } from './domain.ts'
 import { HygieneService, STORAGE_KEY_OP_LOGS } from './hygiene-service.ts'
@@ -182,6 +184,41 @@ test('formatBytes distinguishes normal zero, loading, and unknown em-dash', () =
   assert.equal(formatBytes(1536), '1.5 KB')
 })
 
+test('parseHostListEnvironments and buildEnvironmentArgs parse paired remote Orca servers', () => {
+  const envs = parseHostListEnvironments(
+    [
+      { kind: 'local', name: 'this machine', id: 'local', platform: 'win32' },
+      { kind: 'ssh', name: 'raw-ssh-host', id: 'ssh-1', selector: '--host ssh:ssh-1' },
+      {
+        kind: 'environment',
+        name: 'remote-linux',
+        id: 'env-1',
+        platform: 'linux',
+        selector: '--environment remote-linux'
+      },
+      {
+        kind: 'environment',
+        name: 'remote-mac',
+        id: 'env-2',
+        platform: 'darwin',
+        selector: '--environment remote-mac'
+      }
+    ],
+    'win32'
+  )
+  assert.deepEqual(
+    envs.map((e) => ({ id: e.id, isRemote: e.isRemote })),
+    [
+      { id: 'local', isRemote: false },
+      { id: 'remote-linux', isRemote: true },
+      { id: 'remote-mac', isRemote: true }
+    ]
+  )
+  assert.deepEqual(buildEnvironmentArgs('local'), [])
+  assert.deepEqual(buildEnvironmentArgs(''), [])
+  assert.deepEqual(buildEnvironmentArgs('remote-linux'), ['--environment', 'remote-linux'])
+})
+
 test('safety guardrails block main root, working worktree, and protected AppData dirs', () => {
   assert.throws(
     () => assertWorktreeDeleteAllowed({ isMainWorktree: true, isWorking: false }),
@@ -269,6 +306,11 @@ test('HygieneService: dirty detail, patch backup + delete, guardrails, and AppDa
     const mockRunner: CommandRunner = {
       async runOrcaJson<T>(args: readonly string[]): Promise<T> {
         orcaCalls.push([...args])
+        if (args[0] === 'host' && args[1] === 'list') {
+          return {
+            hosts: [{ kind: 'local', name: 'this machine', id: 'local', platform: 'win32' }]
+          } as T
+        }
         if (args[0] === 'worktree' && args[1] === 'list') {
           return {
             worktrees: [
@@ -412,6 +454,114 @@ test('HygieneService: dirty detail, patch backup + delete, guardrails, and AppDa
   } finally {
     await fsp.rm(tmpRoot, { recursive: true, force: true })
   }
+})
+
+test('HygieneService remote environment skips local git/fs, avoids false Clean/0, and passes --environment on rm', async () => {
+  const orcaCalls: string[][] = []
+  let gitCalls = 0
+  const nowMs = Date.UTC(2026, 11, 30)
+
+  const mockRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      orcaCalls.push([...args])
+      if (args[0] === 'host' && args[1] === 'list') {
+        return {
+          hosts: [
+            { kind: 'local', name: 'this machine', id: 'local', platform: 'win32' },
+            {
+              kind: 'environment',
+              name: 'remote-dev',
+              id: 'env-1',
+              platform: 'linux',
+              selector: '--environment remote-dev'
+            }
+          ]
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return {
+          worktrees: [
+            {
+              id: 'r::feat',
+              projectId: 'git:sample-app',
+              path: '/home/dev/orca/workspaces/sample-app/feat-a',
+              branch: 'refs/heads/feat/a',
+              isMainWorktree: false,
+              displayName: 'feat-a',
+              lastActivityAt: nowMs - 4 * 86_400_000
+            }
+          ]
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return { worktrees: [] } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'rm') {
+        return { branchDeleted: false } as T
+      }
+      throw new Error(`Unexpected orca args: ${args.join(' ')}`)
+    },
+    async runGit() {
+      gitCalls += 1
+      return { stdout: '', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+
+  const svc = new HygieneService({
+    runner: mockRunner,
+    storage: createMemoryStore(),
+    now: () => nowMs
+  })
+
+  const snap = await svc.scanFast({ environment: 'remote-dev' })
+  assert.equal(snap.isRemote, true)
+  assert.equal(snap.environment, 'remote-dev')
+  assert.equal(gitCalls, 0)
+  assert.equal(snap.counts.reclaimable, 0)
+  assert.equal(snap.counts.dirtyZombie, 0)
+  assert.equal(snap.counts.remote, 1)
+  assert.equal(snap.worktrees[0].bucket, 'remote')
+  assert.equal(snap.worktrees[0].dirtyCount, null)
+  assert.equal(snap.worktrees[0].aheadCount, null)
+  assert.equal(snap.worktrees[0].sizeBytes, null)
+  assert.equal(snap.storage.workspacesTotalBytes, null)
+  assert.ok(
+    orcaCalls.some(
+      (c) => c[0] === 'worktree' && c[1] === 'list' && c.includes('--environment') && c.includes('remote-dev')
+    )
+  )
+
+  await assert.rejects(
+    () =>
+      svc.deleteWorktree({
+        worktreeId: 'r::feat',
+        path: '/home/dev/orca/workspaces/sample-app/feat-a',
+        environment: 'remote-dev',
+        backupPatchFirst: true
+      }),
+    /远端环境不支持导出本地/
+  )
+
+  const rmRes = await svc.deleteWorktree({
+    worktreeId: 'r::feat',
+    path: '/home/dev/orca/workspaces/sample-app/feat-a',
+    environment: 'remote-dev',
+    deleteBranch: true
+  })
+  assert.equal(rmRes.ok, true)
+  assert.ok(
+    orcaCalls.some(
+      (c) =>
+        c[0] === 'worktree' &&
+        c[1] === 'rm' &&
+        c.includes('--environment') &&
+        c.includes('remote-dev') &&
+        c.includes('--delete-branch')
+    )
+  )
 })
 
 test('worker entrypoint mounts and serves hygiene.logs with zero refusals', async () => {

@@ -1,5 +1,6 @@
 import type {
   DirtyFileEntry,
+  EnvironmentOption,
   HygieneCounts,
   SessionSummary,
   WorktreeBucket,
@@ -154,14 +155,87 @@ export function computeIdleDays(lastActivityAt: number, nowMs: number): number {
   return Math.floor(diffMs / 86_400_000)
 }
 
+export type RawHostEntry = {
+  kind?: string
+  name?: string
+  id?: string
+  selector?: string
+  platform?: string | null
+  machineName?: string
+}
+
+export function normalizeEnvironment(env?: string | null): string {
+  const trimmed = (env ?? '').trim()
+  if (!trimmed || trimmed.toLowerCase() === 'local') {
+    return 'local'
+  }
+  return trimmed
+}
+
+export function buildEnvironmentArgs(env?: string | null): string[] {
+  const normalized = normalizeEnvironment(env)
+  return normalized === 'local' ? [] : ['--environment', normalized]
+}
+
+export function parseHostListEnvironments(
+  rawHosts: readonly RawHostEntry[] | undefined,
+  localPlatform: string | null = null
+): EnvironmentOption[] {
+  const options: EnvironmentOption[] = []
+  const seen = new Set<string>(['local'])
+
+  const localEntry = Array.isArray(rawHosts)
+    ? rawHosts.find((h) => h.kind === 'local')
+    : undefined
+  options.push({
+    id: 'local',
+    label: '本机',
+    isRemote: false,
+    platform: localEntry?.platform ?? localPlatform
+  })
+
+  if (!Array.isArray(rawHosts)) {
+    return options
+  }
+
+  for (const host of rawHosts) {
+    if (host.kind !== 'environment') continue
+    let envId = (host.name ?? '').trim()
+    if (typeof host.selector === 'string') {
+      const match = host.selector.match(/--environment\s+([^\s]+)/)
+      if (match?.[1]) {
+        envId = match[1].trim()
+      }
+    }
+    if (!envId) {
+      envId = (host.id ?? '').trim()
+    }
+    if (!envId || seen.has(envId.toLowerCase())) continue
+    seen.add(envId.toLowerCase())
+    const platformTag = host.platform ? ` (${host.platform})` : ''
+    options.push({
+      id: envId,
+      label: `${host.name || envId}${platformTag}`,
+      isRemote: true,
+      platform: host.platform ?? null
+    })
+  }
+
+  return options
+}
+
 export function classifyWorktreeBucket(input: {
   isWorking: boolean
-  dirtyCount: number
-  aheadCount: number
+  dirtyCount: number | null
+  aheadCount: number | null
   idleDays: number
+  isRemote?: boolean
 }): WorktreeBucket {
   if (input.isWorking) {
     return 'active'
+  }
+  if (input.isRemote || input.dirtyCount === null || input.aheadCount === null) {
+    return 'remote'
   }
   if (input.dirtyCount > 0) {
     return input.idleDays >= DIRTY_ZOMBIE_IDLE_DAYS ? 'dirty_zombie' : 'active'
@@ -193,7 +267,7 @@ export type RawPsWorktree = {
 
 export function evaluateOccupancy(
   ps: RawPsWorktree | undefined,
-  dirtyCount: number
+  dirtyCount: number | null
 ): WorktreeOccupancy {
   if (!ps) {
     return {
@@ -235,6 +309,7 @@ export function evaluateOccupancy(
     conflict = true
     conflictReason = `${activeSessionCount} 个活跃会话并行占用同一工作区`
   } else if (
+    dirtyCount !== null &&
     dirtyCount > 0 &&
     ((activeSessionCount >= 1 && (sessions.length >= 2 || liveTerminalCount >= 1)) ||
       (liveTerminalCount >= 2 && sessions.length >= 1))
@@ -329,6 +404,7 @@ export function computeCounts(worktrees: readonly WorktreeItem[]): HygieneCounts
   let dirtyZombie = 0
   let aheadBranch = 0
   let active = 0
+  let remote = 0
   let conflicts = 0
   for (const wt of worktrees) {
     if (wt.occupancy.conflict) conflicts += 1
@@ -340,6 +416,7 @@ export function computeCounts(worktrees: readonly WorktreeItem[]): HygieneCounts
     if (wt.bucket === 'reclaimable') reclaimable += 1
     else if (wt.bucket === 'dirty_zombie') dirtyZombie += 1
     else if (wt.bucket === 'ahead_branch') aheadBranch += 1
+    else if (wt.bucket === 'remote') remote += 1
     else active += 1
   }
   return {
@@ -349,6 +426,7 @@ export function computeCounts(worktrees: readonly WorktreeItem[]): HygieneCounts
     dirtyZombie,
     aheadBranch,
     active,
+    remote,
     conflicts
   }
 }
