@@ -23,6 +23,7 @@ import {
   summarizeBatchSelection
 } from './domain.ts'
 import { HygieneService, STORAGE_KEY_OP_LOGS } from './hygiene-service.ts'
+import { STORAGE_KEY_HOST_LOCALE } from './i18n.ts'
 import {
   type BatchDeleteProgressEvent,
   COMMAND_OPEN_HYGIENE,
@@ -199,7 +200,8 @@ test('computeCounts excludes main root worktrees from reclaimable/dirtyZombie/ah
 
 test('formatBytes distinguishes normal zero, loading, and unknown em-dash', () => {
   assert.equal(formatBytes(0, { scanning: false }), '0 B')
-  assert.equal(formatBytes(null, { scanning: true }), '计算中…')
+  assert.equal(formatBytes(null, { scanning: true }), 'Calculating...')
+  assert.equal(formatBytes(null, { scanning: true, locale: 'zh-CN' }), '计算中…')
   assert.equal(formatBytes(null, { scanning: false }), '—')
   assert.equal(formatBytes(undefined, { scanning: false }), '—')
   assert.equal(formatBytes(1536), '1.5 KB')
@@ -242,12 +244,16 @@ test('parseHostListEnvironments and buildEnvironmentArgs parse paired remote Orc
 
 test('safety guardrails block main root, working worktree, and protected AppData dirs', () => {
   assert.throws(
-    () => assertWorktreeDeleteAllowed({ isMainWorktree: true, isWorking: false }),
+    () => assertWorktreeDeleteAllowed({ isMainWorktree: true, isWorking: false }, 'zh-CN'),
     /主仓 Root/
   )
   assert.throws(
-    () => assertWorktreeDeleteAllowed({ isMainWorktree: false, isWorking: true }),
+    () => assertWorktreeDeleteAllowed({ isMainWorktree: false, isWorking: true }, 'zh-CN'),
     /活跃占用/
+  )
+  assert.throws(
+    () => assertWorktreeDeleteAllowed({ isMainWorktree: true, isWorking: false }, 'en'),
+    /Main repository root/
   )
   assertWorktreeDeleteAllowed({ isMainWorktree: false, isWorking: false })
 
@@ -408,7 +414,8 @@ test('HygieneService: dirty detail, patch backup + delete, guardrails, and AppDa
       appDataRoot: appDataDir,
       workspacesRoot: path.join(tmpRoot, 'workspaces'),
       backupRoot: backupDir,
-      now: () => nowMs
+      now: () => nowMs,
+      getLocale: () => 'zh-CN'
     })
 
     const snap = await svc.scanFast({ skipBackgroundScan: true })
@@ -532,7 +539,8 @@ test('HygieneService remote environment skips local git/fs, avoids false Clean/0
   const svc = new HygieneService({
     runner: mockRunner,
     storage: createMemoryStore(),
-    now: () => nowMs
+    now: () => nowMs,
+    getLocale: () => 'zh-CN'
   })
 
   const snap = await svc.scanFast({ environment: 'remote-dev' })
@@ -885,7 +893,8 @@ test('daily reminder: local timezone midnight rollover (including 00:30 local) r
     snapshot: snap,
     settings,
     persisted: yesterdayPersisted,
-    now: earlyMorning
+    now: earlyMorning,
+    locale: 'zh-CN'
   })
 
   assert.equal(reminder.dateKey, '2026-12-31')
@@ -924,7 +933,8 @@ test('daily reminder: async sizing never fabricates 0 B from null and excludes d
     snapshot: snapWithNullSize,
     settings: DEFAULT_DAILY_REMINDER_SETTINGS,
     persisted: createEmptyPersistedReminderState(),
-    now
+    now,
+    locale: 'zh-CN'
   })
   assert.equal(r0.visible, true)
   assert.equal(r0.reclaimableBytes, null)
@@ -982,10 +992,11 @@ test('daily reminder: conflicts > 0 takes priority over daily reminder in status
     snapshot: snap,
     settings: DEFAULT_DAILY_REMINDER_SETTINGS,
     persisted: createEmptyPersistedReminderState(),
-    now
+    now,
+    locale: 'zh-CN'
   })
   assert.equal(reminder.visible, true)
-  const statusBar = computeStatusBarUpdate(snap, reminder)
+  const statusBar = computeStatusBarUpdate(snap, reminder, 'zh-CN')
   assert.equal(statusBar.tone, 'danger')
   assert.equal(statusBar.text, 'Hygiene · 2 冲突')
 })
@@ -1521,12 +1532,12 @@ test('smart batch preselection skips fresh (0-day) items and honest size summary
   assert.equal(pre.skippedFreshCount, 1)
   assert.deepEqual(pre.eligibleIds, ['old-1', 'old-2', 'old-unknown', 'fresh-today'])
 
-  const mixedSummary = summarizeBatchSelection(items, new Set(pre.selectedIds))
+  const mixedSummary = summarizeBatchSelection(items, new Set(pre.selectedIds), 'zh-CN')
   assert.equal(mixedSummary.selectedCount, 3)
   assert.equal(mixedSummary.unknownCount, 1)
   assert.match(mixedSummary.formattedTotal, /2\.5 GB（另有 1 项未知）/)
 
-  const unknownOnly = summarizeBatchSelection(items, new Set(['old-unknown']))
+  const unknownOnly = summarizeBatchSelection(items, new Set(['old-unknown']), 'zh-CN')
   assert.equal(unknownOnly.formattedTotal, '含 1 项未知体积')
 
   const knownOnly = summarizeBatchSelection(items, new Set(['old-1', 'fresh-today']))
@@ -1626,7 +1637,8 @@ test('HygieneService.batchDeleteWorktrees streams per-item progress, enforces wo
   const service = new HygieneService({
     runner: mockRunner,
     storage: store,
-    now: () => 1_798_600_000_000
+    now: () => 1_798_600_000_000,
+    getLocale: () => 'zh-CN'
   })
 
   await assert.rejects(
@@ -1870,6 +1882,118 @@ test('worker linkage: batchDeleteWorktrees clearing all reclaimable items auto-s
       assert.equal(lastBar?.text, 'Hygiene')
     } finally {
       await worker.deactivate()
+    }
+  } finally {
+    main.setWorkerTestDeps(undefined)
+    await fsp.rm(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('worker i18n: syncs host locale, persists to storage, and language setting drives reminder and statusBar.update', async () => {
+  const CJK_RE = /[\u4e00-\u9fff]/
+  const nowMs = new Date(2026, 11, 30, 10, 30, 0).getTime()
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-hygiene-i18n-'))
+  const wtDir = path.join(tmpRoot, 'acme', 'feat-clean')
+  await fsp.mkdir(wtDir, { recursive: true })
+
+  const mockRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'host' && args[1] === 'list') return { hosts: [] } as T
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return {
+          worktrees: [
+            {
+              id: 'wt-i18n',
+              projectId: 'p1',
+              displayName: 'feat-clean',
+              path: wtDir,
+              branch: 'refs/heads/feat/clean',
+              isMainWorktree: false,
+              lastActivityAt: nowMs - 3 * 24 * 60 * 60 * 1000
+            }
+          ]
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [] } as T
+      return {} as T
+    },
+    async runGit(): Promise<CommandResult> {
+      return { stdout: '## feat/clean...origin/main\n', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+
+  main.setWorkerTestDeps({
+    runner: mockRunner,
+    isCheckMode: true,
+    now: () => nowMs,
+    fallbackHostLocale: 'en-US',
+    serviceOverrides: {
+      workspacesRoot: tmpRoot,
+      appDataRoot: tmpRoot,
+      now: () => nowMs
+    }
+  })
+
+  try {
+    // 1. auto + en-US host locale -> pure English reminder & statusBar.update (zero CJK)
+    const hostEn = mockHost({
+      settings: { language: 'auto', dailyReminderEnabled: true, reminderHour: 9, minReclaimableCount: 1 }
+    })
+    const workerEn = await mountWorker(main, { host: hostEn })
+    try {
+      const snap = await workerEn.request('hygiene.scan', { forceRefresh: true, locale: 'en-US' })
+      assert.equal(hostEn.data().storage[STORAGE_KEY_HOST_LOCALE], 'en-US')
+      assert.equal(snap.reminder?.visible, true)
+      assert.equal(snap.reminder?.actionLabel, 'Reclaim')
+      assert.equal(CJK_RE.test(snap.reminder?.summary ?? ''), false)
+      assert.equal(snap.environments[0]?.label, 'Local')
+
+      const barEn = hostEn.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string }
+      assert.equal(CJK_RE.test(barEn.text), false)
+      assert.equal(CJK_RE.test(barEn.tooltip), false)
+      assert.match(barEn.text, /^Hygiene · 1 cleanable$/)
+
+      // Syncing zh-CN via hygiene.setLocale flips reminder & status bar to Chinese under auto
+      const setRes = await workerEn.request('hygiene.setLocale', { locale: 'zh-CN' })
+      assert.equal(setRes.locale, 'zh-CN')
+      assert.equal(hostEn.data().storage[STORAGE_KEY_HOST_LOCALE], 'zh-CN')
+      const barZh = hostEn.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string }
+      assert.equal(barZh.text, 'Hygiene · 1 待清')
+    } finally {
+      await workerEn.deactivate()
+    }
+
+    // 2. language='en' overrides zh-CN host locale -> pure English
+    const hostOverrideEn = mockHost({
+      settings: { language: 'en', dailyReminderEnabled: true, reminderHour: 9, minReclaimableCount: 1 }
+    })
+    const workerOverrideEn = await mountWorker(main, { host: hostOverrideEn })
+    try {
+      const snap = await workerOverrideEn.request('hygiene.scan', { forceRefresh: true, locale: 'zh-CN' })
+      assert.equal(snap.reminder?.actionLabel, 'Reclaim')
+      assert.equal(CJK_RE.test(snap.reminder?.summary ?? ''), false)
+      const bar = hostOverrideEn.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string }
+      assert.equal(CJK_RE.test(bar.text), false)
+      assert.equal(CJK_RE.test(bar.tooltip), false)
+    } finally {
+      await workerOverrideEn.deactivate()
+    }
+
+    // 3. language='zh-CN' overrides en-US host locale -> Chinese
+    const hostOverrideZh = mockHost({
+      settings: { language: 'zh-CN', dailyReminderEnabled: true, reminderHour: 9, minReclaimableCount: 1 }
+    })
+    const workerOverrideZh = await mountWorker(main, { host: hostOverrideZh })
+    try {
+      const snap = await workerOverrideZh.request('hygiene.scan', { forceRefresh: true, locale: 'en-US' })
+      assert.equal(snap.reminder?.actionLabel, '去回收')
+      const bar = hostOverrideZh.callsOf('statusBar.update').at(-1) as { text: string }
+      assert.equal(bar.text, 'Hygiene · 1 待清')
+    } finally {
+      await workerOverrideZh.deactivate()
     }
   } finally {
     main.setWorkerTestDeps(undefined)

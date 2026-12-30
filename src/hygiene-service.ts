@@ -15,6 +15,7 @@ import {
   normalizeCacheKey,
   sanitizeDiskCache
 } from './disk-cache.ts'
+import { getMessages, type SupportedLocale } from './i18n.ts'
 import {
   type RawHostEntry,
   type RawPsWorktree,
@@ -89,6 +90,7 @@ export type HygieneServiceOptions = {
   workspacesRoot?: string
   backupRoot?: string
   now?: () => number
+  getLocale?: () => SupportedLocale
   onSizesUpdated?: (payload: SizesUpdatedPayload) => void
   log?: (msg: string) => void
 }
@@ -135,6 +137,7 @@ export class HygieneService {
   private readonly defaultWorkspacesRoot: string
   private readonly backupRoot: string
   private readonly now: () => number
+  private readonly getLocale: () => SupportedLocale
   private readonly onSizesUpdated?: (payload: SizesUpdatedPayload) => void
   private readonly logFn?: (msg: string) => void
 
@@ -144,7 +147,8 @@ export class HygieneService {
   private lastWorktrees: WorktreeItem[] = []
 
   constructor(options: HygieneServiceOptions) {
-    this.runner = options.runner ?? new NodeCommandRunner()
+    this.getLocale = options.getLocale ?? (() => 'en')
+    this.runner = options.runner ?? new NodeCommandRunner(undefined, this.getLocale)
     this.storage = options.storage
     this.fsAdapter = options.fsAdapter ?? defaultDiskFs
     this.appDataRoot = options.appDataRoot ?? resolveOrcaAppDataRoot()
@@ -266,9 +270,9 @@ export class HygieneService {
         ['host', 'list', '--json'],
         6_000
       )
-      return parseHostListEnvironments(res.hosts, process.platform)
+      return parseHostListEnvironments(res.hosts, process.platform, this.getLocale())
     } catch {
-      return parseHostListEnvironments(undefined, process.platform)
+      return parseHostListEnvironments(undefined, process.platform, this.getLocale())
     }
   }
 
@@ -292,6 +296,8 @@ export class HygieneService {
       await this.ensureCacheLoaded()
     }
 
+    const locale = this.getLocale()
+    const m = getMessages(locale)
     const [environments, listRes, psRes] = await Promise.all([
       this.listEnvironments(),
       this.runner
@@ -302,10 +308,10 @@ export class HygieneService {
         .catch((err) => {
           if (isRemote) {
             throw new Error(
-              `远端环境 "${environment}" 连接失败或已离线：${err instanceof Error ? err.message : String(err)}`
+              m.remoteConnectFailed(environment, err instanceof Error ? err.message : String(err))
             )
           }
-          warnings.push(`读取 worktree 列表失败：${String(err)}`)
+          warnings.push(m.listWorktreesFailed(String(err)))
           return { worktrees: [] as RawListWorktree[] }
         }),
       this.runner
@@ -314,7 +320,7 @@ export class HygieneService {
           isRemote ? 15_000 : 12_000
         )
         .catch((err) => {
-          warnings.push(`读取占用态失败：${String(err)}`)
+          warnings.push(m.listOccupancyFailed(String(err)))
           return { worktrees: [] as RawPsWorktree[] }
         })
     ])
@@ -337,7 +343,7 @@ export class HygieneService {
       const ps = psById.get(raw.id) ?? psByPath.get(normalizeFsPath(raw.path))
 
       if (isRemote) {
-        const occupancy = evaluateOccupancy(ps, null)
+        const occupancy = evaluateOccupancy(ps, null, locale)
         const lastActivityAt = Math.max(
           raw.lastActivityAt ?? 0,
           ps?.lastActivityAt ?? 0,
@@ -351,7 +357,7 @@ export class HygieneService {
           idleDays,
           isRemote: true
         })
-        const guard = evaluateDeleteGuard({ isMainWorktree, isWorking: occupancy.isWorking })
+        const guard = evaluateDeleteGuard({ isMainWorktree, isWorking: occupancy.isWorking }, locale)
         return {
           id: raw.id,
           environment,
@@ -379,7 +385,7 @@ export class HygieneService {
         }
       }
 
-      const preliminaryOccupancy = evaluateOccupancy(ps, 0)
+      const preliminaryOccupancy = evaluateOccupancy(ps, 0, locale)
       const shouldInspectGit =
         !isMainWorktree ||
         includeMainRoots ||
@@ -397,7 +403,7 @@ export class HygieneService {
             aheadCount: 0,
             baseRef: branch
           }
-      const occupancy = evaluateOccupancy(ps, gitInfo.dirtyCount)
+      const occupancy = evaluateOccupancy(ps, gitInfo.dirtyCount, locale)
       const lastActivityAt = Math.max(
         raw.lastActivityAt ?? 0,
         ps?.lastActivityAt ?? 0,
@@ -411,7 +417,7 @@ export class HygieneService {
         idleDays,
         isRemote: false
       })
-      const guard = evaluateDeleteGuard({ isMainWorktree, isWorking: occupancy.isWorking })
+      const guard = evaluateDeleteGuard({ isMainWorktree, isWorking: occupancy.isWorking }, locale)
       const cacheEntry = !options?.forceRefresh ? this.diskCache[normalizeCacheKey(raw.path)] : undefined
 
       return {
@@ -501,7 +507,7 @@ export class HygieneService {
 
     const appDataTopDirs: AppDataDirEntry[] = appDataDirNames.map((name) => {
       const full = path.join(this.appDataRoot, name)
-      const cls = classifyAppDataDir(name)
+      const cls = classifyAppDataDir(name, this.getLocale())
       const cached = !options?.forceRefresh ? this.diskCache[normalizeCacheKey(full)] : undefined
       return {
         name,
@@ -587,7 +593,7 @@ export class HygieneService {
 
       for (const name of params.appDataDirNames) {
         const full = path.join(this.appDataRoot, name)
-        const cls = classifyAppDataDir(name)
+        const cls = classifyAppDataDir(name, this.getLocale())
         const cached = !params.forceRefresh ? this.diskCache[normalizeCacheKey(full)] : undefined
         appDataDirsMap.set(name, {
           name,
@@ -673,7 +679,7 @@ export class HygieneService {
       for (const name of params.appDataDirNames) {
         if (token !== this.bgScanToken) return
         const full = path.join(this.appDataRoot, name)
-        const cls = classifyAppDataDir(name)
+        const cls = classifyAppDataDir(name, this.getLocale())
         const res = await getOrComputeDirSize(full, this.diskCache, {
           fsAdapter: this.fsAdapter,
           forceRefresh: params.forceRefresh,
@@ -741,12 +747,15 @@ export class HygieneService {
       preview = untrackedFiles.map((f) => `?? ${f}`).join('\n')
     }
 
+    const m = getMessages(this.getLocale())
     return {
       worktreeId,
       path: wtPath,
       files: parsed.files,
-      diffStat: statParts.join('\n\n') || (untrackedFiles.length > 0 ? `${untrackedFiles.length} 个未跟踪文件` : '无 diff 统计'),
-      diffPreview: preview || '无文本 diff 内容',
+      diffStat:
+        statParts.join('\n\n') ||
+        (untrackedFiles.length > 0 ? m.untrackedFilesCount(untrackedFiles.length) : m.noDiffStat),
+      diffPreview: preview || m.noDiffPreview,
       untrackedFiles,
       truncated
     }
@@ -802,8 +811,10 @@ export class HygieneService {
   }
 
   async deleteWorktree(input: DeleteWorktreeInput): Promise<DeleteWorktreeResult> {
+    const locale = this.getLocale()
+    const m = getMessages(locale)
     if (!input.worktreeId || !input.path) {
-      const err = new Error('缺少 worktreeId 或 path') as Error & { code?: string }
+      const err = new Error(m.missingWorktreeIdOrPath) as Error & { code?: string }
       err.code = 'invalid_params'
       throw err
     }
@@ -813,7 +824,7 @@ export class HygieneService {
     const envArgs = buildEnvironmentArgs(environment)
 
     if (isRemote && input.backupPatchFirst) {
-      const err = new Error('远端环境不支持导出本地 .patch 备份，请直接确认远端删除或在远端处理') as Error & {
+      const err = new Error(m.remotePatchUnsupported) as Error & {
         code?: string
       }
       err.code = 'not_permitted'
@@ -849,12 +860,15 @@ export class HygieneService {
           (w.id === input.worktreeId || normalizeFsPath(w.path) === normalizeFsPath(input.path)) &&
           w.isMainWorktree
       )
-    const occupancy = evaluateOccupancy(targetPs, isRemote ? null : 0)
-    assertWorktreeDeleteAllowed({
-      isMainWorktree,
-      isWorking: occupancy.isWorking,
-      path: input.path
-    })
+    const occupancy = evaluateOccupancy(targetPs, isRemote ? null : 0, locale)
+    assertWorktreeDeleteAllowed(
+      {
+        isMainWorktree,
+        isWorking: occupancy.isWorking,
+        path: input.path
+      },
+      locale
+    )
 
     let patchPath: string | null = null
     if (!isRemote && input.backupPatchFirst) {
@@ -877,12 +891,12 @@ export class HygieneService {
         branchDeleted = rmRes.branchDeleted
       }
     } catch (err) {
-      const detail = `[${environment}] 删除工作区失败：${String(err)}`
+      const detail = m.deleteWorktreeFailed(environment, String(err))
       await this.appendLog({
         action: input.backupPatchFirst ? 'backup_and_delete' : 'delete_worktree',
         target: input.path,
         ok: false,
-        detail: patchPath ? `${detail}（备份已保留：${patchPath}）` : detail
+        detail: patchPath ? m.deleteFailedBackupKept(detail, patchPath) : detail
       })
       throw err
     }
@@ -892,12 +906,12 @@ export class HygieneService {
       await this.persistCache()
     }
 
-    const detailParts = [`[${environment}] 已移除工作区 ${path.basename(input.path)}`]
-    if (patchPath) detailParts.push(`备份：${patchPath}`)
+    const detailParts = [m.worktreeRemoved(environment, path.basename(input.path))]
+    if (patchPath) detailParts.push(m.backupLabel(patchPath))
     if (input.deleteBranch) {
-      detailParts.push(branchDeleted === true ? '分支已安全删除' : '分支已保留（未合并或受保护）')
+      detailParts.push(branchDeleted === true ? m.branchDeletedSafely : m.branchKeptProtected)
     }
-    const detail = detailParts.join('；')
+    const detail = detailParts.join('; ')
 
     await this.appendLog({
       action: input.backupPatchFirst ? 'backup_and_delete' : 'delete_worktree',
@@ -920,9 +934,11 @@ export class HygieneService {
     input: BatchDeleteWorktreesInput,
     onProgress?: (event: BatchDeleteProgressEvent) => void
   ): Promise<BatchDeleteWorktreesResult> {
+    const locale = this.getLocale()
+    const m = getMessages(locale)
     const environment = normalizeEnvironment(input.environment)
     if (environment !== 'local') {
-      const err = new Error('远端环境不支持批量一键回收，请逐项核验后删除') as Error & {
+      const err = new Error(m.batchRemoteUnsupported) as Error & {
         code?: string
       }
       err.code = 'not_permitted'
@@ -937,7 +953,7 @@ export class HygieneService {
       return true
     })
     if (targets.length === 0) {
-      const err = new Error('批量回收清单为空') as Error & { code?: string }
+      const err = new Error(m.batchListEmpty) as Error & { code?: string }
       err.code = 'invalid_params'
       throw err
     }
@@ -1031,7 +1047,7 @@ export class HygieneService {
       emit('item_deleting', target.worktreeId, displayName)
 
       const isMainWorktree = Boolean(targetList?.isMainWorktree) || Boolean(cachedWt?.isMainWorktree)
-      const preliminaryOccupancy = evaluateOccupancy(targetPs, 0)
+      const preliminaryOccupancy = evaluateOccupancy(targetPs, 0, locale)
 
       let dirtyCount: number | null = null
       let aheadCount: number | null = null
@@ -1042,17 +1058,20 @@ export class HygieneService {
         aheadCount = gitInfo.aheadCount
       }
 
-      const guard = evaluateBatchDeleteGuard({
-        environment,
-        existsInLiveList: Boolean(targetList),
-        isMainWorktree,
-        isWorking: preliminaryOccupancy.isWorking,
-        dirtyCount,
-        aheadCount
-      })
+      const guard = evaluateBatchDeleteGuard(
+        {
+          environment,
+          existsInLiveList: Boolean(targetList),
+          isMainWorktree,
+          isWorking: preliminaryOccupancy.isWorking,
+          dirtyCount,
+          aheadCount
+        },
+        locale
+      )
 
       if (!guard.allowed) {
-        const reason = guard.reason || '安全护栏拦截，未执行删除'
+        const reason = guard.reason || m.guardBlockedNoDelete
         itemStatuses[target.worktreeId] = 'failed'
         itemErrors[target.worktreeId] = reason
         failed += 1
@@ -1071,7 +1090,7 @@ export class HygieneService {
           action: 'batch_delete_worktree',
           target: livePath,
           ok: false,
-          detail: `[batch] 护栏拦截 ${displayName}：${reason}`
+          detail: m.batchGuardBlockedLog(displayName, reason)
         })
         emit('item_failed', target.worktreeId, displayName)
         continue
@@ -1096,13 +1115,13 @@ export class HygieneService {
           freedUnknownCount += 1
         }
 
-        const detailParts = [`[batch] 已回收 ${displayName}`]
+        const detailParts = [m.batchReclaimedLog(displayName)]
         if (deleteBranch) {
           detailParts.push(
-            branchDeleted === true ? '分支已安全删除' : '分支已保留（未合并或受保护）'
+            branchDeleted === true ? m.branchDeletedSafely : m.branchKeptProtected
           )
         }
-        const detail = detailParts.join('；')
+        const detail = detailParts.join('; ')
 
         itemStatuses[target.worktreeId] = 'deleted'
         succeeded += 1
@@ -1137,14 +1156,14 @@ export class HygieneService {
           status: 'failed',
           sizeBytes: knownSize,
           branchDeleted: null,
-          detail: `删除失败：${errMsg}`,
+          detail: m.deleteFailedShort(errMsg),
           error: errMsg
         })
         await this.appendLog({
           action: 'batch_delete_worktree',
           target: livePath,
           ok: false,
-          detail: `[batch] 回收失败 ${displayName}：${errMsg}`
+          detail: m.batchReclaimFailedLog(displayName, errMsg)
         })
         emit('item_failed', target.worktreeId, displayName)
       }
@@ -1154,11 +1173,11 @@ export class HygieneService {
       await this.persistCache()
     }
 
-    const freedText = formatFreedSpaceSummary(freedBytes, freedUnknownCount)
+    const freedText = formatFreedSpaceSummary(freedBytes, freedUnknownCount, locale)
     const detail =
       failed === 0
-        ? `回收完成：成功 ${succeeded} 项，释放 ${freedText}`
-        : `回收完成：成功 ${succeeded} 项，失败 ${failed} 项，已释放 ${freedText}`
+        ? m.batchSummarySuccess(succeeded, freedText)
+        : m.batchSummaryPartial(succeeded, failed, freedText)
 
     emit('completed', null, null, results)
 
@@ -1176,13 +1195,15 @@ export class HygieneService {
   }
 
   async cleanAppDataCache(dirName: string): Promise<CleanCacheResult> {
-    assertAppDataCleanAllowed(dirName)
+    const locale = this.getLocale()
+    const m = getMessages(locale)
+    assertAppDataCleanAllowed(dirName, locale)
 
     const resolvedRoot = path.resolve(this.appDataRoot)
     const targetDir = path.resolve(resolvedRoot, dirName)
     const rel = path.relative(resolvedRoot, targetDir)
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel !== dirName) {
-      const err = new Error(`路径越界拦截：${dirName}`) as Error & { code?: string }
+      const err = new Error(m.pathTraversalBlocked(dirName)) as Error & { code?: string }
       err.code = 'not_permitted'
       throw err
     }
@@ -1225,7 +1246,7 @@ export class HygieneService {
     const freedBytes = Math.max(0, beforeBytes - afterBytes)
     await this.persistCache()
 
-    const detail = `清理 ${dirName}：删除 ${removedEntries} 项${skippedEntries > 0 ? `，跳过 ${skippedEntries} 个占用中文件` : ''}`
+    const detail = m.cacheCleanedDetail(dirName, removedEntries, skippedEntries)
     await this.appendLog({
       action: 'clean_cache',
       target: targetDir,

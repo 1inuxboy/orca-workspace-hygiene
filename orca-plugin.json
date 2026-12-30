@@ -3,7 +3,7 @@
   "id": "workspace-hygiene",
   "name": "Workspace Hygiene",
   "version": "0.2.0",
-  "description": "Zero-token, pure-TypeScript Orca workspace hygiene plugin: four-bucket worktree health check, smart safe batch reclaim with streaming progress, once-daily UI reminder with auto-silencing status bar, multi-session occupancy radar, async disk cache audit, and cross-machine remote host switching.｜0 Token、纯 TS、秒级响应的 Orca 工作区体检插件：Worktree 四态分桶、智能预选安全批量回收、每日一次提醒与状态栏自动静默联动、占用冲突雷达、异步存储体检与跨机远端环境切换。",
+  "description": "Zero-token, pure-TypeScript Orca workspace hygiene plugin: four-bucket worktree health check, smart safe batch reclaim with streaming progress, once-daily UI reminder with auto-silencing status bar, multi-session occupancy radar, async disk cache audit, and cross-machine remote host switching.",
   "author": {
     "name": "1inuxboy",
     "url": "https://github.com/1inuxboy"
@@ -20,17 +20,17 @@
     {
       "path": "assets/screenshot-hygiene-batch.png",
       "alt": "Four-bucket worktree health check, once-daily reminder bar, smart preselection, batch reclaim manifest, and auto-silencing status bar",
-      "caption": "四态分桶 + 每日提醒 + 智能预选安全批量回收，清完自动静默状态栏 | Four-bucket check, daily reminder & safe batch reclaim"
+      "caption": "Four-bucket health check, once-daily reminder, smart batch reclaim & auto-silencing status bar"
     },
     {
       "path": "assets/screenshot-radar-dirty.png",
       "alt": "Multi-session worktree occupancy conflict radar locking active sessions with on-demand dirty diff preview and .patch backup guardrail",
-      "caption": "占用冲突雷达置顶锁删 + 脏改动按需 Diff 预览与 .patch 备份护栏 | Multi-session radar & dirty diff .patch guardrail"
+      "caption": "Multi-session occupancy conflict radar & dirty zombie diff preview with .patch backup guardrail"
     },
     {
       "path": "assets/screenshot-storage-remote.png",
       "alt": "Async Orca disk cache audit separating whitelisted caches from protected dirs, plus honest remote --environment host switching",
-      "caption": "异步存储体检（白名单缓存可清 vs 核心目录强保护）+ 远端诚实降级切换 | Async disk audit & honest remote switching"
+      "caption": "Async disk cache audit (whitelisted vs protected dirs) & honest remote --environment host switching"
     }
   ],
   "engines": {
@@ -68,46 +68,71 @@
     ],
     "settings": [
       {
+        "key": "language",
+        "title": "Display Language",
+        "description": "Follow Orca UI language automatically or force English / Simplified Chinese across the panel, daily reminder, and status bar.",
+        "type": "string",
+        "default": "auto",
+        "enum": ["auto", "en", "zh-CN"],
+        "enumLabels": [
+          "Follow Orca UI Language",
+          "English",
+          "简体中文"
+        ]
+      },
+      {
         "key": "dailyReminderEnabled",
-        "title": "开启每日清理提醒",
-        "description": "每日最多提醒一次可安全回收的 Worktree、长期 Dirty 僵尸或白名单 C 盘缓存。",
+        "title": "Enable Daily Cleanup Reminder",
+        "description": "Show at most one quiet UI reminder per day when reclaimable worktrees, stale dirty zombies, or whitelisted caches exceed thresholds.",
         "type": "boolean",
         "default": true
       },
       {
         "key": "reminderHour",
-        "title": "每日最早提醒时段",
-        "description": "按本机时间判断，早于该整点不会触发自动提醒。",
+        "title": "Earliest Daily Reminder Hour",
+        "description": "Local hour (0-23) before which the automatic daily check will not trigger.",
         "type": "integer",
         "default": 9,
         "enum": [0, 8, 9, 10, 12, 14, 18],
         "enumLabels": [
-          "00:00 后（全天）",
-          "08:00 后",
-          "09:00 后（默认）",
-          "10:00 后",
-          "12:00 后",
-          "14:00 后",
-          "18:00 后"
+          "After 00:00 (All Day)",
+          "After 08:00",
+          "After 09:00 (Default)",
+          "After 10:00",
+          "After 12:00",
+          "After 14:00",
+          "After 18:00"
         ]
       },
       {
         "key": "minReclaimableCount",
-        "title": "最少可处理项数",
-        "description": "当可回收与 Dirty 僵尸工作区总数达到该阈值时触发提醒。",
+        "title": "Minimum Actionable Items",
+        "description": "Minimum count of reclaimable and stale dirty worktrees required to surface the daily reminder.",
         "type": "integer",
         "default": 1,
         "enum": [1, 2, 3, 5, 10],
-        "enumLabels": ["1 项（默认）", "2 项", "3 项", "5 项", "10 项"]
+        "enumLabels": [
+          "1 item (Default)",
+          "2 items",
+          "3 items",
+          "5 items",
+          "10 items"
+        ]
       },
       {
         "key": "minReclaimableMB",
-        "title": "最低预计可释放体积（MB）",
-        "description": "默认 0（不限体积）；设为正值后，需等待安全可释放体积达标再提醒。",
+        "title": "Minimum Reclaimable Size (MB)",
+        "description": "Default 0 (no size gate). Set a positive value to wait until safely reclaimable space reaches this threshold.",
         "type": "integer",
         "default": 0,
         "enum": [0, 100, 500, 1024, 2048],
-        "enumLabels": ["不限（默认）", "100 MB", "500 MB", "1 GB", "2 GB"]
+        "enumLabels": [
+          "Unlimited (Default)",
+          "100 MB",
+          "500 MB",
+          "1 GB",
+          "2 GB"
+        ]
       }
     ]
   },

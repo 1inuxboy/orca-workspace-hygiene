@@ -1,6 +1,7 @@
 // Pure daily reminder evaluation and status-bar projection for Workspace Hygiene.
 // Zero I/O, zero token, strictly uses local timezone dates (never toISOString UTC dates).
 import { formatBytes } from './domain.ts'
+import { getMessages, type SupportedLocale } from './i18n.ts'
 import {
   STATUS_BAR_ITEM_ID,
   type DailyReminderSettings,
@@ -41,6 +42,7 @@ export type EvaluateDailyReminderInput = {
   settings: DailyReminderSettings
   persisted: PersistedDailyReminderState
   now?: Date | number
+  locale?: SupportedLocale
 }
 
 function toLocalDate(now?: Date | number): Date {
@@ -190,6 +192,7 @@ function buildReminderSummary(params: {
   reclaimableBytes: number | null
   cacheCleanableBytes: number | null
   estimatingSizes: boolean
+  locale: SupportedLocale
 }): string {
   const {
     actionKind,
@@ -197,40 +200,46 @@ function buildReminderSummary(params: {
     dirtyZombieCount,
     reclaimableBytes,
     cacheCleanableBytes,
-    estimatingSizes
+    estimatingSizes,
+    locale
   } = params
+  const m = getMessages(locale)
 
   if (actionKind === 'reclaimable') {
-    const parts = [`${reclaimableCount} 个可回收`]
+    const parts = [m.reminderReclaimablePart(reclaimableCount)]
     if (dirtyZombieCount > 0) {
-      parts.push(`${dirtyZombieCount} 个 Dirty 僵尸`)
+      parts.push(m.reminderDirtyPart(dirtyZombieCount))
     }
     const base = parts.join(' · ')
     if (reclaimableBytes === null) {
-      return `${base}（体积估算中…）`
+      return m.reminderEstimatingSuffix(base)
     }
     if (reclaimableBytes > 0) {
-      const sizeStr = formatBytes(reclaimableBytes)
-      return estimatingSizes ? `${base}（已知约 ${sizeStr}，估算中…）` : `${base}（约可释放 ${sizeStr}）`
+      const sizeStr = formatBytes(reclaimableBytes, { locale })
+      return estimatingSizes
+        ? m.reminderKnownEstimatingSuffix(base, sizeStr)
+        : m.reminderEstimatedFreeSuffix(base, sizeStr)
     }
     if (estimatingSizes) {
-      return `${base}（体积估算中…）`
+      return m.reminderEstimatingSuffix(base)
     }
     return base
   }
 
   if (actionKind === 'dirty_zombie') {
-    return `${dirtyZombieCount} 个长期 Dirty 僵尸待检视`
+    return m.reminderDirtyOnly(dirtyZombieCount)
   }
 
   if (cacheCleanableBytes !== null && cacheCleanableBytes > 0) {
-    return `白名单 C 盘缓存约 ${formatBytes(cacheCleanableBytes)} 可清理`
+    return m.reminderCacheWithSize(formatBytes(cacheCleanableBytes, { locale }))
   }
-  return '白名单 C 盘缓存可清理'
+  return m.reminderCacheGeneric
 }
 
 export function evaluateDailyReminder(input: EvaluateDailyReminderInput): DailyReminderState {
   const { snapshot, settings, persisted, now } = input
+  const locale: SupportedLocale = input.locale ?? 'en'
+  const m = getMessages(locale)
   const dateKey = getLocalDateKey(now)
   const hour = getLocalHour(now)
   const dismissedToday = persisted.dismissedDate === dateKey
@@ -244,7 +253,7 @@ export function evaluateDailyReminder(input: EvaluateDailyReminderInput): DailyR
       tone: 'accent',
       summary: '',
       actionKind: 'reclaimable',
-      actionLabel: '去回收',
+      actionLabel: m.reminderActionReclaim,
       reclaimableCount: 0,
       dirtyZombieCount: 0,
       reclaimableBytes: null,
@@ -317,7 +326,7 @@ export function evaluateDailyReminder(input: EvaluateDailyReminderInput): DailyR
   let meetsThreshold = false
   let actionKind: ReminderActionKind = 'reclaimable'
   let tone: 'accent' | 'warning' = 'accent'
-  let actionLabel = '去回收'
+  let actionLabel = m.reminderActionReclaim
 
   if (reclaimableCount > 0 && actionableCount >= settings.minReclaimableCount) {
     const sizeReady = minBytes <= 0 || (reclaimableBytes !== null && reclaimableBytes >= minBytes)
@@ -325,7 +334,7 @@ export function evaluateDailyReminder(input: EvaluateDailyReminderInput): DailyR
       meetsThreshold = true
       actionKind = 'reclaimable'
       tone = 'accent'
-      actionLabel = '去回收'
+      actionLabel = m.reminderActionReclaim
     }
   } else if (reclaimableCount === 0 && dirtyZombieCount > 0 && actionableCount >= settings.minReclaimableCount) {
     const sizeReady = minBytes <= 0 || (cacheCleanableBytes !== null && cacheCleanableBytes >= minBytes)
@@ -333,7 +342,7 @@ export function evaluateDailyReminder(input: EvaluateDailyReminderInput): DailyR
       meetsThreshold = true
       actionKind = 'dirty_zombie'
       tone = 'warning'
-      actionLabel = '去检视'
+      actionLabel = m.reminderActionInspect
     }
   }
 
@@ -341,7 +350,7 @@ export function evaluateDailyReminder(input: EvaluateDailyReminderInput): DailyR
     meetsThreshold = true
     actionKind = 'storage'
     tone = 'accent'
-    actionLabel = '去清理'
+    actionLabel = m.reminderActionClean
   }
 
   const visible =
@@ -357,7 +366,8 @@ export function evaluateDailyReminder(input: EvaluateDailyReminderInput): DailyR
         dirtyZombieCount,
         reclaimableBytes,
         cacheCleanableBytes,
-        estimatingSizes
+        estimatingSizes,
+        locale
       })
     : ''
 
@@ -378,37 +388,42 @@ export function evaluateDailyReminder(input: EvaluateDailyReminderInput): DailyR
   }
 }
 
-export function createDefaultStatusBarUpdate(): StatusBarUpdatePayload {
+export function createDefaultStatusBarUpdate(
+  locale: SupportedLocale = 'en'
+): StatusBarUpdatePayload {
+  const m = getMessages(locale)
   return {
     id: STATUS_BAR_ITEM_ID,
-    text: 'Hygiene',
+    text: m.statusBarDefaultText,
     tone: 'neutral',
-    tooltip: 'Open Workspace Hygiene'
+    tooltip: m.statusBarDefaultTooltip
   }
 }
 
 export function computeStatusBarUpdate(
   snapshot: HygieneSnapshot,
-  reminder: DailyReminderState
+  reminder: DailyReminderState,
+  locale: SupportedLocale = 'en'
 ): StatusBarUpdatePayload {
+  const m = getMessages(locale)
   if (snapshot.isRemote) {
-    return createDefaultStatusBarUpdate()
+    return createDefaultStatusBarUpdate(locale)
   }
 
   if (snapshot.counts.conflicts > 0) {
     return {
       id: STATUS_BAR_ITEM_ID,
-      text: truncateText(`Hygiene · ${snapshot.counts.conflicts} 冲突`, STATUS_BAR_TEXT_MAX_LEN),
+      text: truncateText(m.statusBarConflictsText(snapshot.counts.conflicts), STATUS_BAR_TEXT_MAX_LEN),
       tone: 'danger',
       tooltip: truncateText(
-        `Workspace Hygiene：检测到 ${snapshot.counts.conflicts} 个工作区占用冲突，点击查看占用雷达`,
+        m.statusBarConflictsTooltip(snapshot.counts.conflicts),
         STATUS_BAR_TOOLTIP_MAX_LEN
       )
     }
   }
 
   if (!reminder.visible) {
-    return createDefaultStatusBarUpdate()
+    return createDefaultStatusBarUpdate(locale)
   }
 
   let text: string
@@ -417,19 +432,19 @@ export function computeStatusBarUpdate(
       reminder.cacheCleanableBytes !== null &&
       reminder.cacheCleanableBytes >= STATUS_BAR_SIZE_THRESHOLD_BYTES
     ) {
-      text = `Hygiene · ${formatBytes(reminder.cacheCleanableBytes)}`
+      text = `Hygiene · ${formatBytes(reminder.cacheCleanableBytes, { locale })}`
     } else {
-      text = 'Hygiene · 缓存待清'
+      text = m.statusBarCacheText
     }
   } else if (
     reminder.actionKind === 'reclaimable' &&
     reminder.reclaimableBytes !== null &&
     reminder.reclaimableBytes >= STATUS_BAR_SIZE_THRESHOLD_BYTES
   ) {
-    text = `Hygiene · ${formatBytes(reminder.reclaimableBytes)}`
+    text = `Hygiene · ${formatBytes(reminder.reclaimableBytes, { locale })}`
   } else {
     const pendingCount = reminder.reclaimableCount + reminder.dirtyZombieCount
-    text = `Hygiene · ${pendingCount} 待清`
+    text = m.statusBarPendingText(pendingCount)
   }
 
   return {
@@ -437,7 +452,7 @@ export function computeStatusBarUpdate(
     text: truncateText(text, STATUS_BAR_TEXT_MAX_LEN),
     tone: reminder.actionKind === 'dirty_zombie' ? 'warning' : 'accent',
     tooltip: truncateText(
-      `Workspace Hygiene：${reminder.summary || '存在可清理工作区'}`,
+      m.statusBarReminderTooltip(reminder.summary || m.statusBarReminderFallbackSummary),
       STATUS_BAR_TOOLTIP_MAX_LEN
     )
   }

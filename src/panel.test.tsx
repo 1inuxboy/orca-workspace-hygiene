@@ -227,7 +227,7 @@ test('renders KPI strip, conflict banner, lazy dirty detail, two-step delete, an
     }
   })
 
-  const view = await mount(panel, { host })
+  const view = await mount(panel, { host, locale: 'zh-CN' })
 
   // Heading, conflict callout, and child guardrail visible; main root hidden by default
   assert.ok(view.find({ text: /Workspace Hygiene/ }))
@@ -382,7 +382,7 @@ test('remote environment switching shows honest degradation, strong delete warni
     }
   })
 
-  const view = await mount(panel, { host })
+  const view = await mount(panel, { host, locale: 'zh-CN' })
   // Environment selector is visible and switches to remote-dev
   await view.select({ label: '运行环境' }, 'remote-dev')
   await view.settled()
@@ -532,7 +532,7 @@ test('batch safe reclaim: smart preselection, manual toggle, two-step manifest, 
     }
   })
 
-  const view = await mount(panel, { host })
+  const view = await mount(panel, { host, locale: 'zh-CN' })
   await view.settled()
 
   // In "all" bucket, batch reclaim bar is hidden
@@ -633,7 +633,7 @@ test('batch safe reclaim: smart preselection, manual toggle, two-step manifest, 
 
   // Result summary lists failed item reason & keeps failed item visible in list
   assert.ok(view.find({ text: /回收完成：成功 1 项，失败 1 项，已释放 2\.0 GB/ }))
-  assert.ok(view.find({ text: /✕ silverfox：工作区存在 1 项未提交改动/ }))
+  assert.ok(view.find({ text: /✕ silverfox[:：]\s*工作区存在 1 项未提交改动/ }))
   assert.ok(view.find({ text: '可回收 2' }))
 
   // Dismiss result summary
@@ -683,7 +683,7 @@ test('daily reminder banner: renders compact strip, routes actions, dismisses, a
     }
   })
 
-  const view = await mount(panel, { host })
+  const view = await mount(panel, { host, locale: 'zh-CN' })
 
   // Conflict banner and daily reminder banner both render; reminder appears below conflict callout
   assert.ok(view.find({ text: /占用冲突预警：1 个工作区/ }))
@@ -772,8 +772,209 @@ test('daily reminder banner: hidden when reminder.visible is false, on remote en
       }
     }
   })
-  const viewError = await mount(panel, { host: hostError })
+  const viewError = await mount(panel, { host: hostError, locale: 'zh-CN' })
   assert.ok(viewError.find({ text: /scan exploded/ }))
   assert.equal(viewError.find({ text: '今日提醒' }), null)
   await viewError.unmount()
+})
+
+test('i18n: en-US renders zero CJK characters across tabs, zh-CN renders Chinese, and language setting overrides host locale', async () => {
+  const CJK_RE = /[\u4e00-\u9fff]/
+  const enSnap: HygieneSnapshot = {
+    scanId: 10,
+    environment: 'local',
+    isRemote: false,
+    environments: [
+      { id: 'local', label: 'Local', isRemote: false, platform: 'win32' },
+      { id: 'remote-dev', label: 'remote-dev (linux)', isRemote: true, platform: 'linux' }
+    ],
+    scannedAt: 1_798_600_000_000,
+    scanDurationMs: 18,
+    counts: {
+      total: 2,
+      mainRoots: 1,
+      reclaimable: 1,
+      dirtyZombie: 1,
+      aheadBranch: 0,
+      active: 0,
+      remote: 0,
+      conflicts: 1
+    },
+    worktrees: [
+      {
+        id: 'en::clean',
+        environment: 'local',
+        isRemote: false,
+        repoName: 'acme/web-console',
+        displayName: 'feat-clean',
+        path: '/ws/acme/feat-clean',
+        branch: 'feat/clean',
+        isMainWorktree: false,
+        isArchived: false,
+        bucket: 'reclaimable',
+        dirtyCount: 0,
+        stagedCount: 0,
+        unstagedCount: 0,
+        untrackedCount: 0,
+        aheadCount: 0,
+        baseRef: 'origin/main',
+        idleDays: 5,
+        lastActivityAt: 1_798_000_000_000,
+        sizeBytes: 512 * 1024 * 1024,
+        sizeCached: true,
+        occupancy: {
+          status: 'inactive',
+          isWorking: false,
+          liveTerminalCount: 0,
+          activeSessionCount: 0,
+          totalSessionCount: 0,
+          sessions: [],
+          conflict: false,
+          conflictReason: null
+        },
+        canDelete: true,
+        deleteBlockedReason: null
+      },
+      {
+        id: 'en::dirty',
+        environment: 'local',
+        isRemote: false,
+        repoName: 'acme/api-gateway',
+        displayName: 'exp-dirty',
+        path: '/ws/acme/exp-dirty',
+        branch: 'exp/dirty',
+        isMainWorktree: false,
+        isArchived: false,
+        bucket: 'dirty_zombie',
+        dirtyCount: 2,
+        stagedCount: 1,
+        unstagedCount: 1,
+        untrackedCount: 0,
+        aheadCount: 0,
+        baseRef: 'origin/main',
+        idleDays: 7,
+        lastActivityAt: 1_797_800_000_000,
+        sizeBytes: 256 * 1024 * 1024,
+        sizeCached: true,
+        occupancy: {
+          status: 'working',
+          isWorking: true,
+          liveTerminalCount: 1,
+          activeSessionCount: 2,
+          totalSessionCount: 2,
+          sessions: [{ agentType: 'codex', label: 'worker-1', state: 'working' }],
+          conflict: true,
+          conflictReason: '2 active sessions concurrently occupying this worktree'
+        },
+        canDelete: false,
+        deleteBlockedReason: 'Worktree is actively occupied (working) and cannot be deleted'
+      }
+    ],
+    storage: {
+      workspacesRoot: '/ws',
+      workspacesTotalBytes: 768 * 1024 * 1024,
+      workspacesByRepo: [
+        {
+          repoName: 'acme/web-console',
+          path: '/ws/acme/web-console',
+          sizeBytes: 512 * 1024 * 1024,
+          worktreeCount: 1,
+          cached: true
+        }
+      ],
+      appDataRoot: '/appdata/orca',
+      appDataTotalBytes: 120 * 1024 * 1024,
+      appDataTopDirs: [
+        {
+          name: 'Cache',
+          path: '/appdata/orca/Cache',
+          sizeBytes: 120 * 1024 * 1024,
+          cleanable: true,
+          protected: false,
+          note: 'Stateless cache directory, safe to clean',
+          cached: true
+        }
+      ],
+      scanning: false,
+      scannedAt: 1_798_600_000_000,
+      cacheHits: 1,
+      cacheMisses: 0
+    },
+    logs: [],
+    warnings: [],
+    reminder: {
+      visible: true,
+      dateKey: '2026-12-30',
+      tone: 'accent',
+      summary: '1 reclaimable (~512.0 MB reclaimable)',
+      actionKind: 'reclaimable',
+      actionLabel: 'Reclaim',
+      reclaimableCount: 1,
+      dirtyZombieCount: 1,
+      reclaimableBytes: 512 * 1024 * 1024,
+      cacheCleanableBytes: 120 * 1024 * 1024,
+      estimatingSizes: false,
+      dismissedToday: false,
+      dismissReason: null
+    }
+  }
+
+  // 1. en-US: zero CJK characters across Hygiene, Batch Reclaim, Radar, and Storage tabs
+  let receivedScanLocale: string | undefined
+  const hostEn = mockHost({
+    settings: { language: 'auto' },
+    requests: {
+      'hygiene.scan': (input) => {
+        receivedScanLocale = input?.locale
+        return enSnap
+      }
+    }
+  })
+  const viewEn = await mount(panel, { host: hostEn, locale: 'en-US' })
+  assert.equal(receivedScanLocale, 'en-US')
+  assert.equal(CJK_RE.test(JSON.stringify(viewEn.tree())), false)
+  assert.ok(viewEn.find({ text: 'Daily Check' }))
+  assert.ok(viewEn.find({ text: 'Reclaimable 1' }))
+
+  await viewEn.press({ text: 'Reclaimable 1' })
+  assert.equal(CJK_RE.test(JSON.stringify(viewEn.tree())), false)
+  assert.ok(viewEn.find({ text: 'Batch Reclaim (1)' }))
+
+  await viewEn.select({ label: 'Hygiene Modules' }, 'radar')
+  assert.equal(CJK_RE.test(JSON.stringify(viewEn.tree())), false)
+
+  await viewEn.select({ label: 'Hygiene Modules' }, 'storage')
+  assert.equal(CJK_RE.test(JSON.stringify(viewEn.tree())), false)
+  assert.deepEqual(viewEn.errors, [])
+  await viewEn.unmount()
+
+  // 2. zh-CN: renders Chinese UI automatically under language='auto'
+  const hostZh = mockHost({
+    settings: { language: 'auto' },
+    requests: { 'hygiene.scan': enSnap }
+  })
+  const viewZh = await mount(panel, { host: hostZh, locale: 'zh-CN' })
+  assert.ok(viewZh.find({ text: '今日提醒' }))
+  assert.ok(viewZh.find({ text: 'C 盘体检' }))
+  await viewZh.unmount()
+
+  // 3. language='en' override under zh-CN host locale forces pure English (zero CJK)
+  const hostForceEn = mockHost({
+    settings: { language: 'en' },
+    requests: { 'hygiene.scan': enSnap }
+  })
+  const viewForceEn = await mount(panel, { host: hostForceEn, locale: 'zh-CN' })
+  assert.equal(CJK_RE.test(JSON.stringify(viewForceEn.tree())), false)
+  assert.ok(viewForceEn.find({ text: 'Daily Check' }))
+  await viewForceEn.unmount()
+
+  // 4. language='zh-CN' override under en-US host locale forces Chinese
+  const hostForceZh = mockHost({
+    settings: { language: 'zh-CN' },
+    requests: { 'hygiene.scan': enSnap }
+  })
+  const viewForceZh = await mount(panel, { host: hostForceZh, locale: 'en-US' })
+  assert.ok(viewForceZh.find({ text: '今日提醒' }))
+  assert.ok(viewForceZh.find({ text: 'C 盘体检' }))
+  await viewForceZh.unmount()
 })

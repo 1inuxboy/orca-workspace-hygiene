@@ -5,6 +5,15 @@ import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { type CommandRunner, NodeCommandRunner } from './cli.ts'
 import { HygieneService, type HygieneServiceOptions } from './hygiene-service.ts'
 import {
+  detectFallbackSystemLocale,
+  getMessages,
+  normalizeLanguageSetting,
+  resolveLocale,
+  STORAGE_KEY_HOST_LOCALE,
+  type LanguageSetting,
+  type SupportedLocale
+} from './i18n.ts'
+import {
   COMMAND_OPEN_HYGIENE,
   PANEL_ID,
   type DailyReminderSettings,
@@ -51,6 +60,7 @@ export type WorkerTestDeps = {
   now?: () => number
   autoCheckDelayMs?: number
   watchIntervalMs?: number
+  fallbackHostLocale?: string
   serviceOverrides?: Partial<HygieneServiceOptions>
 }
 
@@ -116,7 +126,6 @@ export function createWorkerService(
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
-  const runner = testDepsOverride?.runner ?? new NodeCommandRunner()
   const isCheckMode = testDepsOverride?.isCheckMode ?? detectPluginCheckRuntime()
   const nowFn = testDepsOverride?.now ?? (() => Date.now())
   const autoCheckDelayMs = testDepsOverride?.autoCheckDelayMs ?? AUTO_CHECK_DELAY_MS
@@ -126,6 +135,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   let cachedPluginKey: string | null = null
   let latestLocalSnapshot: HygieneSnapshot | null = null
   let cachedSettings: DailyReminderSettings = { ...DEFAULT_DAILY_REMINDER_SETTINGS }
+  let cachedLanguageSetting: LanguageSetting = 'auto'
+  let cachedHostLocale: string | null = null
+  let hostLocaleLoaded = false
   let lastStatusBarPayload: StatusBarUpdatePayload | null = null
   let loggedSettingsDenied = false
   let autoCheckInFlight = false
@@ -133,12 +145,52 @@ export default function activate(orca: OrcaWorkerApi): void {
   let lastAutoCheckRunDate: string | null = null
   let lastDismissedDateMem: string | null = null
 
+  const getActiveLocale = (): SupportedLocale =>
+    resolveLocale(
+      cachedLanguageSetting,
+      cachedHostLocale ?? testDepsOverride?.fallbackHostLocale ?? detectFallbackSystemLocale()
+    )
+
+  const ensureHostLocaleLoaded = async (): Promise<void> => {
+    if (hostLocaleLoaded) return
+    hostLocaleLoaded = true
+    try {
+      const raw = await orca.storage.get(STORAGE_KEY_HOST_LOCALE)
+      if (typeof raw === 'string' && raw.trim()) {
+        cachedHostLocale = raw.trim()
+      }
+    } catch {
+      // ignore storage read error
+    }
+  }
+
+  const syncHostLocale = async (rawLocale?: string): Promise<void> => {
+    await ensureHostLocaleLoaded()
+    if (typeof rawLocale !== 'string' || !rawLocale.trim()) return
+    const next = rawLocale.trim()
+    if (cachedHostLocale === next) return
+    cachedHostLocale = next
+    try {
+      await orca.storage.set(STORAGE_KEY_HOST_LOCALE, next as never)
+    } catch (err) {
+      const code = extractErrorCode(err)
+      orca.log(`workspace-hygiene: host locale persist skipped (${code})`)
+    }
+  }
+
+  const runner =
+    testDepsOverride?.runner ?? new NodeCommandRunner(undefined, () => getActiveLocale())
+
   const readReminderSettings = async (): Promise<DailyReminderSettings> => {
+    await ensureHostLocaleLoaded()
     if (!orca.settings || typeof orca.settings.get !== 'function') {
+      cachedLanguageSetting = 'auto'
       return { ...DEFAULT_DAILY_REMINDER_SETTINGS }
     }
     try {
       const raw = await orca.settings.get()
+      const rawRecord = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : undefined
+      cachedLanguageSetting = normalizeLanguageSetting(rawRecord?.language)
       cachedSettings = parseReminderSettings(raw)
       return cachedSettings
     } catch (err) {
@@ -147,6 +199,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         loggedSettingsDenied = true
         orca.log(`workspace-hygiene: settings read degraded to defaults (${code})`)
       }
+      cachedLanguageSetting = 'auto'
       cachedSettings = { ...DEFAULT_DAILY_REMINDER_SETTINGS }
       return cachedSettings
     }
@@ -208,6 +261,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   ): Promise<HygieneSnapshot> => {
     const nowMs = nowFn()
     const settings = await readReminderSettings()
+    const locale = getActiveLocale()
     let persisted = await readPersistedReminder()
 
     // Remote snapshots never trigger local reminders or overwrite local status bar.
@@ -216,7 +270,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         snapshot,
         settings,
         persisted,
-        now: nowMs
+        now: nowMs,
+        locale
       })
       return { ...snapshot, reminder: remoteReminder }
     }
@@ -238,7 +293,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       snapshot,
       settings,
       persisted,
-      now: nowMs
+      now: nowMs,
+      locale
     })
 
     // After a user cleanup drops reclaimable items below threshold, auto-silence for today.
@@ -260,7 +316,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         snapshot,
         settings,
         persisted,
-        now: nowMs
+        now: nowMs,
+        locale
       })
     }
 
@@ -277,7 +334,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       await writePersistedReminder(persisted)
     }
 
-    await applyStatusBar(computeStatusBarUpdate(snapshot, reminder))
+    await applyStatusBar(computeStatusBarUpdate(snapshot, reminder, locale))
     return { ...snapshot, reminder }
   }
 
@@ -306,6 +363,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const service = createWorkerService(orca, {
     runner,
+    getLocale: () => getActiveLocale(),
     onSizesUpdated: (payload) => {
       void handleAsyncSizesUpdated(payload)
     },
@@ -385,7 +443,32 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   track(
+    orca.panels.handle('hygiene.setLocale', async (input) => {
+      await syncHostLocale(input?.locale)
+      await readReminderSettings()
+      const locale = getActiveLocale()
+      if (latestLocalSnapshot) {
+        const persisted = await readPersistedReminder()
+        const reminder = evaluateDailyReminder({
+          snapshot: latestLocalSnapshot,
+          settings: cachedSettings,
+          persisted,
+          now: nowFn(),
+          locale
+        })
+        await applyStatusBar(computeStatusBarUpdate(latestLocalSnapshot, reminder, locale))
+        orca.panels.post('hygiene.reminderUpdated', reminder)
+      }
+      return { locale }
+    })
+  )
+
+  track(
     orca.panels.handle('hygiene.scan', async (input) => {
+      if (input?.locale) {
+        await syncHostLocale(input.locale)
+      }
+      await readReminderSettings()
       const snap = await service.scanFast({
         forceRefresh: Boolean(input?.forceRefresh),
         includeMainRoots: Boolean(input?.includeMainRoots),
@@ -475,15 +558,17 @@ export default function activate(orca: OrcaWorkerApi): void {
       await writePersistedReminder(nextPersisted)
 
       let reminder: DailyReminderState
+      const settings = await readReminderSettings()
+      const locale = getActiveLocale()
       if (latestLocalSnapshot) {
-        const settings = await readReminderSettings()
         reminder = evaluateDailyReminder({
           snapshot: latestLocalSnapshot,
           settings,
           persisted: nextPersisted,
-          now: nowMs
+          now: nowMs,
+          locale
         })
-        await applyStatusBar(computeStatusBarUpdate(latestLocalSnapshot, reminder))
+        await applyStatusBar(computeStatusBarUpdate(latestLocalSnapshot, reminder, locale))
       } else {
         reminder = {
           visible: false,
@@ -491,7 +576,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           tone: 'accent',
           summary: '',
           actionKind: 'reclaimable',
-          actionLabel: '去回收',
+          actionLabel: getMessages(locale).reminderActionReclaim,
           reclaimableCount: 0,
           dirtyZombieCount: 0,
           reclaimableBytes: null,
@@ -500,7 +585,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           dismissedToday: true,
           dismissReason: 'user_dismissed'
         }
-        await applyStatusBar(createDefaultStatusBarUpdate())
+        await applyStatusBar(createDefaultStatusBarUpdate(locale))
       }
       orca.panels.post('hygiene.reminderUpdated', reminder)
       return reminder
@@ -515,14 +600,16 @@ export default function activate(orca: OrcaWorkerApi): void {
         void (async () => {
           const settings = await readReminderSettings()
           if (disposed || !latestLocalSnapshot) return
+          const locale = getActiveLocale()
           const persisted = await readPersistedReminder()
           const reminder = evaluateDailyReminder({
             snapshot: latestLocalSnapshot,
             settings,
             persisted,
-            now: nowFn()
+            now: nowFn(),
+            locale
           })
-          await applyStatusBar(computeStatusBarUpdate(latestLocalSnapshot, reminder))
+          await applyStatusBar(computeStatusBarUpdate(latestLocalSnapshot, reminder, locale))
           if (disposed) return
           orca.panels.post('hygiene.reminderUpdated', reminder)
         })()

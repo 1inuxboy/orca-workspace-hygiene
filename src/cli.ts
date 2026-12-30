@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process'
 import { statSync } from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { getMessages, type SupportedLocale } from './i18n.ts'
 
 export type CommandResult = {
   stdout: string
@@ -171,16 +172,19 @@ function execFileAsync(
 
 export class NodeCommandRunner implements CommandRunner {
   private readonly orcaBin: string
+  private readonly getLocale: () => SupportedLocale
 
-  constructor(orcaBin?: string) {
+  constructor(orcaBin?: string, getLocale?: () => SupportedLocale) {
     this.orcaBin = orcaBin ?? resolveOrcaCliBinary()
+    this.getLocale = getLocale ?? (() => 'en')
   }
 
   async runOrcaJson<T>(args: readonly string[], timeoutMs = 15_000): Promise<T> {
+    const m = getMessages(this.getLocale())
     const res = await execFileAsync(this.orcaBin, args, { timeoutMs })
     const trimmed = res.stdout.trim()
     if (!trimmed) {
-      throw new Error(`Orca CLI 返回空输出: orca ${args.join(' ')}`)
+      throw new Error(m.cliEmptyOutput(args.join(' ')))
     }
     let parsed: { ok?: boolean; result?: T; error?: { message?: string; code?: string } }
     try {
@@ -190,10 +194,10 @@ export class NodeCommandRunner implements CommandRunner {
         error?: { message?: string; code?: string }
       }
     } catch {
-      throw new Error(`无法解析 Orca CLI JSON 输出: ${trimmed.slice(0, 160)}`)
+      throw new Error(m.cliInvalidJson(trimmed.slice(0, 160)))
     }
     if (parsed.ok === false) {
-      const err = new Error(parsed.error?.message || `Orca CLI 执行失败`) as Error & {
+      const err = new Error(parsed.error?.message || m.cliExecFailed) as Error & {
         code?: string
       }
       err.code = parsed.error?.code || 'action_failed'
@@ -219,6 +223,7 @@ export class NodeCommandRunner implements CommandRunner {
   }
 
   async openFolder(targetPath: string): Promise<{ ok: boolean; detail: string }> {
+    const m = getMessages(this.getLocale())
     const platform = process.platform
     const cmd = platform === 'win32' ? 'explorer.exe' : platform === 'darwin' ? 'open' : 'xdg-open'
     const normalizedTarget = platform === 'win32' ? targetPath.replace(/\//g, '\\') : targetPath
@@ -229,9 +234,9 @@ export class NodeCommandRunner implements CommandRunner {
         windowsHide: true
       })
       child.unref()
-      return { ok: true, detail: `已打开目录：${normalizedTarget}` }
+      return { ok: true, detail: m.cliOpenedFolder(normalizedTarget) }
     } catch (err) {
-      return { ok: false, detail: `打开目录失败：${String(err)}` }
+      return { ok: false, detail: m.cliOpenFolderFailed(String(err)) }
     }
   }
 }

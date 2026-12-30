@@ -1,3 +1,4 @@
+import { getMessages, type SupportedLocale } from './i18n.ts'
 import type {
   DirtyFileEntry,
   EnvironmentOption,
@@ -179,8 +180,10 @@ export function buildEnvironmentArgs(env?: string | null): string[] {
 
 export function parseHostListEnvironments(
   rawHosts: readonly RawHostEntry[] | undefined,
-  localPlatform: string | null = null
+  localPlatform: string | null = null,
+  locale: SupportedLocale = 'en'
 ): EnvironmentOption[] {
+  const m = getMessages(locale)
   const options: EnvironmentOption[] = []
   const seen = new Set<string>(['local'])
 
@@ -189,7 +192,7 @@ export function parseHostListEnvironments(
     : undefined
   options.push({
     id: 'local',
-    label: '本机',
+    label: m.localEnvLabel,
     isRemote: false,
     platform: localEntry?.platform ?? localPlatform
   })
@@ -267,8 +270,10 @@ export type RawPsWorktree = {
 
 export function evaluateOccupancy(
   ps: RawPsWorktree | undefined,
-  dirtyCount: number | null
+  dirtyCount: number | null,
+  locale: SupportedLocale = 'en'
 ): WorktreeOccupancy {
+  const m = getMessages(locale)
   if (!ps) {
     return {
       status: 'inactive',
@@ -307,7 +312,7 @@ export function evaluateOccupancy(
 
   if (activeSessionCount >= 2) {
     conflict = true
-    conflictReason = `${activeSessionCount} 个活跃会话并行占用同一工作区`
+    conflictReason = m.conflictActiveSessions(activeSessionCount)
   } else if (
     dirtyCount !== null &&
     dirtyCount > 0 &&
@@ -315,7 +320,7 @@ export function evaluateOccupancy(
       (liveTerminalCount >= 2 && sessions.length >= 1))
   ) {
     conflict = true
-    conflictReason = `存在 ${dirtyCount} 项未提交改动且被多会话/终端交叉占用`
+    conflictReason = m.conflictDirtyCrossOccupancy(dirtyCount)
   }
 
   return {
@@ -330,68 +335,83 @@ export function evaluateOccupancy(
   }
 }
 
-export function evaluateDeleteGuard(input: {
-  isMainWorktree: boolean
-  isWorking: boolean
-}): { canDelete: boolean; reason: string | null } {
+export function evaluateDeleteGuard(
+  input: {
+    isMainWorktree: boolean
+    isWorking: boolean
+  },
+  locale: SupportedLocale = 'en'
+): { canDelete: boolean; reason: string | null } {
+  const m = getMessages(locale)
   if (input.isMainWorktree) {
-    return { canDelete: false, reason: '主仓 Root 受保护，禁止删除' }
+    return { canDelete: false, reason: m.guardMainRootProtected }
   }
   if (input.isWorking) {
-    return { canDelete: false, reason: '当前工作区处于活跃占用状态（working），禁止删除' }
+    return { canDelete: false, reason: m.guardActiveWorking }
   }
   return { canDelete: true, reason: null }
 }
 
-export function assertWorktreeDeleteAllowed(input: {
-  isMainWorktree: boolean
-  isWorking: boolean
-  path?: string
-}): void {
-  const guard = evaluateDeleteGuard(input)
+export function assertWorktreeDeleteAllowed(
+  input: {
+    isMainWorktree: boolean
+    isWorking: boolean
+    path?: string
+  },
+  locale: SupportedLocale = 'en'
+): void {
+  const guard = evaluateDeleteGuard(input, locale)
   if (!guard.canDelete) {
-    const err = new Error(guard.reason || '禁止删除受保护的工作区') as Error & { code?: string }
+    const err = new Error(guard.reason || getMessages(locale).guardProtectedFallback) as Error & {
+      code?: string
+    }
     err.code = 'not_permitted'
     throw err
   }
 }
 
-export function classifyAppDataDir(dirName: string): {
+export function classifyAppDataDir(
+  dirName: string,
+  locale: SupportedLocale = 'en'
+): {
   cleanable: boolean
   protected: boolean
   note: string
 } {
+  const m = getMessages(locale)
   if (CLEANABLE_APPDATA_DIRS.has(dirName)) {
     return {
       cleanable: true,
       protected: false,
-      note: '无状态缓存目录，可安全清理'
+      note: m.cacheStatelessNote
     }
   }
   if (PROTECTED_APPDATA_DIRS.has(dirName)) {
     return {
       cleanable: false,
       protected: true,
-      note: '核心会话/凭证/历史目录，强保护永不触碰'
+      note: m.cacheProtectedNote
     }
   }
   return {
     cleanable: false,
     protected: true,
-    note: '默认只读展示（非白名单缓存）'
+    note: m.cacheReadOnlyNote
   }
 }
 
-export function assertAppDataCleanAllowed(dirName: string): void {
+export function assertAppDataCleanAllowed(
+  dirName: string,
+  locale: SupportedLocale = 'en'
+): void {
+  const m = getMessages(locale)
   if (!dirName || dirName.includes('/') || dirName.includes('\\') || dirName.includes('..')) {
-    const err = new Error(`非法目录名：${dirName}`) as Error & { code?: string }
+    const err = new Error(m.invalidDirName(dirName)) as Error & { code?: string }
     err.code = 'invalid_params'
     throw err
   }
   if (PROTECTED_APPDATA_DIRS.has(dirName) || !CLEANABLE_APPDATA_DIRS.has(dirName)) {
-    const err = new Error(
-      `安全护栏拦截：目录 "${dirName}" 不在无状态缓存白名单内，禁止清理`
-    ) as Error & { code?: string }
+    const err = new Error(m.guardCacheNotWhitelisted(dirName)) as Error & { code?: string }
     err.code = 'not_permitted'
     throw err
   }
@@ -449,10 +469,10 @@ export function sortWorktrees(
 
 export function formatBytes(
   bytes: number | null | undefined,
-  options?: { scanning?: boolean }
+  options?: { scanning?: boolean; locale?: SupportedLocale }
 ): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) {
-    return options?.scanning ? '计算中…' : '—'
+    return options?.scanning ? getMessages(options.locale).calculatingSize : '—'
   }
   if (bytes < 1024) {
     return `${bytes} B`
@@ -526,20 +546,23 @@ export type BatchSelectionSummary = {
 
 export function formatFreedSpaceSummary(
   knownBytes: number,
-  unknownCount: number
+  unknownCount: number,
+  locale: SupportedLocale = 'en'
 ): string {
+  const m = getMessages(locale)
   if (unknownCount <= 0) {
-    return formatBytes(Math.max(0, knownBytes))
+    return formatBytes(Math.max(0, knownBytes), { locale })
   }
   if (knownBytes > 0) {
-    return `${formatBytes(knownBytes)}（另有 ${unknownCount} 项未知）`
+    return m.freedSpaceWithUnknown(formatBytes(knownBytes, { locale }), unknownCount)
   }
-  return `含 ${unknownCount} 项未知体积`
+  return m.freedSpaceAllUnknown(unknownCount)
 }
 
 export function summarizeBatchSelection(
   items: readonly WorktreeItem[],
-  selectedIds: ReadonlySet<string>
+  selectedIds: ReadonlySet<string>,
+  locale: SupportedLocale = 'en'
 ): BatchSelectionSummary {
   let selectedCount = 0
   let knownBytes = 0
@@ -554,7 +577,7 @@ export function summarizeBatchSelection(
     }
   }
   const formattedTotal =
-    selectedCount === 0 ? '0 B' : formatFreedSpaceSummary(knownBytes, unknownCount)
+    selectedCount === 0 ? '0 B' : formatFreedSpaceSummary(knownBytes, unknownCount, locale)
   return {
     selectedCount,
     knownBytes,
@@ -563,40 +586,47 @@ export function summarizeBatchSelection(
   }
 }
 
-export function evaluateBatchDeleteGuard(input: {
-  environment: string
-  existsInLiveList: boolean
-  isMainWorktree: boolean
-  isWorking: boolean
-  dirtyCount: number | null
-  aheadCount: number | null
-}): { allowed: boolean; reason: string | null } {
+export function evaluateBatchDeleteGuard(
+  input: {
+    environment: string
+    existsInLiveList: boolean
+    isMainWorktree: boolean
+    isWorking: boolean
+    dirtyCount: number | null
+    aheadCount: number | null
+  },
+  locale: SupportedLocale = 'en'
+): { allowed: boolean; reason: string | null } {
+  const m = getMessages(locale)
   if (normalizeEnvironment(input.environment) !== 'local') {
-    return { allowed: false, reason: '远端环境不支持批量一键回收，请逐项核验后删除' }
+    return { allowed: false, reason: m.batchRemoteUnsupported }
   }
   if (!input.existsInLiveList) {
-    return { allowed: false, reason: '工作区已不存在或已被移除，已跳过' }
+    return { allowed: false, reason: m.batchWorktreeMissing }
   }
-  const baseGuard = evaluateDeleteGuard({
-    isMainWorktree: input.isMainWorktree,
-    isWorking: input.isWorking
-  })
+  const baseGuard = evaluateDeleteGuard(
+    {
+      isMainWorktree: input.isMainWorktree,
+      isWorking: input.isWorking
+    },
+    locale
+  )
   if (!baseGuard.canDelete) {
     return { allowed: false, reason: baseGuard.reason }
   }
   if (input.dirtyCount === null) {
-    return { allowed: false, reason: '无法确认工作区 Git 状态，安全拦截批量回收' }
+    return { allowed: false, reason: m.batchGitStatusUnknown }
   }
   if (input.dirtyCount > 0) {
     return {
       allowed: false,
-      reason: `工作区存在 ${input.dirtyCount} 项未提交改动（Dirty），已移出批量回收保护范围`
+      reason: m.batchDirtyBlocked(input.dirtyCount)
     }
   }
   if (typeof input.aheadCount === 'number' && input.aheadCount > 0) {
     return {
       allowed: false,
-      reason: `工作区存在 ${input.aheadCount} 个未推送提交（Ahead），已移出批量回收保护范围`
+      reason: m.batchAheadBlocked(input.aheadCount)
     }
   }
   return { allowed: true, reason: null }

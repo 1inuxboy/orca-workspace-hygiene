@@ -274,9 +274,13 @@ declare module 'orca' {
   interface PluginRequests {
     /** Fast scan of worktrees, occupancy radar, and cached storage sizes. */
     'hygiene.scan': {
-      input: { forceRefresh?: boolean; includeMainRoots?: boolean; environment?: string } | undefined
+      input:
+        | { forceRefresh?: boolean; includeMainRoots?: boolean; environment?: string; locale?: string }
+        | undefined
       output: HygieneSnapshot
     }
+    /** Syncs Orca UI locale from panel to worker and returns the active resolved locale. */
+    'hygiene.setLocale': { input: { locale: string }; output: { locale: 'en' | 'zh-CN' } }
     /** On-demand dirty file list and compact diff/untracked preview for a worktree. */
     'hygiene.dirtyDetail': { input: { worktreeId: string; path: string }; output: DirtyDetail }
     /** Safely deletes a non-root, non-working worktree (optionally backing up a .patch first). */
