@@ -21,7 +21,7 @@ import {
   sortWorktrees
 } from './domain.ts'
 import { HygieneService, STORAGE_KEY_OP_LOGS } from './hygiene-service.ts'
-import type { WorktreeItem } from './protocol.ts'
+import { COMMAND_OPEN_HYGIENE, PANEL_ID, type WorktreeItem } from './protocol.ts'
 import * as main from './worker.ts'
 
 function createMemoryStore() {
@@ -577,4 +577,124 @@ test('worker entrypoint mounts and serves hygiene.logs with zero refusals', asyn
   assert.equal(res.logs.length, 1)
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
+})
+
+test('workspaceHygiene.open resolves pluginKey, opens panel, caches key, and handles no_workspace gracefully', async () => {
+  const calls: string[][] = []
+  let failOpenWithNoWorkspace = false
+
+  const mockRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      calls.push([...args])
+      if (args[0] === 'plugin' && args[1] === 'list') {
+        return {
+          plugins: [
+            { pluginKey: 'local.other', panels: [{ id: 'other-panel' }] },
+            { pluginKey: 'local.workspace-hygiene', panels: [{ id: PANEL_ID }] }
+          ]
+        } as T
+      }
+      if (args[0] === 'plugin' && args[1] === 'open') {
+        if (failOpenWithNoWorkspace) {
+          const err = new Error('No active workspace') as Error & { code?: string }
+          err.code = 'no_workspace'
+          throw err
+        }
+        return { opened: true } as T
+      }
+      throw new Error(`Unexpected orca args: ${args.join(' ')}`)
+    },
+    async runGit() {
+      return { stdout: '', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+
+  main.setWorkerTestDeps({ runner: mockRunner, isCheckMode: false })
+  try {
+    const worker = await mountWorker(main, { host: mockHost() })
+    try {
+      const first = await worker.command(COMMAND_OPEN_HYGIENE)
+      assert.deepEqual(first, {
+        ok: true,
+        opened: true,
+        pluginKey: 'local.workspace-hygiene'
+      })
+      assert.deepEqual(calls, [
+        ['plugin', 'list', '--json'],
+        ['plugin', 'open', 'local.workspace-hygiene', '--panel', PANEL_ID, '--json']
+      ])
+
+      // Second invocation reuses cached pluginKey without calling plugin list again
+      const second = await worker.command(COMMAND_OPEN_HYGIENE)
+      assert.deepEqual(second, {
+        ok: true,
+        opened: true,
+        pluginKey: 'local.workspace-hygiene'
+      })
+      assert.equal(calls.length, 3)
+      assert.deepEqual(calls[2], [
+        'plugin',
+        'open',
+        'local.workspace-hygiene',
+        '--panel',
+        PANEL_ID,
+        '--json'
+      ])
+
+      // Handles no_workspace (e.g. Bot full-page view) without crashing or noisy error logs
+      failOpenWithNoWorkspace = true
+      const noWs = await worker.command(COMMAND_OPEN_HYGIENE)
+      assert.deepEqual(noWs, {
+        ok: false,
+        opened: false,
+        code: 'no_workspace'
+      })
+      assert.deepEqual(worker.logs, [])
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    main.setWorkerTestDeps(undefined)
+  }
+})
+
+test('workspaceHygiene.open reports not_found when plugin key is missing from plugin list', async () => {
+  const mockRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'plugin' && args[1] === 'list') {
+        return { plugins: [] } as T
+      }
+      throw new Error(`Unexpected orca args: ${args.join(' ')}`)
+    },
+    async runGit() {
+      return { stdout: '', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+
+  main.setWorkerTestDeps({ runner: mockRunner, isCheckMode: false })
+  try {
+    const worker = await mountWorker(main, { host: mockHost() })
+    try {
+      const res = await worker.command(COMMAND_OPEN_HYGIENE)
+      assert.deepEqual(res, {
+        ok: false,
+        opened: false,
+        code: 'not_found'
+      })
+      assert.equal(worker.logs.length, 1)
+      assert.match(worker.logs[0], /plugin key not found/)
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    main.setWorkerTestDeps(undefined)
+  }
 })

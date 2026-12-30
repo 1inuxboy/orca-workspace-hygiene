@@ -22,9 +22,26 @@
       {
         "id": "workspace-hygiene",
         "title": "Workspace Hygiene",
-        "icon": "gauge",
+        "icon": "database",
         "entry": "src/panel.tsx",
         "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "workspace-hygiene-entry",
+        "text": "Hygiene",
+        "icon": "database",
+        "tone": "neutral",
+        "tooltip": "Open Workspace Hygiene",
+        "command": "workspaceHygiene.open"
+      }
+    ],
+    "commands": [
+      {
+        "id": "workspaceHygiene.open",
+        "title": "Open Workspace Hygiene",
+        "when": "global"
       }
     ]
   },

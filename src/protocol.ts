@@ -1,5 +1,8 @@
 // Shared panel <-> worker contract and domain types for Workspace Hygiene.
 
+export const PANEL_ID = 'workspace-hygiene'
+export const COMMAND_OPEN_HYGIENE = 'workspaceHygiene.open'
+
 export type WorktreeBucket = 'reclaimable' | 'dirty_zombie' | 'ahead_branch' | 'active' | 'remote'
 
 export type WorktreeSortBy = 'size' | 'idleDays'
