@@ -1,0 +1,364 @@
+import type {
+  DirtyFileEntry,
+  HygieneCounts,
+  SessionSummary,
+  WorktreeBucket,
+  WorktreeItem,
+  WorktreeOccupancy,
+  WorktreeSortBy
+} from './protocol.ts'
+
+export const DIRTY_ZOMBIE_IDLE_DAYS = 3
+
+/** Explicit allowlist of stateless cache dirs under %APPDATA%/orca that may be cleaned. */
+export const CLEANABLE_APPDATA_DIRS: ReadonlySet<string> = new Set([
+  'logs',
+  'acp-temp',
+  'Cache',
+  'Code Cache',
+  'GPUCache'
+])
+
+/** Explicitly protected sensitive/stateful dirs under %APPDATA%/orca (never touched). */
+export const PROTECTED_APPDATA_DIRS: ReadonlySet<string> = new Set([
+  'agy-sessions',
+  'ai-vault',
+  'bot-memory-history',
+  'antigravity-accounts',
+  'codex-accounts',
+  'codex-account-history',
+  'profiles',
+  'plugins-data',
+  'plugins',
+  'agent-session-runtimes',
+  'agent-session-attachments',
+  'codex-runtime-home',
+  'IndexedDB',
+  'Local Storage',
+  'Session Storage'
+])
+
+export const ACTIVE_AGENT_STATES: ReadonlySet<string> = new Set([
+  'working',
+  'permission',
+  'blocked',
+  'waiting',
+  'running'
+])
+
+export function normalizeFsPath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+export function stripRefsHeads(branch: string | null | undefined): string {
+  if (!branch) {
+    return '(detached)'
+  }
+  return branch.replace(/^refs\/heads\//, '')
+}
+
+export function deriveRepoName(projectId?: string | null, worktreePath?: string | null): string {
+  if (projectId && projectId.trim()) {
+    const cleaned = projectId.replace(/\.git$/i, '').replace(/\/+$/, '')
+    const parts = cleaned.split(/[/:]/).filter(Boolean)
+    if (parts.length > 0) {
+      return parts[parts.length - 1]
+    }
+  }
+  if (worktreePath && worktreePath.trim()) {
+    const normalized = worktreePath.replace(/\\/g, '/').replace(/\/+$/, '')
+    const parts = normalized.split('/').filter(Boolean)
+    const wsIndex = parts.findIndex((seg) => seg.toLowerCase() === 'workspaces')
+    if (wsIndex >= 0 && parts.length > wsIndex + 1) {
+      return parts[wsIndex + 1]
+    }
+    if (parts.length > 0) {
+      return parts[parts.length - 1]
+    }
+  }
+  return 'unknown-repo'
+}
+
+export function parseGitPorcelain(stdout: string): {
+  dirtyCount: number
+  stagedCount: number
+  unstagedCount: number
+  untrackedCount: number
+  files: DirtyFileEntry[]
+} {
+  const files: DirtyFileEntry[] = []
+  let stagedCount = 0
+  let unstagedCount = 0
+  let untrackedCount = 0
+
+  const lines = stdout.split(/\r?\n/)
+  for (const rawLine of lines) {
+    if (rawLine.length < 3) {
+      continue
+    }
+    const x = rawLine[0]
+    const y = rawLine[1]
+    const filePath = rawLine.slice(3).trim()
+    if (!filePath) {
+      continue
+    }
+    if (x === '?' && y === '?') {
+      untrackedCount += 1
+      files.push({ status: '??', filePath, category: 'untracked' })
+      continue
+    }
+    const hasStaged = x !== ' ' && x !== '?'
+    const hasUnstaged = y !== ' ' && y !== '?'
+    if (hasStaged) {
+      stagedCount += 1
+    }
+    if (hasUnstaged) {
+      unstagedCount += 1
+    }
+    files.push({
+      status: `${x}${y}`.trim() || 'M',
+      filePath,
+      category: hasStaged && !hasUnstaged ? 'staged' : 'unstaged'
+    })
+  }
+
+  return {
+    dirtyCount: files.length,
+    stagedCount,
+    unstagedCount,
+    untrackedCount,
+    files
+  }
+}
+
+export function computeIdleDays(lastActivityAt: number, nowMs: number): number {
+  if (!Number.isFinite(lastActivityAt) || lastActivityAt <= 0) {
+    return 0
+  }
+  const diffMs = Math.max(0, nowMs - lastActivityAt)
+  return Math.floor(diffMs / 86_400_000)
+}
+
+export function classifyWorktreeBucket(input: {
+  isWorking: boolean
+  dirtyCount: number
+  aheadCount: number
+  idleDays: number
+}): WorktreeBucket {
+  if (input.isWorking) {
+    return 'active'
+  }
+  if (input.dirtyCount > 0) {
+    return input.idleDays >= DIRTY_ZOMBIE_IDLE_DAYS ? 'dirty_zombie' : 'active'
+  }
+  if (input.aheadCount > 0) {
+    return 'ahead_branch'
+  }
+  return 'reclaimable'
+}
+
+export type RawPsAgent = {
+  state?: string | null
+  agentType?: string | null
+  conversationName?: string | null
+  displayName?: string | null
+  taskTitle?: string | null
+}
+
+export type RawPsWorktree = {
+  worktreeId?: string
+  path?: string
+  status?: string
+  isActive?: boolean
+  liveTerminalCount?: number
+  lastActivityAt?: number
+  lastOutputAt?: number
+  agents?: RawPsAgent[]
+}
+
+export function evaluateOccupancy(
+  ps: RawPsWorktree | undefined,
+  dirtyCount: number
+): WorktreeOccupancy {
+  if (!ps) {
+    return {
+      status: 'inactive',
+      isWorking: false,
+      liveTerminalCount: 0,
+      activeSessionCount: 0,
+      totalSessionCount: 0,
+      sessions: [],
+      conflict: false,
+      conflictReason: null
+    }
+  }
+
+  const rawAgents = Array.isArray(ps.agents) ? ps.agents : []
+  const sessions: SessionSummary[] = rawAgents.map((agent, idx) => ({
+    label:
+      agent.conversationName ||
+      agent.displayName ||
+      agent.taskTitle ||
+      `${agent.agentType || 'agent'} #${idx + 1}`,
+    agentType: agent.agentType || 'agent',
+    state: agent.state || 'unknown'
+  }))
+
+  const activeAgents = sessions.filter((s) => ACTIVE_AGENT_STATES.has(s.state.toLowerCase()))
+  const activeSessionCount = activeAgents.length
+  const liveTerminalCount = typeof ps.liveTerminalCount === 'number' ? ps.liveTerminalCount : 0
+  const status = (ps.status || 'inactive').toLowerCase()
+  const isWorking =
+    status === 'working' ||
+    status === 'permission' ||
+    activeSessionCount > 0
+
+  let conflict = false
+  let conflictReason: string | null = null
+
+  if (activeSessionCount >= 2) {
+    conflict = true
+    conflictReason = `${activeSessionCount} 个活跃会话并行占用同一工作区`
+  } else if (
+    dirtyCount > 0 &&
+    ((activeSessionCount >= 1 && (sessions.length >= 2 || liveTerminalCount >= 1)) ||
+      (liveTerminalCount >= 2 && sessions.length >= 1))
+  ) {
+    conflict = true
+    conflictReason = `存在 ${dirtyCount} 项未提交改动且被多会话/终端交叉占用`
+  }
+
+  return {
+    status,
+    isWorking,
+    liveTerminalCount,
+    activeSessionCount,
+    totalSessionCount: sessions.length,
+    sessions,
+    conflict,
+    conflictReason
+  }
+}
+
+export function evaluateDeleteGuard(input: {
+  isMainWorktree: boolean
+  isWorking: boolean
+}): { canDelete: boolean; reason: string | null } {
+  if (input.isMainWorktree) {
+    return { canDelete: false, reason: '主仓 Root 受保护，禁止删除' }
+  }
+  if (input.isWorking) {
+    return { canDelete: false, reason: '当前工作区处于活跃占用状态（working），禁止删除' }
+  }
+  return { canDelete: true, reason: null }
+}
+
+export function assertWorktreeDeleteAllowed(input: {
+  isMainWorktree: boolean
+  isWorking: boolean
+  path?: string
+}): void {
+  const guard = evaluateDeleteGuard(input)
+  if (!guard.canDelete) {
+    const err = new Error(guard.reason || '禁止删除受保护的工作区') as Error & { code?: string }
+    err.code = 'not_permitted'
+    throw err
+  }
+}
+
+export function classifyAppDataDir(dirName: string): {
+  cleanable: boolean
+  protected: boolean
+  note: string
+} {
+  if (CLEANABLE_APPDATA_DIRS.has(dirName)) {
+    return {
+      cleanable: true,
+      protected: false,
+      note: '无状态缓存目录，可安全清理'
+    }
+  }
+  if (PROTECTED_APPDATA_DIRS.has(dirName)) {
+    return {
+      cleanable: false,
+      protected: true,
+      note: '核心会话/凭证/历史目录，强保护永不触碰'
+    }
+  }
+  return {
+    cleanable: false,
+    protected: true,
+    note: '默认只读展示（非白名单缓存）'
+  }
+}
+
+export function assertAppDataCleanAllowed(dirName: string): void {
+  if (!dirName || dirName.includes('/') || dirName.includes('\\') || dirName.includes('..')) {
+    const err = new Error(`非法目录名：${dirName}`) as Error & { code?: string }
+    err.code = 'invalid_params'
+    throw err
+  }
+  if (PROTECTED_APPDATA_DIRS.has(dirName) || !CLEANABLE_APPDATA_DIRS.has(dirName)) {
+    const err = new Error(
+      `安全护栏拦截：目录 "${dirName}" 不在无状态缓存白名单内，禁止清理`
+    ) as Error & { code?: string }
+    err.code = 'not_permitted'
+    throw err
+  }
+}
+
+export function computeCounts(worktrees: readonly WorktreeItem[]): HygieneCounts {
+  let reclaimable = 0
+  let dirtyZombie = 0
+  let aheadBranch = 0
+  let active = 0
+  let conflicts = 0
+  for (const wt of worktrees) {
+    if (wt.bucket === 'reclaimable') reclaimable += 1
+    else if (wt.bucket === 'dirty_zombie') dirtyZombie += 1
+    else if (wt.bucket === 'ahead_branch') aheadBranch += 1
+    else active += 1
+    if (wt.occupancy.conflict) conflicts += 1
+  }
+  return {
+    total: worktrees.length,
+    reclaimable,
+    dirtyZombie,
+    aheadBranch,
+    active,
+    conflicts
+  }
+}
+
+export function sortWorktrees(
+  worktrees: readonly WorktreeItem[],
+  sortBy: WorktreeSortBy
+): WorktreeItem[] {
+  return [...worktrees].sort((a, b) => {
+    if (sortBy === 'size') {
+      const sa = a.sizeBytes ?? -1
+      const sb = b.sizeBytes ?? -1
+      if (sb !== sa) return sb - sa
+      return b.idleDays - a.idleDays
+    }
+    if (b.idleDays !== a.idleDays) return b.idleDays - a.idleDays
+    return (b.sizeBytes ?? -1) - (a.sizeBytes ?? -1)
+  })
+}
+
+export function formatBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) {
+    return '计算中…'
+  }
+  if (bytes < 1024) {
+    return `${bytes} B`
+  }
+  const units = ['KB', 'MB', 'GB', 'TB']
+  let value = bytes / 1024
+  let unitIdx = 0
+  while (value >= 1024 && unitIdx < units.length - 1) {
+    value /= 1024
+    unitIdx += 1
+  }
+  return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[unitIdx]}`
+}

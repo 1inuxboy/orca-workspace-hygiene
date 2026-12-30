@@ -1,15 +1,175 @@
-// The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
-export {}
+// Shared panel <-> worker contract and domain types for Workspace Hygiene.
+
+export type WorktreeBucket = 'reclaimable' | 'dirty_zombie' | 'ahead_branch' | 'active'
+
+export type WorktreeSortBy = 'size' | 'idleDays'
+
+export type SessionSummary = {
+  label: string
+  agentType: string
+  state: string
+}
+
+export type WorktreeOccupancy = {
+  status: string
+  isWorking: boolean
+  liveTerminalCount: number
+  activeSessionCount: number
+  totalSessionCount: number
+  sessions: SessionSummary[]
+  conflict: boolean
+  conflictReason: string | null
+}
+
+export type WorktreeItem = {
+  id: string
+  repoName: string
+  displayName: string
+  path: string
+  branch: string
+  isMainWorktree: boolean
+  isArchived: boolean
+  bucket: WorktreeBucket
+  dirtyCount: number
+  stagedCount: number
+  unstagedCount: number
+  untrackedCount: number
+  aheadCount: number
+  baseRef: string
+  idleDays: number
+  lastActivityAt: number
+  sizeBytes: number | null
+  sizeCached: boolean
+  occupancy: WorktreeOccupancy
+  canDelete: boolean
+  deleteBlockedReason: string | null
+}
+
+export type DirtyFileEntry = {
+  status: string
+  filePath: string
+  category: 'staged' | 'unstaged' | 'untracked'
+}
+
+export type DirtyDetail = {
+  worktreeId: string
+  path: string
+  files: DirtyFileEntry[]
+  diffStat: string
+  diffPreview: string
+  untrackedFiles: string[]
+  truncated: boolean
+}
+
+export type RepoStorageEntry = {
+  repoName: string
+  path: string
+  worktreeCount: number
+  sizeBytes: number | null
+  cached: boolean
+}
+
+export type AppDataDirEntry = {
+  name: string
+  path: string
+  sizeBytes: number | null
+  cached: boolean
+  cleanable: boolean
+  protected: boolean
+  note: string
+}
+
+export type StorageOverview = {
+  workspacesRoot: string
+  workspacesTotalBytes: number | null
+  workspacesByRepo: RepoStorageEntry[]
+  appDataRoot: string
+  appDataTotalBytes: number | null
+  appDataTopDirs: AppDataDirEntry[]
+  scanning: boolean
+  scannedAt: number | null
+  cacheHits: number
+  cacheMisses: number
+}
+
+export type OperationLogEntry = {
+  id: string
+  at: number
+  action: 'delete_worktree' | 'backup_and_delete' | 'clean_cache' | 'open_folder'
+  target: string
+  ok: boolean
+  detail: string
+}
+
+export type HygieneCounts = {
+  total: number
+  reclaimable: number
+  dirtyZombie: number
+  aheadBranch: number
+  active: number
+  conflicts: number
+}
+
+export type HygieneSnapshot = {
+  scannedAt: number
+  scanDurationMs: number
+  worktrees: WorktreeItem[]
+  counts: HygieneCounts
+  storage: StorageOverview
+  logs: OperationLogEntry[]
+  warnings: string[]
+}
+
+export type DeleteWorktreeInput = {
+  worktreeId: string
+  path: string
+  deleteBranch?: boolean
+  backupPatchFirst?: boolean
+}
+
+export type DeleteWorktreeResult = {
+  ok: boolean
+  worktreeId: string
+  path: string
+  patchPath: string | null
+  branchDeleted: boolean | null
+  detail: string
+}
+
+export type CleanCacheResult = {
+  ok: boolean
+  dirName: string
+  path: string
+  freedBytes: number
+  removedEntries: number
+  skippedEntries: number
+  detail: string
+}
+
+export type SizesUpdatedPayload = {
+  storage: StorageOverview
+  worktreeSizes: Record<string, { sizeBytes: number; cached: boolean }>
+}
 
 declare module 'orca' {
   interface PluginRequests {
-    /** The total the worker keeps in storage. */
-    'counter.get': { output: { total: number } }
-    /** Adds `by` to the stored total and answers the new total. */
-    'counter.add': { input: { by: number }; output: { total: number } }
+    /** Fast scan of worktrees, occupancy radar, and cached storage sizes. */
+    'hygiene.scan': { input?: { forceRefresh?: boolean }; output: HygieneSnapshot }
+    /** On-demand dirty file list and compact diff/untracked preview for a worktree. */
+    'hygiene.dirtyDetail': { input: { worktreeId: string; path: string }; output: DirtyDetail }
+    /** Safely deletes a non-root, non-working worktree (optionally backing up a .patch first). */
+    'hygiene.deleteWorktree': { input: DeleteWorktreeInput; output: DeleteWorktreeResult }
+    /** Opens a folder in the OS file manager. */
+    'hygiene.openFolder': { input: { path: string }; output: { ok: boolean; detail: string } }
+    /** Cleans a whitelisted stateless cache directory under %APPDATA%/orca. */
+    'hygiene.cleanAppDataCache': { input: { dirName: string }; output: CleanCacheResult }
+    /** Returns recent operation logs. */
+    'hygiene.logs': { output: { logs: OperationLogEntry[] } }
   }
   interface PluginPanelEvents {
-    /** Posted to every open panel after the total changes. */
-    'counter.changed': { total: number }
+    /** Pushed when background async disk sizing finishes or updates. */
+    'hygiene.sizesUpdated': SizesUpdatedPayload
+    /** Pushed after a mutating action refreshes the snapshot. */
+    'hygiene.snapshotUpdated': HygieneSnapshot
   }
 }

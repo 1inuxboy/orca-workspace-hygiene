@@ -3,9 +3,9 @@
   "id": "orca-workspace-hygiene",
   "name": "Workspace Hygiene",
   "version": "0.1.0",
-  "description": "A sidebar panel and the worker that answers it.",
+  "description": "0 Token、纯 TS、秒级响应的 Orca 工作区体检插件：Worktree 四态分桶与安全清理、占用冲突雷达、Orca C 盘存储异步体检。",
   "engines": {
-    "orca": ">=1.4.246"
+    "orca": ">=1.4.248"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -15,7 +15,7 @@
       {
         "id": "orca-workspace-hygiene",
         "title": "Workspace Hygiene",
-        "icon": "blocks",
+        "icon": "gauge",
         "entry": "src/panel.tsx",
         "ui": "components"
       }

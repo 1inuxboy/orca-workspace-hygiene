@@ -1,0 +1,844 @@
+import * as fsp from 'node:fs/promises'
+import * as path from 'node:path'
+import {
+  type CommandRunner,
+  NodeCommandRunner,
+  resolveDefaultBackupRoot,
+  resolveDefaultWorkspacesRoot,
+  resolveOrcaAppDataRoot
+} from './cli.ts'
+import {
+  type DiskFsAdapter,
+  type DiskSizeCacheMap,
+  defaultDiskFs,
+  getOrComputeDirSize,
+  normalizeCacheKey,
+  sanitizeDiskCache
+} from './disk-cache.ts'
+import {
+  type RawPsWorktree,
+  assertAppDataCleanAllowed,
+  assertWorktreeDeleteAllowed,
+  classifyAppDataDir,
+  classifyWorktreeBucket,
+  computeCounts,
+  computeIdleDays,
+  deriveRepoName,
+  evaluateDeleteGuard,
+  evaluateOccupancy,
+  normalizeFsPath,
+  parseGitPorcelain,
+  stripRefsHeads
+} from './domain.ts'
+import type {
+  AppDataDirEntry,
+  CleanCacheResult,
+  DeleteWorktreeInput,
+  DeleteWorktreeResult,
+  DirtyDetail,
+  HygieneSnapshot,
+  OperationLogEntry,
+  RepoStorageEntry,
+  SizesUpdatedPayload,
+  StorageOverview,
+  WorktreeItem
+} from './protocol.ts'
+
+export const STORAGE_KEY_DISK_CACHE = 'hygiene.diskSizeCache.v1'
+export const STORAGE_KEY_OP_LOGS = 'hygiene.operationLogs.v1'
+const MAX_OPERATION_LOGS = 50
+const MAX_DIFF_PREVIEW_LINES = 120
+const MAX_DIFF_PREVIEW_CHARS = 8_000
+
+export interface KeyValueStore {
+  get(key: string): Promise<unknown>
+  set(key: string, value: unknown): Promise<void>
+}
+
+export type RawListWorktree = {
+  id: string
+  repoId?: string
+  projectId?: string
+  path: string
+  branch?: string | null
+  isBare?: boolean
+  isMainWorktree?: boolean
+  displayName?: string
+  isArchived?: boolean
+  lastActivityAt?: number
+  workspaceStatus?: string
+}
+
+export type HygieneServiceOptions = {
+  runner?: CommandRunner
+  storage: KeyValueStore
+  fsAdapter?: DiskFsAdapter
+  appDataRoot?: string
+  workspacesRoot?: string
+  backupRoot?: string
+  now?: () => number
+  onSizesUpdated?: (payload: SizesUpdatedPayload) => void
+  log?: (msg: string) => void
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let nextIdx = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx
+      nextIdx += 1
+      results[idx] = await fn(items[idx], idx)
+    }
+  })
+  await Promise.all(workers)
+  return results
+}
+
+function inferWorkspacesRootFromList(worktrees: readonly RawListWorktree[], fallback: string): string {
+  for (const wt of worktrees) {
+    if (wt.isMainWorktree) continue
+    const norm = wt.path.replace(/\\/g, '/')
+    const match = norm.match(/^(.*\/orca\/workspaces)\//i)
+    if (match?.[1]) {
+      return process.platform === 'win32' ? match[1].replace(/\//g, '\\') : match[1]
+    }
+  }
+  return fallback
+}
+
+function sanitizeFileSegment(input: string): string {
+  return input.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'worktree'
+}
+
+export class HygieneService {
+  private readonly runner: CommandRunner
+  private readonly storage: KeyValueStore
+  private readonly fsAdapter: DiskFsAdapter
+  private readonly appDataRoot: string
+  private readonly defaultWorkspacesRoot: string
+  private readonly backupRoot: string
+  private readonly now: () => number
+  private readonly onSizesUpdated?: (payload: SizesUpdatedPayload) => void
+  private readonly logFn?: (msg: string) => void
+
+  private diskCache: DiskSizeCacheMap = {}
+  private cacheLoaded = false
+  private bgScanToken = 0
+  private lastWorktrees: WorktreeItem[] = []
+
+  constructor(options: HygieneServiceOptions) {
+    this.runner = options.runner ?? new NodeCommandRunner()
+    this.storage = options.storage
+    this.fsAdapter = options.fsAdapter ?? defaultDiskFs
+    this.appDataRoot = options.appDataRoot ?? resolveOrcaAppDataRoot()
+    this.defaultWorkspacesRoot = options.workspacesRoot ?? resolveDefaultWorkspacesRoot()
+    this.backupRoot = options.backupRoot ?? resolveDefaultBackupRoot()
+    this.now = options.now ?? (() => Date.now())
+    this.onSizesUpdated = options.onSizesUpdated
+    this.logFn = options.log
+  }
+
+  private async ensureCacheLoaded(): Promise<void> {
+    if (this.cacheLoaded) return
+    try {
+      const stored = await this.storage.get(STORAGE_KEY_DISK_CACHE)
+      this.diskCache = sanitizeDiskCache(stored)
+    } catch {
+      this.diskCache = {}
+    }
+    this.cacheLoaded = true
+  }
+
+  private async persistCache(): Promise<void> {
+    try {
+      await this.storage.set(STORAGE_KEY_DISK_CACHE, this.diskCache)
+    } catch {
+      // Best-effort cache persistence.
+    }
+  }
+
+  async getLogs(): Promise<OperationLogEntry[]> {
+    try {
+      const raw = await this.storage.get(STORAGE_KEY_OP_LOGS)
+      if (Array.isArray(raw)) {
+        return raw as OperationLogEntry[]
+      }
+    } catch {
+      // Ignore storage read failure.
+    }
+    return []
+  }
+
+  private async appendLog(entry: Omit<OperationLogEntry, 'id' | 'at'>): Promise<OperationLogEntry> {
+    const logs = await this.getLogs()
+    const full: OperationLogEntry = {
+      id: `op_${this.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      at: this.now(),
+      ...entry
+    }
+    const next = [full, ...logs].slice(0, MAX_OPERATION_LOGS)
+    try {
+      await this.storage.set(STORAGE_KEY_OP_LOGS, next)
+    } catch {
+      // Best-effort log persistence.
+    }
+    return full
+  }
+
+  private async inspectGitWorktree(wtPath: string, branch: string): Promise<{
+    dirtyCount: number
+    stagedCount: number
+    unstagedCount: number
+    untrackedCount: number
+    aheadCount: number
+    baseRef: string
+  }> {
+    const statusRes = await this.runner.runGit(wtPath, ['status', '--porcelain'], 6_000)
+    const parsed = parseGitPorcelain(statusRes.exitCode === 0 ? statusRes.stdout : '')
+
+    let aheadCount = 0
+    let baseRef = 'main'
+    const candidates = ['@{upstream}', 'origin/main', 'origin/master', 'main', 'master']
+    for (const ref of candidates) {
+      if (ref === branch) continue
+      const revRes = await this.runner.runGit(wtPath, ['rev-list', '--count', `${ref}..HEAD`], 4_000)
+      if (revRes.exitCode === 0) {
+        const count = Number.parseInt(revRes.stdout.trim(), 10)
+        if (Number.isFinite(count) && count >= 0) {
+          aheadCount = count
+          baseRef = ref
+          break
+        }
+      }
+    }
+
+    return {
+      dirtyCount: parsed.dirtyCount,
+      stagedCount: parsed.stagedCount,
+      unstagedCount: parsed.unstagedCount,
+      untrackedCount: parsed.untrackedCount,
+      aheadCount,
+      baseRef
+    }
+  }
+
+  private async listTopDirNames(rootDir: string): Promise<string[]> {
+    try {
+      const entries = await this.fsAdapter.readdirWithTypes(rootDir)
+      return entries
+        .filter((e) => e.isDirectory() && !e.isSymbolicLink())
+        .map((e) => e.name)
+        .sort((a, b) => a.localeCompare(b))
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * Fast scan (<300ms target for cached/git-only): returns worktrees, occupancy radar,
+   * and cached storage sizes immediately, then kicks off async progressive disk sizing.
+   */
+  async scanFast(options?: { forceRefresh?: boolean; skipBackgroundScan?: boolean }): Promise<HygieneSnapshot> {
+    const startedAt = this.now()
+    await this.ensureCacheLoaded()
+    const warnings: string[] = []
+
+    const [listRes, psRes] = await Promise.all([
+      this.runner
+        .runOrcaJson<{ worktrees?: RawListWorktree[] }>(['worktree', 'list', '--json'], 12_000)
+        .catch((err) => {
+          warnings.push(`读取 worktree 列表失败：${String(err)}`)
+          return { worktrees: [] as RawListWorktree[] }
+        }),
+      this.runner
+        .runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
+          ['worktree', 'ps', '--since', '30d', '--json'],
+          12_000
+        )
+        .catch((err) => {
+          warnings.push(`读取 worktree ps 占用态失败：${String(err)}`)
+          return { worktrees: [] as RawPsWorktree[] }
+        })
+    ])
+
+    const rawWorktrees = Array.isArray(listRes.worktrees) ? listRes.worktrees : []
+    const rawPs = Array.isArray(psRes.worktrees) ? psRes.worktrees : []
+
+    const psById = new Map<string, RawPsWorktree>()
+    const psByPath = new Map<string, RawPsWorktree>()
+    for (const entry of rawPs) {
+      if (entry.worktreeId) psById.set(entry.worktreeId, entry)
+      if (entry.path) psByPath.set(normalizeFsPath(entry.path), entry)
+    }
+
+    const nowMs = this.now()
+    const worktrees = await mapWithConcurrency(rawWorktrees, 6, async (raw): Promise<WorktreeItem> => {
+      const branch = stripRefsHeads(raw.branch)
+      const ps = psById.get(raw.id) ?? psByPath.get(normalizeFsPath(raw.path))
+      const gitInfo = await this.inspectGitWorktree(raw.path, branch)
+      const occupancy = evaluateOccupancy(ps, gitInfo.dirtyCount)
+      const lastActivityAt = Math.max(
+        raw.lastActivityAt ?? 0,
+        ps?.lastActivityAt ?? 0,
+        ps?.lastOutputAt ?? 0
+      )
+      const idleDays = computeIdleDays(lastActivityAt, nowMs)
+      const bucket = classifyWorktreeBucket({
+        isWorking: occupancy.isWorking,
+        dirtyCount: gitInfo.dirtyCount,
+        aheadCount: gitInfo.aheadCount,
+        idleDays
+      })
+      const isMainWorktree = Boolean(raw.isMainWorktree)
+      const guard = evaluateDeleteGuard({ isMainWorktree, isWorking: occupancy.isWorking })
+      const cacheEntry = !options?.forceRefresh ? this.diskCache[normalizeCacheKey(raw.path)] : undefined
+
+      return {
+        id: raw.id,
+        repoName: deriveRepoName(raw.projectId, raw.path),
+        displayName: raw.displayName || path.basename(raw.path) || branch,
+        path: raw.path,
+        branch,
+        isMainWorktree,
+        isArchived: Boolean(raw.isArchived),
+        bucket,
+        dirtyCount: gitInfo.dirtyCount,
+        stagedCount: gitInfo.stagedCount,
+        unstagedCount: gitInfo.unstagedCount,
+        untrackedCount: gitInfo.untrackedCount,
+        aheadCount: gitInfo.aheadCount,
+        baseRef: gitInfo.baseRef,
+        idleDays,
+        lastActivityAt,
+        sizeBytes: cacheEntry ? cacheEntry.sizeBytes : null,
+        sizeCached: Boolean(cacheEntry),
+        occupancy,
+        canDelete: guard.canDelete,
+        deleteBlockedReason: guard.reason
+      }
+    })
+
+    this.lastWorktrees = worktrees
+
+    const workspacesRoot = inferWorkspacesRootFromList(rawWorktrees, this.defaultWorkspacesRoot)
+    const [wsRepoDirs, appDataDirNames, logs] = await Promise.all([
+      this.listTopDirNames(workspacesRoot),
+      this.listTopDirNames(this.appDataRoot),
+      this.getLogs()
+    ])
+
+    const wtCountByRepo = new Map<string, number>()
+    for (const wt of worktrees) {
+      if (!wt.isMainWorktree) {
+        wtCountByRepo.set(wt.repoName, (wtCountByRepo.get(wt.repoName) ?? 0) + 1)
+      }
+    }
+
+    const workspacesByRepo: RepoStorageEntry[] = wsRepoDirs.map((repoName) => {
+      const full = path.join(workspacesRoot, repoName)
+      const cached = !options?.forceRefresh ? this.diskCache[normalizeCacheKey(full)] : undefined
+      return {
+        repoName,
+        path: full,
+        worktreeCount: wtCountByRepo.get(repoName) ?? 0,
+        sizeBytes: cached ? cached.sizeBytes : null,
+        cached: Boolean(cached)
+      }
+    })
+
+    const appDataTopDirs: AppDataDirEntry[] = appDataDirNames.map((name) => {
+      const full = path.join(this.appDataRoot, name)
+      const cls = classifyAppDataDir(name)
+      const cached = !options?.forceRefresh ? this.diskCache[normalizeCacheKey(full)] : undefined
+      return {
+        name,
+        path: full,
+        sizeBytes: cached ? cached.sizeBytes : null,
+        cached: Boolean(cached),
+        cleanable: cls.cleanable,
+        protected: cls.protected,
+        note: cls.note
+      }
+    })
+
+    const storage: StorageOverview = {
+      workspacesRoot,
+      workspacesTotalBytes: sumKnownBytes(workspacesByRepo.map((r) => r.sizeBytes)),
+      workspacesByRepo: sortByBytesDesc(workspacesByRepo),
+      appDataRoot: this.appDataRoot,
+      appDataTotalBytes: sumKnownBytes(appDataTopDirs.map((d) => d.sizeBytes)),
+      appDataTopDirs: sortByBytesDesc(appDataTopDirs).slice(0, 20),
+      scanning: !options?.skipBackgroundScan,
+      scannedAt: null,
+      cacheHits: 0,
+      cacheMisses: 0
+    }
+
+    const snapshot: HygieneSnapshot = {
+      scannedAt: this.now(),
+      scanDurationMs: Math.max(0, this.now() - startedAt),
+      worktrees,
+      counts: computeCounts(worktrees),
+      storage,
+      logs,
+      warnings
+    }
+
+    if (!options?.skipBackgroundScan) {
+      this.startBackgroundSizeScan({
+        worktrees,
+        workspacesRoot,
+        wsRepoDirs,
+        wtCountByRepo,
+        appDataDirNames,
+        forceRefresh: Boolean(options?.forceRefresh)
+      })
+    }
+
+    return snapshot
+  }
+
+  private startBackgroundSizeScan(params: {
+    worktrees: WorktreeItem[]
+    workspacesRoot: string
+    wsRepoDirs: string[]
+    wtCountByRepo: Map<string, number>
+    appDataDirNames: string[]
+    forceRefresh: boolean
+  }): void {
+    const token = ++this.bgScanToken
+    void (async () => {
+      let cacheHits = 0
+      let cacheMisses = 0
+      const worktreeSizes: Record<string, { sizeBytes: number; cached: boolean }> = {}
+      const workspacesByRepoMap = new Map<string, RepoStorageEntry>()
+      const appDataDirsMap = new Map<string, AppDataDirEntry>()
+
+      for (const repoName of params.wsRepoDirs) {
+        const full = path.join(params.workspacesRoot, repoName)
+        const cached = !params.forceRefresh ? this.diskCache[normalizeCacheKey(full)] : undefined
+        workspacesByRepoMap.set(repoName, {
+          repoName,
+          path: full,
+          worktreeCount: params.wtCountByRepo.get(repoName) ?? 0,
+          sizeBytes: cached ? cached.sizeBytes : null,
+          cached: Boolean(cached)
+        })
+      }
+
+      for (const name of params.appDataDirNames) {
+        const full = path.join(this.appDataRoot, name)
+        const cls = classifyAppDataDir(name)
+        const cached = !params.forceRefresh ? this.diskCache[normalizeCacheKey(full)] : undefined
+        appDataDirsMap.set(name, {
+          name,
+          path: full,
+          sizeBytes: cached ? cached.sizeBytes : null,
+          cached: Boolean(cached),
+          cleanable: cls.cleanable,
+          protected: cls.protected,
+          note: cls.note
+        })
+      }
+
+      const emitProgress = (scanning: boolean): void => {
+        if (token !== this.bgScanToken) return
+        const sortedRepos = sortByBytesDesc([...workspacesByRepoMap.values()])
+        const sortedAppData = sortByBytesDesc([...appDataDirsMap.values()])
+        const storage: StorageOverview = {
+          workspacesRoot: params.workspacesRoot,
+          workspacesTotalBytes: sumKnownBytes(sortedRepos.map((r) => r.sizeBytes)),
+          workspacesByRepo: sortedRepos,
+          appDataRoot: this.appDataRoot,
+          appDataTotalBytes: sumKnownBytes(sortedAppData.map((d) => d.sizeBytes)),
+          appDataTopDirs: sortedAppData.slice(0, 20),
+          scanning,
+          scannedAt: scanning ? null : this.now(),
+          cacheHits,
+          cacheMisses
+        }
+        this.onSizesUpdated?.({ storage, worktreeSizes: { ...worktreeSizes } })
+      }
+
+      let lastEmitAt = this.now()
+      const maybeEmit = async () => {
+        const t = this.now()
+        if (t - lastEmitAt >= 600) {
+          lastEmitAt = t
+          emitProgress(true)
+          await this.persistCache()
+        }
+      }
+
+      // 1. Scan non-main worktrees first (most actionable), then main checkouts
+      const orderedWorktrees = [...params.worktrees].sort(
+        (a, b) => Number(a.isMainWorktree) - Number(b.isMainWorktree)
+      )
+      for (const wt of orderedWorktrees) {
+        if (token !== this.bgScanToken) return
+        const res = await getOrComputeDirSize(wt.path, this.diskCache, {
+          fsAdapter: this.fsAdapter,
+          forceRefresh: params.forceRefresh,
+          nowMs: this.now()
+        })
+        if (res) {
+          worktreeSizes[wt.id] = { sizeBytes: res.sizeBytes, cached: res.cached }
+          if (res.cached) cacheHits += 1
+          else cacheMisses += 1
+        }
+        await maybeEmit()
+      }
+
+      // 2. Scan workspaces repo roots
+      for (const repoName of params.wsRepoDirs) {
+        if (token !== this.bgScanToken) return
+        const full = path.join(params.workspacesRoot, repoName)
+        const res = await getOrComputeDirSize(full, this.diskCache, {
+          fsAdapter: this.fsAdapter,
+          forceRefresh: params.forceRefresh,
+          nowMs: this.now()
+        })
+        if (res) {
+          if (res.cached) cacheHits += 1
+          else cacheMisses += 1
+        }
+        workspacesByRepoMap.set(repoName, {
+          repoName,
+          path: full,
+          worktreeCount: params.wtCountByRepo.get(repoName) ?? 0,
+          sizeBytes: res ? res.sizeBytes : 0,
+          cached: res ? res.cached : false
+        })
+        await maybeEmit()
+      }
+
+      // 3. Scan %APPDATA%/orca top dirs
+      for (const name of params.appDataDirNames) {
+        if (token !== this.bgScanToken) return
+        const full = path.join(this.appDataRoot, name)
+        const cls = classifyAppDataDir(name)
+        const res = await getOrComputeDirSize(full, this.diskCache, {
+          fsAdapter: this.fsAdapter,
+          forceRefresh: params.forceRefresh,
+          nowMs: this.now()
+        })
+        if (res) {
+          if (res.cached) cacheHits += 1
+          else cacheMisses += 1
+        }
+        appDataDirsMap.set(name, {
+          name,
+          path: full,
+          sizeBytes: res ? res.sizeBytes : 0,
+          cached: res ? res.cached : false,
+          cleanable: cls.cleanable,
+          protected: cls.protected,
+          note: cls.note
+        })
+        await maybeEmit()
+      }
+
+      if (token !== this.bgScanToken) return
+      await this.persistCache()
+      emitProgress(false)
+    })().catch((err) => {
+      this.logFn?.(`background disk scan failed: ${String(err)}`)
+    })
+  }
+
+  async getDirtyDetail(worktreeId: string, wtPath: string): Promise<DirtyDetail> {
+    const [statusRes, diffStatRes, cachedStatRes, diffRes, cachedDiffRes] = await Promise.all([
+      this.runner.runGit(wtPath, ['status', '--porcelain'], 6_000),
+      this.runner.runGit(wtPath, ['diff', '--stat'], 6_000),
+      this.runner.runGit(wtPath, ['diff', '--cached', '--stat'], 6_000),
+      this.runner.runGit(wtPath, ['diff', '--no-color'], 8_000),
+      this.runner.runGit(wtPath, ['diff', '--cached', '--no-color'], 8_000)
+    ])
+
+    const parsed = parseGitPorcelain(statusRes.exitCode === 0 ? statusRes.stdout : '')
+    const statParts = [
+      cachedStatRes.stdout.trim() ? `# Staged\n${cachedStatRes.stdout.trim()}` : '',
+      diffStatRes.stdout.trim() ? `# Unstaged\n${diffStatRes.stdout.trim()}` : ''
+    ].filter(Boolean)
+
+    const untrackedFiles = parsed.files
+      .filter((f) => f.category === 'untracked')
+      .map((f) => f.filePath)
+
+    const combinedDiff = [cachedDiffRes.stdout.trim(), diffRes.stdout.trim()]
+      .filter(Boolean)
+      .join('\n\n')
+
+    const rawLines = combinedDiff ? combinedDiff.split(/\r?\n/) : []
+    let truncated = false
+    let preview = combinedDiff
+    if (rawLines.length > MAX_DIFF_PREVIEW_LINES) {
+      preview = rawLines.slice(0, MAX_DIFF_PREVIEW_LINES).join('\n')
+      truncated = true
+    }
+    if (preview.length > MAX_DIFF_PREVIEW_CHARS) {
+      preview = preview.slice(0, MAX_DIFF_PREVIEW_CHARS)
+      truncated = true
+    }
+    if (!preview && untrackedFiles.length > 0) {
+      preview = untrackedFiles.map((f) => `?? ${f}`).join('\n')
+    }
+
+    return {
+      worktreeId,
+      path: wtPath,
+      files: parsed.files,
+      diffStat: statParts.join('\n\n') || (untrackedFiles.length > 0 ? `${untrackedFiles.length} 个未跟踪文件` : '无 diff 统计'),
+      diffPreview: preview || '无文本 diff 内容',
+      untrackedFiles,
+      truncated
+    }
+  }
+
+  async exportPatchBackup(wtPath: string, label: string): Promise<string> {
+    const [statusRes, diffHeadRes] = await Promise.all([
+      this.runner.runGit(wtPath, ['status', '--porcelain'], 6_000),
+      this.runner.runGit(wtPath, ['diff', 'HEAD', '--no-color'], 10_000)
+    ])
+    const parsed = parseGitPorcelain(statusRes.exitCode === 0 ? statusRes.stdout : '')
+    const untracked = parsed.files.filter((f) => f.category === 'untracked')
+
+    const sections: string[] = [
+      `# Orca Workspace Hygiene Patch Backup`,
+      `# Source: ${wtPath}`,
+      `# CreatedAt: ${new Date(this.now()).toISOString()}`,
+      `# DirtyFiles: ${parsed.dirtyCount}`,
+      ''
+    ]
+
+    if (diffHeadRes.exitCode === 0 && diffHeadRes.stdout.trim()) {
+      sections.push(diffHeadRes.stdout)
+    } else {
+      const [staged, unstaged] = await Promise.all([
+        this.runner.runGit(wtPath, ['diff', '--cached', '--no-color'], 8_000),
+        this.runner.runGit(wtPath, ['diff', '--no-color'], 8_000)
+      ])
+      if (staged.stdout.trim()) sections.push(staged.stdout)
+      if (unstaged.stdout.trim()) sections.push(unstaged.stdout)
+    }
+
+    if (untracked.length > 0) {
+      sections.push('', '# === Untracked Files ===')
+      for (const file of untracked) {
+        sections.push(`# ?? ${file.filePath}`)
+        try {
+          const content = await fsp.readFile(path.join(wtPath, file.filePath), 'utf8')
+          const capped = content.length > 64_000 ? `${content.slice(0, 64_000)}\n# ...truncated...` : content
+          sections.push(`--- /dev/null`, `+++ b/${file.filePath}`, capped, '')
+        } catch {
+          sections.push(`# (binary or unreadable: ${file.filePath})`)
+        }
+      }
+    }
+
+    await fsp.mkdir(this.backupRoot, { recursive: true })
+    const stamp = new Date(this.now()).toISOString().replace(/[:.]/g, '-')
+    const fileName = `${sanitizeFileSegment(label)}-${stamp}.patch`
+    const fullPath = path.join(this.backupRoot, fileName)
+    await fsp.writeFile(fullPath, sections.join('\n'), 'utf8')
+    return fullPath
+  }
+
+  async deleteWorktree(input: DeleteWorktreeInput): Promise<DeleteWorktreeResult> {
+    if (!input.worktreeId || !input.path) {
+      const err = new Error('缺少 worktreeId 或 path') as Error & { code?: string }
+      err.code = 'invalid_params'
+      throw err
+    }
+
+    // Re-verify against live Orca state so main root or working worktrees can NEVER be deleted.
+    const [listRes, psRes] = await Promise.all([
+      this.runner.runOrcaJson<{ worktrees?: RawListWorktree[] }>(['worktree', 'list', '--json'], 10_000),
+      this.runner.runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
+        ['worktree', 'ps', '--since', '30d', '--json'],
+        10_000
+      )
+    ])
+
+    const targetList = (listRes.worktrees ?? []).find(
+      (w) => w.id === input.worktreeId || normalizeFsPath(w.path) === normalizeFsPath(input.path)
+    )
+    const targetPs = (psRes.worktrees ?? []).find(
+      (p) =>
+        p.worktreeId === input.worktreeId ||
+        (p.path ? normalizeFsPath(p.path) === normalizeFsPath(input.path) : false)
+    )
+
+    const isMainWorktree =
+      Boolean(targetList?.isMainWorktree) ||
+      this.lastWorktrees.some(
+        (w) =>
+          (w.id === input.worktreeId || normalizeFsPath(w.path) === normalizeFsPath(input.path)) &&
+          w.isMainWorktree
+      )
+    const occupancy = evaluateOccupancy(targetPs, 0)
+    assertWorktreeDeleteAllowed({
+      isMainWorktree,
+      isWorking: occupancy.isWorking,
+      path: input.path
+    })
+
+    let patchPath: string | null = null
+    if (input.backupPatchFirst) {
+      const label = targetList?.displayName || path.basename(input.path)
+      patchPath = await this.exportPatchBackup(input.path, label)
+    }
+
+    const rmArgs = ['worktree', 'rm', '--worktree', `id:${input.worktreeId}`, '--json']
+    if (input.backupPatchFirst) {
+      rmArgs.push('--force')
+    }
+    if (input.deleteBranch) {
+      rmArgs.push('--delete-branch')
+    }
+
+    let branchDeleted: boolean | null = null
+    try {
+      const rmRes = await this.runner.runOrcaJson<{ branchDeleted?: boolean }>(rmArgs, 20_000)
+      if (typeof rmRes?.branchDeleted === 'boolean') {
+        branchDeleted = rmRes.branchDeleted
+      }
+    } catch (err) {
+      const detail = `删除工作区失败：${String(err)}`
+      await this.appendLog({
+        action: input.backupPatchFirst ? 'backup_and_delete' : 'delete_worktree',
+        target: input.path,
+        ok: false,
+        detail: patchPath ? `${detail}（备份已保留：${patchPath}）` : detail
+      })
+      throw err
+    }
+
+    delete this.diskCache[normalizeCacheKey(input.path)]
+    await this.persistCache()
+
+    const detailParts = [`已移除工作区 ${path.basename(input.path)}`]
+    if (patchPath) detailParts.push(`备份：${patchPath}`)
+    if (input.deleteBranch) {
+      detailParts.push(branchDeleted === true ? '分支已安全删除' : '分支已保留（未合并或受保护）')
+    }
+    const detail = detailParts.join('；')
+
+    await this.appendLog({
+      action: input.backupPatchFirst ? 'backup_and_delete' : 'delete_worktree',
+      target: input.path,
+      ok: true,
+      detail
+    })
+
+    return {
+      ok: true,
+      worktreeId: input.worktreeId,
+      path: input.path,
+      patchPath,
+      branchDeleted,
+      detail
+    }
+  }
+
+  async cleanAppDataCache(dirName: string): Promise<CleanCacheResult> {
+    assertAppDataCleanAllowed(dirName)
+
+    const resolvedRoot = path.resolve(this.appDataRoot)
+    const targetDir = path.resolve(resolvedRoot, dirName)
+    const rel = path.relative(resolvedRoot, targetDir)
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel !== dirName) {
+      const err = new Error(`路径越界拦截：${dirName}`) as Error & { code?: string }
+      err.code = 'not_permitted'
+      throw err
+    }
+
+    let beforeBytes = 0
+    const measured = await getOrComputeDirSize(targetDir, this.diskCache, {
+      fsAdapter: this.fsAdapter,
+      forceRefresh: true,
+      nowMs: this.now()
+    })
+    if (measured) {
+      beforeBytes = measured.sizeBytes
+    }
+
+    let removedEntries = 0
+    let skippedEntries = 0
+    let entries: string[] = []
+    try {
+      entries = await fsp.readdir(targetDir)
+    } catch {
+      entries = []
+    }
+
+    for (const child of entries) {
+      const childPath = path.join(targetDir, child)
+      try {
+        await fsp.rm(childPath, { recursive: true, force: true })
+        removedEntries += 1
+      } catch {
+        skippedEntries += 1
+      }
+    }
+
+    const afterMeasured = await getOrComputeDirSize(targetDir, this.diskCache, {
+      fsAdapter: this.fsAdapter,
+      forceRefresh: true,
+      nowMs: this.now()
+    })
+    const afterBytes = afterMeasured ? afterMeasured.sizeBytes : 0
+    const freedBytes = Math.max(0, beforeBytes - afterBytes)
+    await this.persistCache()
+
+    const detail = `清理 ${dirName}：删除 ${removedEntries} 项${skippedEntries > 0 ? `，跳过 ${skippedEntries} 个占用中文件` : ''}`
+    await this.appendLog({
+      action: 'clean_cache',
+      target: targetDir,
+      ok: true,
+      detail
+    })
+
+    return {
+      ok: true,
+      dirName,
+      path: targetDir,
+      freedBytes,
+      removedEntries,
+      skippedEntries,
+      detail
+    }
+  }
+
+  async openFolder(targetPath: string): Promise<{ ok: boolean; detail: string }> {
+    const res = await this.runner.openFolder(targetPath)
+    await this.appendLog({
+      action: 'open_folder',
+      target: targetPath,
+      ok: res.ok,
+      detail: res.detail
+    })
+    return res
+  }
+}
+
+function sumKnownBytes(values: readonly (number | null)[]): number | null {
+  let hasAny = false
+  let sum = 0
+  for (const v of values) {
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      hasAny = true
+      sum += v
+    }
+  }
+  return hasAny ? sum : null
+}
+
+function sortByBytesDesc<T extends { sizeBytes: number | null }>(items: readonly T[]): T[] {
+  return [...items].sort((a, b) => (b.sizeBytes ?? -1) - (a.sizeBytes ?? -1))
+}

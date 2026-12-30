@@ -1,14 +1,360 @@
-// Runs src/worker.ts's activate(orca) with the orca object Orca passes, over a mock host.
+import * as fsp from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import * as main from './worker'
+import type { CommandResult, CommandRunner } from './cli.ts'
+import {
+  type DiskSizeCacheMap,
+  getOrComputeDirSize,
+  normalizeCacheKey
+} from './disk-cache.ts'
+import {
+  assertAppDataCleanAllowed,
+  assertWorktreeDeleteAllowed,
+  classifyWorktreeBucket,
+  evaluateOccupancy,
+  parseGitPorcelain,
+  sortWorktrees
+} from './domain.ts'
+import { HygieneService, STORAGE_KEY_OP_LOGS } from './hygiene-service.ts'
+import type { WorktreeItem } from './protocol.ts'
+import * as main from './worker.ts'
 
-test('adds to the stored total and tells open panels', async () => {
-  const host = mockHost({ storage: { total: 2 } })
+function createMemoryStore() {
+  const map = new Map<string, unknown>()
+  return {
+    async get(key: string) {
+      return map.has(key) ? map.get(key) : null
+    },
+    async set(key: string, value: unknown) {
+      map.set(key, value)
+    },
+    dump() {
+      return Object.fromEntries(map.entries())
+    }
+  }
+}
+
+test('four-bucket classification, occupancy conflicts, and sorting', () => {
+  assert.equal(
+    classifyWorktreeBucket({ isWorking: false, dirtyCount: 0, aheadCount: 0, idleDays: 5 }),
+    'reclaimable'
+  )
+  assert.equal(
+    classifyWorktreeBucket({ isWorking: false, dirtyCount: 2, aheadCount: 0, idleDays: 3 }),
+    'dirty_zombie'
+  )
+  assert.equal(
+    classifyWorktreeBucket({ isWorking: false, dirtyCount: 0, aheadCount: 4, idleDays: 10 }),
+    'ahead_branch'
+  )
+  assert.equal(
+    classifyWorktreeBucket({ isWorking: true, dirtyCount: 0, aheadCount: 0, idleDays: 0 }),
+    'active'
+  )
+
+  const multiActive = evaluateOccupancy(
+    {
+      status: 'working',
+      liveTerminalCount: 1,
+      agents: [
+        { agentType: 'antigravity', state: 'working', conversationName: 'A' },
+        { agentType: 'codex', state: 'permission', conversationName: 'B' }
+      ]
+    },
+    0
+  )
+  assert.equal(multiActive.conflict, true)
+  assert.equal(multiActive.activeSessionCount, 2)
+
+  const dirtyCross = evaluateOccupancy(
+    {
+      status: 'working',
+      liveTerminalCount: 1,
+      agents: [{ agentType: 'codex', state: 'working', conversationName: 'C' }]
+    },
+    3
+  )
+  assert.equal(dirtyCross.conflict, true)
+
+  const cleanSingle = evaluateOccupancy(
+    {
+      status: 'inactive',
+      liveTerminalCount: 0,
+      agents: [{ agentType: 'codex', state: 'done', conversationName: 'D' }]
+    },
+    0
+  )
+  assert.equal(cleanSingle.conflict, false)
+  assert.equal(cleanSingle.isWorking, false)
+
+  const sample = [
+    { id: 'a', sizeBytes: 100, idleDays: 10 } as WorktreeItem,
+    { id: 'b', sizeBytes: 500, idleDays: 2 } as WorktreeItem
+  ]
+  assert.deepEqual(
+    sortWorktrees(sample, 'size').map((x) => x.id),
+    ['b', 'a']
+  )
+  assert.deepEqual(
+    sortWorktrees(sample, 'idleDays').map((x) => x.id),
+    ['a', 'b']
+  )
+})
+
+test('git porcelain parsing handles staged, unstaged, and untracked files', () => {
+  const parsed = parseGitPorcelain('M  src/a.ts\n M src/b.ts\n?? notes.txt\n')
+  assert.equal(parsed.dirtyCount, 3)
+  assert.equal(parsed.stagedCount, 1)
+  assert.equal(parsed.unstagedCount, 1)
+  assert.equal(parsed.untrackedCount, 1)
+  assert.deepEqual(
+    parsed.files.map((f) => f.category),
+    ['staged', 'unstaged', 'untracked']
+  )
+})
+
+test('safety guardrails block main root, working worktree, and protected AppData dirs', () => {
+  assert.throws(
+    () => assertWorktreeDeleteAllowed({ isMainWorktree: true, isWorking: false }),
+    /主仓 Root/
+  )
+  assert.throws(
+    () => assertWorktreeDeleteAllowed({ isMainWorktree: false, isWorking: true }),
+    /活跃占用/
+  )
+  assert.doesNotThrow(() =>
+    assertWorktreeDeleteAllowed({ isMainWorktree: false, isWorking: false })
+  )
+
+  for (const protectedDir of [
+    'agy-sessions',
+    'ai-vault',
+    'bot-memory-history',
+    'antigravity-accounts',
+    'codex-accounts',
+    '../logs',
+    'logs/sub'
+  ]) {
+    assert.throws(() => assertAppDataCleanAllowed(protectedDir))
+  }
+
+  for (const allowed of ['logs', 'acp-temp', 'Cache', 'Code Cache', 'GPUCache']) {
+    assert.doesNotThrow(() => assertAppDataCleanAllowed(allowed))
+  }
+})
+
+test('async disk size cache hits on unchanged mtime and invalidates on change', async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-hygiene-cache-'))
+  try {
+    const fileA = path.join(tmpDir, 'a.txt')
+    await fsp.writeFile(fileA, '1234567890', 'utf8')
+
+    const cache: DiskSizeCacheMap = {}
+    const first = await getOrComputeDirSize(tmpDir, cache, { nowMs: 1_000 })
+    assert.ok(first !== null)
+    assert.equal(first.cached, false)
+    assert.equal(first.sizeBytes, 10)
+
+    const second = await getOrComputeDirSize(tmpDir, cache, { nowMs: 2_000 })
+    assert.ok(second !== null)
+    assert.equal(second.cached, true)
+    assert.equal(second.sizeBytes, 10)
+
+    // Simulate directory mtime change by creating a new file and advancing stored mtime signature
+    const fileB = path.join(tmpDir, 'b.txt')
+    await fsp.writeFile(fileB, 'abcdefghij', 'utf8')
+    const key = normalizeCacheKey(tmpDir)
+    cache[key] = { ...cache[key], mtimeMs: cache[key].mtimeMs - 5_000 }
+
+    const third = await getOrComputeDirSize(tmpDir, cache, { nowMs: 3_000 })
+    assert.ok(third !== null)
+    assert.equal(third.cached, false)
+    assert.equal(third.sizeBytes, 20)
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('HygieneService: dirty detail, patch backup + delete, guardrails, and AppData cache clean in temp dirs', async () => {
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-hygiene-svc-'))
+  const wtDirty = path.join(tmpRoot, 'workspaces', 'demo', 'zombie-wt')
+  const wtMain = path.join(tmpRoot, 'main-repo')
+  const wtWorking = path.join(tmpRoot, 'workspaces', 'demo', 'active-wt')
+  const appDataDir = path.join(tmpRoot, 'appdata-orca')
+  const backupDir = path.join(tmpRoot, 'backups')
+
+  try {
+    await fsp.mkdir(wtDirty, { recursive: true })
+    await fsp.mkdir(wtMain, { recursive: true })
+    await fsp.mkdir(wtWorking, { recursive: true })
+    await fsp.mkdir(path.join(appDataDir, 'logs'), { recursive: true })
+    await fsp.mkdir(path.join(appDataDir, 'agy-sessions'), { recursive: true })
+    await fsp.writeFile(path.join(wtDirty, 'untracked.txt'), 'hello untracked', 'utf8')
+    await fsp.writeFile(path.join(appDataDir, 'logs', 'app.log'), 'x'.repeat(256), 'utf8')
+    await fsp.writeFile(path.join(appDataDir, 'agy-sessions', 'secret.json'), '{}', 'utf8')
+
+    const orcaCalls: string[][] = []
+    const nowMs = Date.UTC(2026, 11, 30)
+    const fiveDaysAgo = nowMs - 5 * 86_400_000
+
+    const mockRunner: CommandRunner = {
+      async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+        orcaCalls.push([...args])
+        if (args[0] === 'worktree' && args[1] === 'list') {
+          return {
+            worktrees: [
+              {
+                id: 'repo::main',
+                projectId: 'git:demo',
+                path: wtMain,
+                branch: 'refs/heads/main',
+                isMainWorktree: true,
+                displayName: 'main',
+                lastActivityAt: fiveDaysAgo
+              },
+              {
+                id: 'repo::zombie',
+                projectId: 'git:demo',
+                path: wtDirty,
+                branch: 'refs/heads/feat/zombie',
+                isMainWorktree: false,
+                displayName: 'zombie-wt',
+                lastActivityAt: fiveDaysAgo
+              },
+              {
+                id: 'repo::working',
+                projectId: 'git:demo',
+                path: wtWorking,
+                branch: 'refs/heads/feat/active',
+                isMainWorktree: false,
+                displayName: 'active-wt',
+                lastActivityAt: nowMs
+              }
+            ]
+          } as T
+        }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return {
+            worktrees: [
+              {
+                worktreeId: 'repo::working',
+                path: wtWorking,
+                status: 'working',
+                liveTerminalCount: 1,
+                agents: [{ agentType: 'antigravity', state: 'working', conversationName: 'Worker' }]
+              }
+            ]
+          } as T
+        }
+        if (args[0] === 'worktree' && args[1] === 'rm') {
+          return { branchDeleted: true } as T
+        }
+        throw new Error(`Unexpected orca args: ${args.join(' ')}`)
+      },
+      async runGit(cwd: string, args: readonly string[]): Promise<CommandResult> {
+        if (cwd === wtDirty && args[0] === 'status') {
+          return { stdout: ' M index.ts\n?? untracked.txt\n', stderr: '', exitCode: 0 }
+        }
+        if (cwd === wtDirty && args[0] === 'diff' && args[1] === '--stat') {
+          return { stdout: ' index.ts | 2 +-\n 1 file changed', stderr: '', exitCode: 0 }
+        }
+        if (cwd === wtDirty && args[0] === 'diff') {
+          return { stdout: 'diff --git a/index.ts b/index.ts\n+const ok = true', stderr: '', exitCode: 0 }
+        }
+        if (args[0] === 'rev-list') {
+          return { stdout: '0\n', stderr: '', exitCode: 0 }
+        }
+        return { stdout: '', stderr: '', exitCode: 0 }
+      },
+      async openFolder(targetPath: string) {
+        return { ok: true, detail: `opened ${targetPath}` }
+      }
+    }
+
+    const store = createMemoryStore()
+    const svc = new HygieneService({
+      runner: mockRunner,
+      storage: store,
+      appDataRoot: appDataDir,
+      workspacesRoot: path.join(tmpRoot, 'workspaces'),
+      backupRoot: backupDir,
+      now: () => nowMs
+    })
+
+    const snap = await svc.scanFast({ skipBackgroundScan: true })
+    assert.equal(snap.worktrees.length, 3)
+    assert.equal(snap.counts.dirtyZombie, 1)
+    assert.equal(snap.counts.active, 1)
+    assert.equal(snap.counts.reclaimable, 1)
+
+    const detail = await svc.getDirtyDetail('repo::zombie', wtDirty)
+    assert.equal(detail.files.length, 2)
+    assert.ok(detail.diffPreview.includes('+const ok = true'))
+    assert.deepEqual(detail.untrackedFiles, ['untracked.txt'])
+
+    // Guardrail: main root and working worktree cannot be deleted
+    await assert.rejects(
+      () => svc.deleteWorktree({ worktreeId: 'repo::main', path: wtMain }),
+      /主仓 Root/
+    )
+    await assert.rejects(
+      () => svc.deleteWorktree({ worktreeId: 'repo::working', path: wtWorking }),
+      /活跃占用/
+    )
+
+    // Backup .patch then delete dirty zombie worktree
+    const delRes = await svc.deleteWorktree({
+      worktreeId: 'repo::zombie',
+      path: wtDirty,
+      backupPatchFirst: true,
+      deleteBranch: true
+    })
+    assert.equal(delRes.ok, true)
+    assert.equal(delRes.branchDeleted, true)
+    assert.ok(delRes.patchPath && delRes.patchPath.endsWith('.patch'))
+    const patchContent = await fsp.readFile(delRes.patchPath!, 'utf8')
+    assert.ok(patchContent.includes('+const ok = true'))
+    assert.ok(patchContent.includes('hello untracked'))
+    assert.ok(
+      orcaCalls.some(
+        (c) =>
+          c[0] === 'worktree' &&
+          c[1] === 'rm' &&
+          c.includes('--force') &&
+          c.includes('--delete-branch')
+      )
+    )
+
+    // Guardrail: protected AppData dir rejected
+    await assert.rejects(() => svc.cleanAppDataCache('agy-sessions'), /白名单/)
+    const stillThere = await fsp.readFile(path.join(appDataDir, 'agy-sessions', 'secret.json'), 'utf8')
+    assert.equal(stillThere, '{}')
+
+    // Allowed cache dir cleaned safely
+    const cleanRes = await svc.cleanAppDataCache('logs')
+    assert.equal(cleanRes.ok, true)
+    assert.equal(cleanRes.removedEntries, 1)
+    assert.equal(cleanRes.freedBytes, 256)
+
+    const logs = (await store.get(STORAGE_KEY_OP_LOGS)) as Array<{ action: string }>
+    assert.ok(logs.length >= 2)
+  } finally {
+    await fsp.rm(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('worker entrypoint mounts and serves hygiene.logs with zero refusals', async () => {
+  const host = mockHost({
+    storage: {
+      [STORAGE_KEY_OP_LOGS]: [
+        { id: 'op_1', at: 1000, action: 'open_folder', target: 'C:/tmp', ok: true, detail: 'ok' }
+      ]
+    }
+  })
   const worker = await mountWorker(main, { host })
-  assert.deepEqual(await worker.request('counter.get'), { total: 2 })
-  assert.deepEqual(await worker.request('counter.add', { by: 3 }), { total: 5 })
-  assert.deepEqual(worker.posts, [{ event: 'counter.changed', payload: { total: 5 } }])
-  assert.deepEqual(host.data().storage, { total: 5 })
+  const res = await worker.request('hygiene.logs')
+  assert.equal(res.logs.length, 1)
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
