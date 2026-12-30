@@ -410,7 +410,9 @@ export class HygieneService {
       cacheMisses: 0
     }
 
+    const scanId = ++this.bgScanToken
     const snapshot: HygieneSnapshot = {
+      scanId,
       scannedAt: this.now(),
       scanDurationMs: Math.max(0, this.now() - startedAt),
       worktrees,
@@ -422,6 +424,7 @@ export class HygieneService {
 
     if (!options?.skipBackgroundScan) {
       this.startBackgroundSizeScan({
+        scanId,
         worktrees,
         workspacesRoot,
         wsRepoDirs,
@@ -435,6 +438,7 @@ export class HygieneService {
   }
 
   private startBackgroundSizeScan(params: {
+    scanId: number
     worktrees: WorktreeItem[]
     workspacesRoot: string
     wsRepoDirs: string[]
@@ -442,7 +446,7 @@ export class HygieneService {
     appDataDirNames: string[]
     forceRefresh: boolean
   }): void {
-    const token = ++this.bgScanToken
+    const token = params.scanId
     void (async () => {
       let cacheHits = 0
       let cacheMisses = 0
@@ -493,7 +497,7 @@ export class HygieneService {
           cacheHits,
           cacheMisses
         }
-        this.onSizesUpdated?.({ storage, worktreeSizes: { ...worktreeSizes } })
+        this.onSizesUpdated?.({ scanId: token, storage, worktreeSizes: { ...worktreeSizes } })
       }
 
       let lastEmitAt = this.now()

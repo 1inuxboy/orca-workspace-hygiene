@@ -1,4 +1,6 @@
 // Native Orca components sidebar panel for Workspace Hygiene (0 Token, pure TS/JSX).
+// Follows narrow-sidebar micro-craft: compact header, single-layer cards, one-color-one-meaning,
+// tiered high-impact actions, 5-state data display, and stale-response race protection.
 import {
   atom,
   Badge,
@@ -9,7 +11,6 @@ import {
   CodeView,
   Collapsible,
   EmptyState,
-  Grid,
   Heading,
   IconButton,
   Input,
@@ -26,10 +27,11 @@ import {
   Tab,
   Tabs,
   Text,
+  Toolbar,
   type PanelContext,
   type Tone
 } from 'orca'
-import { formatBytes, sortWorktrees } from './domain.ts'
+import { formatBytes, formatClockTime, sortWorktrees } from './domain.ts'
 import type {
   AppDataDirEntry,
   DirtyDetail,
@@ -67,20 +69,24 @@ const searchQuery = atom<string>('')
 const expandedDirtyIds = atom<Record<string, boolean>>({})
 const dirtyDetails = atom<Record<string, DirtyDetail>>({})
 const dirtyLoadingIds = atom<Record<string, boolean>>({})
+const dirtyErrorIds = atom<Record<string, string>>({})
 
 const pendingDelete = atom<PendingDelete | null>(null)
 const pendingCacheClean = atom<string | null>(null)
-const busyAction = atom<boolean>(false)
+const busyTargetId = atom<string | null>(null)
 const notice = atom<BannerNotice | null>(null)
+
+// Monotonic request generation guard: stale async responses never overwrite newer state.
+let scanRequestSeq = 0
 
 function bucketMeta(bucket: WorktreeBucket): { label: string; tone: Tone } {
   switch (bucket) {
     case 'reclaimable':
-      return { label: '可安全回收', tone: 'success' }
+      return { label: '可回收', tone: 'success' }
     case 'dirty_zombie':
       return { label: 'Dirty 僵尸', tone: 'warning' }
     case 'ahead_branch':
-      return { label: '挂起分支', tone: 'accent' }
+      return { label: '挂起分支', tone: 'neutral' }
     case 'active':
       return { label: '活跃占用', tone: 'neutral' }
   }
@@ -89,6 +95,13 @@ function bucketMeta(bucket: WorktreeBucket): { label: string; tone: Tone } {
 function applySizesUpdate(payload: SizesUpdatedPayload): void {
   const current = read(snapshot)
   if (!current) return
+  if (
+    typeof payload.scanId === 'number' &&
+    typeof current.scanId === 'number' &&
+    payload.scanId < current.scanId
+  ) {
+    return
+  }
   const nextWorktrees = current.worktrees.map((wt) => {
     const updated = payload.worktreeSizes[wt.id]
     if (!updated) return wt
@@ -106,6 +119,7 @@ function applySizesUpdate(payload: SizesUpdatedPayload): void {
 }
 
 async function runScan(forceRefresh = false, showMainRoots?: boolean): Promise<void> {
+  const mySeq = ++scanRequestSeq
   set(loading, true)
   set(errorMsg, null)
   try {
@@ -113,11 +127,15 @@ async function runScan(forceRefresh = false, showMainRoots?: boolean): Promise<v
       forceRefresh,
       includeMainRoots: showMainRoots ?? read(includeMainRoots)
     })
+    if (mySeq !== scanRequestSeq) return
     set(snapshot, res)
   } catch (err) {
+    if (mySeq !== scanRequestSeq) return
     set(errorMsg, err instanceof Error ? err.message : String(err))
   } finally {
-    set(loading, false)
+    if (mySeq === scanRequestSeq) {
+      set(loading, false)
+    }
   }
 }
 
@@ -131,6 +149,10 @@ async function toggleDirtyDetail(wt: WorktreeItem): Promise<void> {
   if (read(dirtyDetails)[wt.id]) return
 
   set(dirtyLoadingIds, { ...read(dirtyLoadingIds), [wt.id]: true })
+  const prevErrors = { ...read(dirtyErrorIds) }
+  delete prevErrors[wt.id]
+  set(dirtyErrorIds, prevErrors)
+
   try {
     const detail = await plugin.request('hygiene.dirtyDetail', {
       worktreeId: wt.id,
@@ -138,10 +160,9 @@ async function toggleDirtyDetail(wt: WorktreeItem): Promise<void> {
     })
     set(dirtyDetails, { ...read(dirtyDetails), [wt.id]: detail })
   } catch (err) {
-    set(notice, {
-      tone: 'danger',
-      title: '读取脏改动失败',
-      detail: err instanceof Error ? err.message : String(err)
+    set(dirtyErrorIds, {
+      ...read(dirtyErrorIds),
+      [wt.id]: err instanceof Error ? err.message : String(err)
     })
   } finally {
     set(dirtyLoadingIds, { ...read(dirtyLoadingIds), [wt.id]: false })
@@ -151,11 +172,13 @@ async function toggleDirtyDetail(wt: WorktreeItem): Promise<void> {
 async function handleOpenFolder(targetPath: string): Promise<void> {
   try {
     const res = await plugin.request('hygiene.openFolder', { path: targetPath })
-    set(notice, {
-      tone: res.ok ? 'accent' : 'danger',
-      title: res.ok ? '已打开目录' : '打开目录失败',
-      detail: res.detail
-    })
+    if (!res.ok) {
+      set(notice, {
+        tone: 'danger',
+        title: '打开目录失败',
+        detail: res.detail
+      })
+    }
   } catch (err) {
     set(notice, {
       tone: 'danger',
@@ -167,8 +190,8 @@ async function handleOpenFolder(targetPath: string): Promise<void> {
 
 async function confirmDeleteWorktree(): Promise<void> {
   const target = read(pendingDelete)
-  if (!target || read(busyAction)) return
-  set(busyAction, true)
+  if (!target || read(busyTargetId) !== null) return
+  set(busyTargetId, target.worktreeId)
   try {
     const res = await plugin.request('hygiene.deleteWorktree', {
       worktreeId: target.worktreeId,
@@ -179,23 +202,23 @@ async function confirmDeleteWorktree(): Promise<void> {
     set(pendingDelete, null)
     set(notice, {
       tone: 'success',
-      title: target.backupPatchFirst ? '已备份 .patch 并删除工作区' : '已安全删除工作区',
+      title: target.backupPatchFirst ? '已备份 .patch 并删除' : '已安全删除工作区',
       detail: res.detail
     })
   } catch (err) {
     set(notice, {
       tone: 'danger',
-      title: '删除工作区被拦截或失败',
+      title: '删除未执行或失败',
       detail: err instanceof Error ? err.message : String(err)
     })
   } finally {
-    set(busyAction, false)
+    set(busyTargetId, null)
   }
 }
 
 async function confirmCleanCache(dirName: string): Promise<void> {
-  if (read(busyAction)) return
-  set(busyAction, true)
+  if (read(busyTargetId) !== null) return
+  set(busyTargetId, `cache:${dirName}`)
   try {
     const res = await plugin.request('hygiene.cleanAppDataCache', { dirName })
     set(pendingCacheClean, null)
@@ -211,43 +234,65 @@ async function confirmCleanCache(dirName: string): Promise<void> {
       detail: err instanceof Error ? err.message : String(err)
     })
   } finally {
-    set(busyAction, false)
+    set(busyTargetId, null)
   }
 }
 
 export function setup(ctx: PanelContext): void {
+  scanRequestSeq = 0
   ctx.subscriptions.push(
     plugin.on('hygiene.sizesUpdated', (payload) => applySizesUpdate(payload)),
-    plugin.on('hygiene.snapshotUpdated', (next) => set(snapshot, next))
+    plugin.on('hygiene.snapshotUpdated', (next) => {
+      const current = read(snapshot)
+      if (
+        current &&
+        typeof next.scanId === 'number' &&
+        typeof current.scanId === 'number' &&
+        next.scanId < current.scanId
+      ) {
+        return
+      }
+      set(snapshot, next)
+    })
   )
   void runScan(false)
 }
 
-function KpiCard(props: { label: string; value: number; tone: Tone; onPress: () => void }) {
+function BucketChip(props: {
+  label: string
+  count: number
+  selected: boolean
+  tone?: Tone
+  onPress: () => void
+}) {
   return (
-    <Box border padding="xs" radius="md" background="card" gap="xs">
-      <Row justify="between" align="center">
-        <Text size="xs" muted>
-          {props.label}
-        </Text>
-        <Badge tone={props.tone}>{props.value}</Badge>
-      </Row>
-      <Button size="xs" variant="ghost" onPress={props.onPress}>
-        筛选此桶
-      </Button>
-    </Box>
+    <Button
+      size="xs"
+      variant={props.selected ? 'solid' : 'ghost'}
+      tone={props.selected ? 'accent' : (props.tone ?? 'neutral')}
+      onPress={props.onPress}
+    >
+      {`${props.label} ${props.count}`}
+    </Button>
   )
 }
 
-function WorktreeCard(props: { wt: WorktreeItem }) {
-  const { wt } = props
+function WorktreeCard(props: { wt: WorktreeItem; scanningSizes: boolean }) {
+  const { wt, scanningSizes } = props
   const meta = bucketMeta(wt.bucket)
   const isExpanded = Boolean(read(expandedDirtyIds)[wt.id])
   const isDirtyLoading = Boolean(read(dirtyLoadingIds)[wt.id])
+  const dirtyErr = read(dirtyErrorIds)[wt.id]
   const detail = read(dirtyDetails)[wt.id]
   const currentPending = read(pendingDelete)
   const isConfirming = currentPending?.worktreeId === wt.id
-  const busy = read(busyAction)
+  const busyId = read(busyTargetId)
+  const isThisBusy = busyId === wt.id
+  const isAnyBusy = busyId !== null
+
+  const sizeLabel = formatBytes(wt.sizeBytes, {
+    scanning: scanningSizes && !wt.isMainWorktree
+  })
 
   return (
     <Box
@@ -258,43 +303,37 @@ function WorktreeCard(props: { wt: WorktreeItem }) {
       background="card"
       gap="xs"
     >
-      <Row justify="between" align="center" wrap gap="xs">
-        <Text weight="semibold" size="sm" truncate>
-          {wt.repoName} / {wt.displayName}
-        </Text>
-        <Row gap="xs" wrap>
-          {wt.isMainWorktree ? <Badge tone="neutral">主仓 Root</Badge> : null}
-          <Badge tone={meta.tone}>{meta.label}</Badge>
-        </Row>
+      <Row justify="between" align="center" gap="xs">
+        <Box grow minWidth={0}>
+          <Text weight="semibold" size="sm" truncate>
+            {`${wt.repoName} / ${wt.displayName}`}
+          </Text>
+        </Box>
+        <Box shrink={false}>
+          <Row gap="xs" align="center">
+            {wt.isMainWorktree ? <Badge tone="neutral">主仓 Root</Badge> : null}
+            {!wt.isMainWorktree ? <Badge tone={meta.tone}>{meta.label}</Badge> : null}
+            {wt.occupancy.conflict ? <Badge tone="danger">冲突预警</Badge> : null}
+          </Row>
+        </Box>
       </Row>
 
       <Row gap="xs" wrap align="center">
         <Badge tone="neutral">{wt.branch}</Badge>
         <Text size="xs" muted>
-          体积 {formatBytes(wt.sizeBytes)}
+          {`${sizeLabel} · 闲置 ${wt.idleDays} 天`}
         </Text>
-        <Text size="xs" muted>
-          · 闲置 {wt.idleDays} 天
-        </Text>
-        {wt.dirtyCount > 0 ? (
-          <Badge tone="warning">Dirty {wt.dirtyCount}</Badge>
-        ) : (
-          <Badge tone="success">Clean</Badge>
-        )}
-        {wt.aheadCount > 0 ? <Badge tone="accent">Ahead +{wt.aheadCount}</Badge> : null}
-      </Row>
-
-      <Row gap="xs" wrap align="center">
-        <Text size="xs" muted>
-          占用：{wt.occupancy.status} · 活跃会话 {wt.occupancy.activeSessionCount}/
-          {wt.occupancy.totalSessionCount} · 终端 {wt.occupancy.liveTerminalCount}
-        </Text>
-        {wt.occupancy.conflict ? <Badge tone="danger">占用冲突预警</Badge> : null}
+        {wt.dirtyCount > 0 ? <Badge tone="warning">{`Dirty ${wt.dirtyCount}`}</Badge> : null}
+        {wt.aheadCount > 0 ? <Badge tone="neutral">{`Ahead +${wt.aheadCount}`}</Badge> : null}
       </Row>
 
       {wt.occupancy.conflict && wt.occupancy.conflictReason ? (
         <Text size="xs" tone="danger">
           {wt.occupancy.conflictReason}
+        </Text>
+      ) : wt.occupancy.isWorking || wt.occupancy.totalSessionCount > 0 || wt.occupancy.liveTerminalCount > 0 ? (
+        <Text size="xs" muted>
+          {`占用：${wt.occupancy.status} · 活跃 ${wt.occupancy.activeSessionCount}/${wt.occupancy.totalSessionCount} · 终端 ${wt.occupancy.liveTerminalCount}`}
         </Text>
       ) : null}
 
@@ -302,31 +341,40 @@ function WorktreeCard(props: { wt: WorktreeItem }) {
         {wt.path}
       </Text>
 
-      <Row gap="xs" wrap align="center">
-        <Button size="xs" variant="ghost" icon="folder" onPress={() => handleOpenFolder(wt.path)}>
-          打开目录
-        </Button>
-
-        {wt.dirtyCount > 0 ? (
+      <Row justify="between" align="center" wrap gap="xs">
+        <Row gap="xs" wrap align="center">
           <Button
             size="xs"
-            variant="outline"
-            icon="file-text"
-            onPress={() => toggleDirtyDetail(wt)}
+            variant="ghost"
+            icon="folder"
+            tooltip="在资源管理器中打开目录"
+            onPress={() => handleOpenFolder(wt.path)}
           >
-            {isExpanded ? '收起脏改动' : `查看脏改动 (${wt.dirtyCount})`}
+            打开
           </Button>
-        ) : null}
+          {wt.dirtyCount > 0 ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              icon="file-text"
+              tooltip="按需展开脏文件清单与精简 Diff"
+              onPress={() => toggleDirtyDetail(wt)}
+            >
+              {isExpanded ? '收起改动' : `脏改动 (${wt.dirtyCount})`}
+            </Button>
+          ) : null}
+        </Row>
 
         {wt.canDelete ? (
-          <>
+          <Row gap="xs" wrap align="center">
             {wt.dirtyCount > 0 ? (
               <Button
                 size="xs"
-                variant="outline"
-                tone="warning"
+                variant="ghost"
+                tone="neutral"
                 icon="download"
-                disabled={busy}
+                tooltip="先导出 .patch 备份到安全目录，再删除工作区"
+                disabled={isAnyBusy}
                 onPress={() =>
                   set(pendingDelete, {
                     worktreeId: wt.id,
@@ -337,15 +385,16 @@ function WorktreeCard(props: { wt: WorktreeItem }) {
                   })
                 }
               >
-                备份 .patch 并删除
+                备份并删
               </Button>
             ) : null}
             <Button
               size="xs"
-              variant="outline"
+              variant="ghost"
               tone="danger"
               icon="delete"
-              disabled={busy}
+              tooltip="移除此 Orca 子工作区（需二次确认）"
+              disabled={isAnyBusy}
               onPress={() =>
                 set(pendingDelete, {
                   worktreeId: wt.id,
@@ -356,9 +405,9 @@ function WorktreeCard(props: { wt: WorktreeItem }) {
                 })
               }
             >
-              删除工作区
+              删除
             </Button>
-          </>
+          </Row>
         ) : (
           <Text size="xs" muted>
             {wt.deleteBlockedReason}
@@ -367,9 +416,28 @@ function WorktreeCard(props: { wt: WorktreeItem }) {
       </Row>
 
       {isExpanded ? (
-        <Box border padding="xs" radius="sm" background="muted" gap="xs">
+        <Box padding="xs" radius="sm" background="muted" gap="xs">
           {isDirtyLoading ? (
             <Spinner label="正在读取脏改动与 diff 摘要..." />
+          ) : dirtyErr ? (
+            <Row justify="between" align="center" gap="xs">
+              <Text size="xs" tone="danger">
+                {`读取失败：${dirtyErr}`}
+              </Text>
+              <Button
+                size="xs"
+                variant="ghost"
+                onPress={() => {
+                  const nextDetails = { ...read(dirtyDetails) }
+                  delete nextDetails[wt.id]
+                  set(dirtyDetails, nextDetails)
+                  set(expandedDirtyIds, { ...read(expandedDirtyIds), [wt.id]: false })
+                  return toggleDirtyDetail(wt)
+                }}
+              >
+                重试
+              </Button>
+            </Row>
           ) : detail ? (
             <Stack gap="xs">
               <Text size="xs" weight="medium">
@@ -405,7 +473,7 @@ function WorktreeCard(props: { wt: WorktreeItem }) {
           tone="warning"
           title={
             currentPending.backupPatchFirst
-              ? `二次确认：先导出 .patch 备份再删除「${wt.displayName}」`
+              ? `二次确认：导出 .patch 后删除「${wt.displayName}」`
               : `二次确认：删除工作区「${wt.displayName}」`
           }
         >
@@ -421,11 +489,12 @@ function WorktreeCard(props: { wt: WorktreeItem }) {
             <Row gap="xs">
               <Button
                 size="xs"
+                variant="solid"
                 tone="danger"
-                disabled={busy}
+                disabled={isAnyBusy}
                 onPress={() => confirmDeleteWorktree()}
               >
-                {busy
+                {isThisBusy
                   ? '执行中…'
                   : currentPending.backupPatchFirst
                     ? '确认导出并删除'
@@ -434,7 +503,7 @@ function WorktreeCard(props: { wt: WorktreeItem }) {
               <Button
                 size="xs"
                 variant="ghost"
-                disabled={busy}
+                disabled={isThisBusy}
                 onPress={() => set(pendingDelete, null)}
               >
                 取消
@@ -473,7 +542,7 @@ function RadarTab(props: { worktrees: readonly WorktreeItem[] }) {
   }
 
   return (
-    <Stack gap="sm">
+    <Stack gap="xs">
       {occupied.map((wt) => (
         <Box
           key={`radar-${wt.id}`}
@@ -483,25 +552,29 @@ function RadarTab(props: { worktrees: readonly WorktreeItem[] }) {
           background="card"
           gap="xs"
         >
-          <Row justify="between" align="center" wrap gap="xs">
-            <Text weight="semibold" size="sm">
-              {wt.repoName} / {wt.displayName}
-            </Text>
-            <Row gap="xs">
-              {wt.occupancy.conflict ? <Badge tone="danger">占用冲突预警</Badge> : null}
-              <Badge tone={wt.occupancy.isWorking ? 'accent' : 'neutral'}>
-                {wt.occupancy.status}
-              </Badge>
-            </Row>
+          <Row justify="between" align="center" gap="xs">
+            <Box grow minWidth={0}>
+              <Text weight="semibold" size="sm" truncate>
+                {`${wt.repoName} / ${wt.displayName}`}
+              </Text>
+            </Box>
+            <Box shrink={false}>
+              <Row gap="xs">
+                {wt.isMainWorktree ? <Badge tone="neutral">主仓 Root</Badge> : null}
+                {wt.occupancy.conflict ? <Badge tone="danger">占用冲突预警</Badge> : null}
+                <Badge tone={wt.occupancy.isWorking ? 'accent' : 'neutral'}>
+                  {wt.occupancy.status}
+                </Badge>
+              </Row>
+            </Box>
           </Row>
 
-          <Row gap="xs" wrap>
+          <Row gap="xs" wrap align="center">
             <Badge tone="neutral">{wt.branch}</Badge>
             <Text size="xs" muted>
-              活跃会话 {wt.occupancy.activeSessionCount}/{wt.occupancy.totalSessionCount} · 终端{' '}
-              {wt.occupancy.liveTerminalCount}
+              {`活跃 ${wt.occupancy.activeSessionCount}/${wt.occupancy.totalSessionCount} · 终端 ${wt.occupancy.liveTerminalCount}`}
             </Text>
-            {wt.dirtyCount > 0 ? <Badge tone="warning">Dirty {wt.dirtyCount}</Badge> : null}
+            {wt.dirtyCount > 0 ? <Badge tone="warning">{`Dirty ${wt.dirtyCount}`}</Badge> : null}
           </Row>
 
           {wt.occupancy.conflictReason ? (
@@ -515,7 +588,7 @@ function RadarTab(props: { worktrees: readonly WorktreeItem[] }) {
               {wt.occupancy.sessions.slice(0, 6).map((s, idx) => (
                 <Row key={`${wt.id}-s-${idx}`} justify="between" align="center" gap="xs">
                   <Text size="xs" truncate>
-                    [{s.agentType}] {s.label}
+                    {`[${s.agentType}] ${s.label}`}
                   </Text>
                   <Badge tone={s.state === 'working' || s.state === 'permission' ? 'accent' : 'neutral'}>
                     {s.state}
@@ -533,26 +606,33 @@ function RadarTab(props: { worktrees: readonly WorktreeItem[] }) {
 function StorageTab(props: { data: HygieneSnapshot }) {
   const { storage, logs } = props.data
   const confirmingDir = read(pendingCacheClean)
-  const busy = read(busyAction)
+  const busyId = read(busyTargetId)
+  const isAnyBusy = busyId !== null
 
   return (
-    <Stack gap="md">
+    <Stack gap="sm">
       <KeyValue
         label="C 盘存储概览"
         items={[
-          { label: 'Workspaces 总占用', value: formatBytes(storage.workspacesTotalBytes) },
-          { label: 'AppData/orca 总占用', value: formatBytes(storage.appDataTotalBytes) },
           {
-            label: '扫描状态',
+            label: 'Workspaces 总占用',
+            value: formatBytes(storage.workspacesTotalBytes, { scanning: storage.scanning })
+          },
+          {
+            label: 'AppData/orca 总占用',
+            value: formatBytes(storage.appDataTotalBytes, { scanning: storage.scanning })
+          },
+          {
+            label: '体积状态',
             value: storage.scanning
               ? '后台渐进计算中…'
-              : `已完成（缓存命中 ${storage.cacheHits} / 新算 ${storage.cacheMisses}）`,
-            tone: storage.scanning ? 'accent' : 'success'
+              : `已同步 ${formatClockTime(storage.scannedAt)}（命中 ${storage.cacheHits} / 新算 ${storage.cacheMisses}）`,
+            tone: storage.scanning ? 'neutral' : 'success'
           }
         ]}
       />
 
-      {storage.scanning ? <Spinner label="后台异步估算目录体积中，列表可立即操作..." /> : null}
+      {storage.scanning ? <Spinner label="后台渐进估算体积中，列表可立即操作..." /> : null}
 
       <Stack gap="xs">
         <Row justify="between" align="center">
@@ -574,20 +654,28 @@ function StorageTab(props: { data: HygieneSnapshot }) {
           storage.workspacesByRepo.map((repo) => (
             <Box key={repo.path} border padding="xs" radius="sm" background="card" gap="xs">
               <Row justify="between" align="center" gap="xs">
-                <Text size="sm" weight="medium" truncate>
-                  {repo.repoName}
-                </Text>
-                <Row gap="xs" align="center">
-                  <Badge tone="neutral">{repo.worktreeCount} wt</Badge>
-                  <Badge tone="accent">{formatBytes(repo.sizeBytes)}</Badge>
-                  <IconButton
-                    icon="folder"
-                    label={`打开 ${repo.repoName}`}
-                    size="xs"
-                    variant="ghost"
-                    onPress={() => handleOpenFolder(repo.path)}
-                  />
-                </Row>
+                <Box grow minWidth={0}>
+                  <Text size="sm" weight="medium" truncate>
+                    {repo.repoName}
+                  </Text>
+                </Box>
+                <Box shrink={false}>
+                  <Row gap="xs" align="center">
+                    <Text size="xs" muted>
+                      {`${repo.worktreeCount} wt`}
+                    </Text>
+                    <Badge tone="neutral">
+                      {formatBytes(repo.sizeBytes, { scanning: storage.scanning })}
+                    </Badge>
+                    <IconButton
+                      icon="folder"
+                      label={`打开 ${repo.repoName}`}
+                      size="xs"
+                      variant="ghost"
+                      onPress={() => handleOpenFolder(repo.path)}
+                    />
+                  </Row>
+                </Box>
               </Row>
             </Box>
           ))
@@ -609,72 +697,80 @@ function StorageTab(props: { data: HygieneSnapshot }) {
           </Button>
         </Row>
         <Text size="xs" muted>
-          默认只读展示；仅白名单无状态缓存（logs / acp-temp / Cache / Code Cache / GPUCache）支持清理，核心会话与凭证目录永不触碰。
+          默认只读展示；仅无状态缓存白名单（logs / acp-temp / Cache / Code Cache / GPUCache）支持清理，核心会话与凭证永不触碰。
         </Text>
 
-        {storage.appDataTopDirs.map((dir: AppDataDirEntry) => (
-          <Box key={dir.path} border padding="xs" radius="sm" background="card" gap="xs">
-            <Row justify="between" align="center" gap="xs">
-              <Text size="sm" weight="medium" truncate>
-                {dir.name}
-              </Text>
-              <Row gap="xs" align="center">
-                <Badge tone={dir.cleanable ? 'warning' : 'neutral'}>
-                  {formatBytes(dir.sizeBytes)}
-                </Badge>
-                <IconButton
-                  icon="folder"
-                  label={`打开 ${dir.name}`}
-                  size="xs"
-                  variant="ghost"
-                  onPress={() => handleOpenFolder(dir.path)}
-                />
-                {dir.cleanable ? (
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    tone="warning"
-                    disabled={busy}
-                    onPress={() => set(pendingCacheClean, dir.name)}
-                  >
-                    安全清理
-                  </Button>
-                ) : (
-                  <Badge tone="neutral">只读保护</Badge>
-                )}
-              </Row>
-            </Row>
-            <Text size="xs" muted>
-              {dir.note}
-            </Text>
-
-            {confirmingDir === dir.name ? (
-              <Callout tone="warning" title={`二次确认：清理缓存目录「${dir.name}」`}>
-                <Stack gap="xs">
-                  <Text size="xs">将清空 {dir.path} 下的无状态缓存文件（运行中锁定的文件会自动跳过）。</Text>
-                  <Row gap="xs">
-                    <Button
-                      size="xs"
-                      tone="danger"
-                      disabled={busy}
-                      onPress={() => confirmCleanCache(dir.name)}
-                    >
-                      {busy ? '清理中…' : '确认清理缓存'}
-                    </Button>
-                    <Button
+        {storage.appDataTopDirs.map((dir: AppDataDirEntry) => {
+          const isThisBusy = busyId === `cache:${dir.name}`
+          return (
+            <Box key={dir.path} border padding="xs" radius="sm" background="card" gap="xs">
+              <Row justify="between" align="center" gap="xs">
+                <Box grow minWidth={0}>
+                  <Text size="sm" weight="medium" truncate>
+                    {dir.name}
+                  </Text>
+                </Box>
+                <Box shrink={false}>
+                  <Row gap="xs" align="center">
+                    <Badge tone={dir.cleanable ? 'warning' : 'neutral'}>
+                      {formatBytes(dir.sizeBytes, { scanning: storage.scanning })}
+                    </Badge>
+                    <IconButton
+                      icon="folder"
+                      label={`打开 ${dir.name}`}
                       size="xs"
                       variant="ghost"
-                      disabled={busy}
-                      onPress={() => set(pendingCacheClean, null)}
-                    >
-                      取消
-                    </Button>
+                      onPress={() => handleOpenFolder(dir.path)}
+                    />
+                    {dir.cleanable ? (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        tone="warning"
+                        disabled={isAnyBusy}
+                        onPress={() => set(pendingCacheClean, dir.name)}
+                      >
+                        安全清理
+                      </Button>
+                    ) : (
+                      <Badge tone="neutral">只读保护</Badge>
+                    )}
                   </Row>
-                </Stack>
-              </Callout>
-            ) : null}
-          </Box>
-        ))}
+                </Box>
+              </Row>
+              <Text size="xs" muted>
+                {dir.note}
+              </Text>
+
+              {confirmingDir === dir.name ? (
+                <Callout tone="warning" title={`二次确认：清理缓存目录「${dir.name}」`}>
+                  <Stack gap="xs">
+                    <Text size="xs">{`将清空 ${dir.path} 下的无状态缓存文件（占用中的文件会自动跳过）。`}</Text>
+                    <Row gap="xs">
+                      <Button
+                        size="xs"
+                        variant="solid"
+                        tone="danger"
+                        disabled={isAnyBusy}
+                        onPress={() => confirmCleanCache(dir.name)}
+                      >
+                        {isThisBusy ? '清理中…' : '确认清理缓存'}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={isThisBusy}
+                        onPress={() => set(pendingCacheClean, null)}
+                      >
+                        取消
+                      </Button>
+                    </Row>
+                  </Stack>
+                </Callout>
+              ) : null}
+            </Box>
+          )
+        })}
       </Stack>
 
       <Collapsible title={`操作审计日志 (${logs.length})`} defaultOpen={false}>
@@ -685,11 +781,11 @@ function StorageTab(props: { data: HygieneSnapshot }) {
         ) : (
           <Stack gap="xs">
             {logs.slice(0, 15).map((entry) => (
-              <Box key={entry.id} border padding="xs" radius="sm" background="muted" gap="xs">
+              <Box key={entry.id} padding="xs" radius="sm" background="muted" gap="xs">
                 <Row justify="between" align="center">
                   <Badge tone={entry.ok ? 'success' : 'danger'}>{entry.action}</Badge>
                   <Text size="xs" muted>
-                    {new Date(entry.at).toLocaleTimeString()}
+                    {formatClockTime(entry.at)}
                   </Text>
                 </Row>
                 <Text size="xs">{entry.detail}</Text>
@@ -710,8 +806,11 @@ export default function Panel() {
   const currentBucket = read(bucketFilter)
   const currentSort = read(sortBy)
   const showMainRoots = read(includeMainRoots)
-  const query = read(searchQuery).trim().toLowerCase()
+  const rawQuery = read(searchQuery)
+  const query = rawQuery.trim().toLowerCase()
   const currentNotice = read(notice)
+
+  const hasActiveFilter = currentBucket !== 'all' || query.length > 0
 
   const filteredWorktrees = data
     ? sortWorktrees(
@@ -739,15 +838,17 @@ export default function Panel() {
 
   return (
     <Stack gap="sm">
-      <Row justify="between" align="center">
+      <Row justify="between" align="center" gap="xs">
         <Row gap="xs" align="center">
           <Heading level={2}>Workspace Hygiene</Heading>
-          {data ? <Badge tone="neutral">{data.counts.total} wt</Badge> : null}
+          {data ? <Badge tone="neutral">{`${data.counts.total} 子工作区`}</Badge> : null}
         </Row>
         <Row gap="xs" align="center">
           {data ? (
             <Text size="xs" muted>
-              {data.scanDurationMs}ms
+              {isLoading
+                ? '同步中…'
+                : `${formatClockTime(data.scannedAt)} · ${data.scanDurationMs}ms`}
             </Text>
           ) : null}
           <IconButton
@@ -764,18 +865,23 @@ export default function Panel() {
 
       {err ? (
         <Callout tone="danger" title="扫描失败">
-          <Text size="xs">{err}</Text>
+          <Row justify="between" align="center" gap="xs">
+            <Text size="xs">{err}</Text>
+            <Button size="xs" variant="ghost" onPress={() => runScan(true)}>
+              重试
+            </Button>
+          </Row>
         </Callout>
       ) : null}
 
       {currentNotice ? (
         <Callout tone={currentNotice.tone} title={currentNotice.title}>
-          <Stack gap="xs">
+          <Row justify="between" align="center" gap="xs">
             <Text size="xs">{currentNotice.detail}</Text>
             <Button size="xs" variant="ghost" onPress={() => set(notice, null)}>
-              关闭提示
+              关闭
             </Button>
-          </Stack>
+          </Row>
         </Callout>
       ) : null}
 
@@ -783,52 +889,13 @@ export default function Panel() {
         <Spinner label="正在快速扫描 Worktree 与占用雷达..." />
       ) : data ? (
         <Stack gap="sm">
-          <Grid columns={2} gap="xs">
-            <KpiCard
-              label="可安全回收"
-              value={data.counts.reclaimable}
-              tone="success"
-              onPress={() => {
-                set(activeTab, 'worktrees')
-                set(bucketFilter, 'reclaimable')
-              }}
-            />
-            <KpiCard
-              label="Dirty 僵尸"
-              value={data.counts.dirtyZombie}
-              tone="warning"
-              onPress={() => {
-                set(activeTab, 'worktrees')
-                set(bucketFilter, 'dirty_zombie')
-              }}
-            />
-            <KpiCard
-              label="挂起分支"
-              value={data.counts.aheadBranch}
-              tone="accent"
-              onPress={() => {
-                set(activeTab, 'worktrees')
-                set(bucketFilter, 'ahead_branch')
-              }}
-            />
-            <KpiCard
-              label="活跃占用"
-              value={data.counts.active}
-              tone="neutral"
-              onPress={() => {
-                set(activeTab, 'worktrees')
-                set(bucketFilter, 'active')
-              }}
-            />
-          </Grid>
-
           {data.counts.conflicts > 0 ? (
             <Callout tone="danger" title={`占用冲突预警：${data.counts.conflicts} 个工作区`}>
               <Row justify="between" align="center" gap="xs">
                 <Text size="xs">存在多活跃会话或带脏改动交叉占用。</Text>
                 <Button
                   size="xs"
-                  variant="outline"
+                  variant="ghost"
                   tone="danger"
                   onPress={() => set(activeTab, 'radar')}
                 >
@@ -844,62 +911,134 @@ export default function Panel() {
             onChange={(val) => set(activeTab, val as TabKey)}
           >
             <Tab value="worktrees" label={`体检 (${data.counts.total})`} icon="layers">
-              <Stack gap="sm">
-                <Grid columns={2} gap="xs">
-                  <Select
-                    label="状态分桶"
-                    value={currentBucket}
-                    onChange={(v) => set(bucketFilter, v as BucketFilter)}
-                    options={[
-                      { value: 'all', label: `全部 (${data.counts.total})` },
-                      { value: 'reclaimable', label: `可安全回收 (${data.counts.reclaimable})` },
-                      { value: 'dirty_zombie', label: `Dirty 僵尸 (${data.counts.dirtyZombie})` },
-                      { value: 'ahead_branch', label: `挂起分支 (${data.counts.aheadBranch})` },
-                      { value: 'active', label: `活跃占用 (${data.counts.active})` },
-                      { value: 'conflict', label: `占用冲突预警 (${data.counts.conflicts})` }
-                    ]}
+              <Stack gap="xs">
+                <Toolbar label="状态分桶筛选" gap="xs">
+                  <BucketChip
+                    label="全部"
+                    count={data.counts.total}
+                    selected={currentBucket === 'all'}
+                    onPress={() => set(bucketFilter, 'all')}
                   />
-                  <Select
-                    label="排序方式"
-                    value={currentSort}
-                    onChange={(v) => set(sortBy, v as WorktreeSortBy)}
-                    options={[
-                      { value: 'size', label: '按体积降序' },
-                      { value: 'idleDays', label: '按闲置天数降序' }
-                    ]}
+                  <BucketChip
+                    label="可回收"
+                    count={data.counts.reclaimable}
+                    selected={currentBucket === 'reclaimable'}
+                    tone="success"
+                    onPress={() => set(bucketFilter, 'reclaimable')}
                   />
-                </Grid>
+                  <BucketChip
+                    label="Dirty"
+                    count={data.counts.dirtyZombie}
+                    selected={currentBucket === 'dirty_zombie'}
+                    tone="warning"
+                    onPress={() => set(bucketFilter, 'dirty_zombie')}
+                  />
+                  <BucketChip
+                    label="挂起"
+                    count={data.counts.aheadBranch}
+                    selected={currentBucket === 'ahead_branch'}
+                    onPress={() => set(bucketFilter, 'ahead_branch')}
+                  />
+                  <BucketChip
+                    label="活跃"
+                    count={data.counts.active}
+                    selected={currentBucket === 'active'}
+                    onPress={() => set(bucketFilter, 'active')}
+                  />
+                  {data.counts.conflicts > 0 ? (
+                    <BucketChip
+                      label="冲突"
+                      count={data.counts.conflicts}
+                      selected={currentBucket === 'conflict'}
+                      tone="danger"
+                      onPress={() => set(bucketFilter, 'conflict')}
+                    />
+                  ) : null}
+                </Toolbar>
 
-                <Input
-                  label="搜索工作区"
-                  labelHidden
-                  type="search"
-                  placeholder="按仓库、分支或路径筛选..."
-                  value={read(searchQuery)}
-                  onChange={(v) => set(searchQuery, v)}
-                />
+                <Row gap="xs" align="center" wrap>
+                  <Box grow minWidth={140}>
+                    <Input
+                      label="搜索工作区"
+                      labelHidden
+                      type="search"
+                      placeholder="搜索仓库、分支或路径"
+                      value={rawQuery}
+                      onChange={(v) => set(searchQuery, v)}
+                    />
+                  </Box>
+                  <Box shrink={false}>
+                    <Select
+                      label="排序方式"
+                      labelHidden
+                      value={currentSort}
+                      onChange={(v) => set(sortBy, v as WorktreeSortBy)}
+                      options={[
+                        { value: 'size', label: '按体积' },
+                        { value: 'idleDays', label: '按闲置' }
+                      ]}
+                    />
+                  </Box>
+                </Row>
 
-                <Switch
-                  label={`包含主仓 Root (${data.counts.mainRoots})`}
-                  checked={showMainRoots}
-                  onChange={(checked) => {
-                    set(includeMainRoots, checked)
-                    if (checked) {
-                      void runScan(false, true)
-                    }
-                  }}
-                />
+                <Row justify="between" align="center" gap="xs">
+                  <Switch
+                    label={`包含主仓 Root (${data.counts.mainRoots})`}
+                    checked={showMainRoots}
+                    onChange={(checked) => {
+                      set(includeMainRoots, checked)
+                      if (checked) {
+                        void runScan(false, true)
+                      }
+                    }}
+                  />
+                  {hasActiveFilter ? (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onPress={() => {
+                        set(bucketFilter, 'all')
+                        set(searchQuery, '')
+                      }}
+                    >
+                      重置筛选
+                    </Button>
+                  ) : null}
+                </Row>
 
                 {filteredWorktrees.length === 0 ? (
-                  <EmptyState
-                    icon="search"
-                    title="没有匹配的工作区"
-                    description="请切换状态分桶或清空搜索关键词。"
-                  />
+                  data.counts.total === 0 && !showMainRoots ? (
+                    <EmptyState
+                      icon="layers"
+                      title="当前无 Orca 子工作区"
+                      description="所有子工作区已清理完毕，或可开启「包含主仓 Root」查看主仓。"
+                    />
+                  ) : (
+                    <EmptyState
+                      icon="search"
+                      title="当前筛选无匹配"
+                      description="可切换状态分桶或重置搜索条件恢复列表。"
+                    >
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onPress={() => {
+                          set(bucketFilter, 'all')
+                          set(searchQuery, '')
+                        }}
+                      >
+                        重置筛选
+                      </Button>
+                    </EmptyState>
+                  )
                 ) : (
                   <Stack gap="xs">
                     {filteredWorktrees.map((wt) => (
-                      <WorktreeCard key={wt.id} wt={wt} />
+                      <WorktreeCard
+                        key={wt.id}
+                        wt={wt}
+                        scanningSizes={data.storage.scanning}
+                      />
                     ))}
                   </Stack>
                 )}

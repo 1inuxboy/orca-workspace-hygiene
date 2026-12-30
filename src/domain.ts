@@ -369,9 +369,12 @@ export function sortWorktrees(
   })
 }
 
-export function formatBytes(bytes: number | null | undefined): string {
+export function formatBytes(
+  bytes: number | null | undefined,
+  options?: { scanning?: boolean }
+): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) {
-    return '计算中…'
+    return options?.scanning ? '计算中…' : '—'
   }
   if (bytes < 1024) {
     return `${bytes} B`
@@ -384,4 +387,13 @@ export function formatBytes(bytes: number | null | undefined): string {
     unitIdx += 1
   }
   return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[unitIdx]}`
+}
+
+export function formatClockTime(tsMs: number | null | undefined): string {
+  if (!tsMs || !Number.isFinite(tsMs)) {
+    return '—'
+  }
+  const d = new Date(tsMs)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }

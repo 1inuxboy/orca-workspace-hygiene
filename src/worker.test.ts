@@ -14,6 +14,7 @@ import {
   classifyWorktreeBucket,
   computeCounts,
   evaluateOccupancy,
+  formatBytes,
   parseGitPorcelain,
   sortWorktrees
 } from './domain.ts'
@@ -171,6 +172,14 @@ test('computeCounts excludes main root worktrees from reclaimable/dirtyZombie/ah
   assert.equal(counts.aheadBranch, 1)
   assert.equal(counts.active, 1)
   assert.equal(counts.conflicts, 1)
+})
+
+test('formatBytes distinguishes normal zero, loading, and unknown em-dash', () => {
+  assert.equal(formatBytes(0, { scanning: false }), '0 B')
+  assert.equal(formatBytes(null, { scanning: true }), '计算中…')
+  assert.equal(formatBytes(null, { scanning: false }), '—')
+  assert.equal(formatBytes(undefined, { scanning: false }), '—')
+  assert.equal(formatBytes(1536), '1.5 KB')
 })
 
 test('safety guardrails block main root, working worktree, and protected AppData dirs', () => {

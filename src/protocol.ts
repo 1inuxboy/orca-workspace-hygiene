@@ -112,6 +112,7 @@ export type HygieneCounts = {
 }
 
 export type HygieneSnapshot = {
+  scanId?: number
   scannedAt: number
   scanDurationMs: number
   worktrees: WorktreeItem[]
@@ -148,6 +149,7 @@ export type CleanCacheResult = {
 }
 
 export type SizesUpdatedPayload = {
+  scanId?: number
   storage: StorageOverview
   worktreeSizes: Record<string, { sizeBytes: number; cached: boolean }>
 }

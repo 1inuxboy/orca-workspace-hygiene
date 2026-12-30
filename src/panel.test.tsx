@@ -4,6 +4,7 @@ import type { DirtyDetail, HygieneSnapshot, SizesUpdatedPayload } from './protoc
 
 function buildSampleSnapshot(): HygieneSnapshot {
   return {
+    scanId: 2,
     scannedAt: 1_798_600_000_000,
     scanDurationMs: 42,
     counts: {
@@ -220,8 +221,18 @@ test('renders KPI strip, conflict banner, lazy dirty detail, two-step delete, an
   await view.toggle({ label: /包含主仓 Root/ })
   assert.equal(view.find({ text: /主仓 Root 受保护，禁止删除/ }), null)
 
-  // Background disk size update event updates pending size
+  // Stale scanId size update must be ignored; matching/newer scanId updates pending size
+  await view.post('hygiene.sizesUpdated', {
+    scanId: 1,
+    storage: snap.storage,
+    worktreeSizes: {
+      'repo::zombie': { sizeBytes: 999 * 1024 * 1024, cached: false }
+    }
+  } as SizesUpdatedPayload)
+  assert.equal(view.find({ text: /999 MB/ }), null)
+
   const sizeUpdate: SizesUpdatedPayload = {
+    scanId: 2,
     storage: snap.storage,
     worktreeSizes: {
       'repo::zombie': { sizeBytes: 48 * 1024 * 1024, cached: false }
@@ -230,12 +241,17 @@ test('renders KPI strip, conflict banner, lazy dirty detail, two-step delete, an
   await view.post('hygiene.sizesUpdated', sizeUpdate)
   assert.ok(view.find({ text: /48\.0 MB/ }))
 
+  // Filtered-empty state shows reset action and restores list
+  await view.press({ text: '可回收 0' })
+  assert.ok(view.find({ text: /当前筛选无匹配/ }))
+  await view.press({ text: '重置筛选' })
+
   // Expand dirty card on demand
-  await view.press({ text: '查看脏改动 (2)' })
+  await view.press({ text: '脏改动 (2)' })
   assert.ok(view.find({ text: /脏文件清单（2 项）/ }))
 
   // Two-step confirm for backup + delete
-  await view.press({ text: '备份 .patch 并删除' })
+  await view.press({ text: '备份并删' })
   assert.ok(view.find({ text: /目标路径：C:\/Users\/Admin\/orca\/workspaces\/demo-repo\/old-dirty/ }))
   await view.press({ text: '确认导出并删除' })
   assert.equal(deleteCalled, true)
