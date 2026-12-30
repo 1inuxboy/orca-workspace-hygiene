@@ -2,6 +2,7 @@
 
 export const PANEL_ID = 'workspace-hygiene'
 export const COMMAND_OPEN_HYGIENE = 'workspaceHygiene.open'
+export const STATUS_BAR_ITEM_ID = 'workspace-hygiene-entry'
 
 export type WorktreeBucket = 'reclaimable' | 'dirty_zombie' | 'ahead_branch' | 'active' | 'remote'
 
@@ -129,6 +130,41 @@ export type HygieneCounts = {
   conflicts: number
 }
 
+export type ReminderActionKind = 'reclaimable' | 'dirty_zombie' | 'storage'
+
+export type ReminderDismissReason = 'user_dismissed' | 'cleared' | null
+
+export type DailyReminderSettings = {
+  dailyReminderEnabled: boolean
+  reminderHour: number
+  minReclaimableCount: number
+  minReclaimableMB: number
+}
+
+export type PersistedDailyReminderState = {
+  dismissedDate: string | null
+  dismissReason: ReminderDismissReason
+  remindedDate: string | null
+  lastAutoCheckDate: string | null
+  updatedAt: number
+}
+
+export type DailyReminderState = {
+  visible: boolean
+  dateKey: string
+  tone: 'accent' | 'warning'
+  summary: string
+  actionKind: ReminderActionKind
+  actionLabel: string
+  reclaimableCount: number
+  dirtyZombieCount: number
+  reclaimableBytes: number | null
+  cacheCleanableBytes: number | null
+  estimatingSizes: boolean
+  dismissedToday: boolean
+  dismissReason: ReminderDismissReason
+}
+
 export type HygieneSnapshot = {
   scanId?: number
   environment: string
@@ -141,6 +177,7 @@ export type HygieneSnapshot = {
   storage: StorageOverview
   logs: OperationLogEntry[]
   warnings: string[]
+  reminder?: DailyReminderState
 }
 
 export type DeleteWorktreeInput = {
@@ -230,13 +267,14 @@ export type SizesUpdatedPayload = {
   scanId?: number
   storage: StorageOverview
   worktreeSizes: Record<string, { sizeBytes: number; cached: boolean }>
+  reminder?: DailyReminderState
 }
 
 declare module 'orca' {
   interface PluginRequests {
     /** Fast scan of worktrees, occupancy radar, and cached storage sizes. */
     'hygiene.scan': {
-      input?: { forceRefresh?: boolean; includeMainRoots?: boolean; environment?: string }
+      input: { forceRefresh?: boolean; includeMainRoots?: boolean; environment?: string } | undefined
       output: HygieneSnapshot
     }
     /** On-demand dirty file list and compact diff/untracked preview for a worktree. */
@@ -254,6 +292,8 @@ declare module 'orca' {
     'hygiene.cleanAppDataCache': { input: { dirName: string }; output: CleanCacheResult }
     /** Returns recent operation logs. */
     'hygiene.logs': { output: { logs: OperationLogEntry[] } }
+    /** Dismisses today's daily reminder and persists the local date key. */
+    'hygiene.dismissDailyReminder': { output: DailyReminderState }
   }
   interface PluginPanelEvents {
     /** Pushed when background async disk sizing finishes or updates. */
@@ -262,5 +302,7 @@ declare module 'orca' {
     'hygiene.snapshotUpdated': HygieneSnapshot
     /** Pushed incrementally while hygiene.batchDeleteWorktrees processes each item. */
     'hygiene.batchDeleteProgress': BatchDeleteProgressEvent
+    /** Pushed when daily reminder state changes (dismissal or settings update). */
+    'hygiene.reminderUpdated': DailyReminderState
   }
 }

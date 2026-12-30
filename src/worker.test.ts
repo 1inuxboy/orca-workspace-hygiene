@@ -27,8 +27,22 @@ import {
   type BatchDeleteProgressEvent,
   COMMAND_OPEN_HYGIENE,
   PANEL_ID,
+  STATUS_BAR_ITEM_ID,
+  type HygieneSnapshot,
   type WorktreeItem
 } from './protocol.ts'
+import {
+  computeStatusBarUpdate,
+  createEmptyPersistedReminderState,
+  DEFAULT_DAILY_REMINDER_SETTINGS,
+  evaluateDailyReminder,
+  getLocalDateKey,
+  getLocalHour,
+  parsePersistedReminderState,
+  parseReminderSettings,
+  shouldRunDailyAutoCheck,
+  STORAGE_KEY_DAILY_REMINDER
+} from './reminder.ts'
 import * as main from './worker.ts'
 
 function createMemoryStore() {
@@ -235,9 +249,7 @@ test('safety guardrails block main root, working worktree, and protected AppData
     () => assertWorktreeDeleteAllowed({ isMainWorktree: false, isWorking: true }),
     /活跃占用/
   )
-  assert.doesNotThrow(() =>
-    assertWorktreeDeleteAllowed({ isMainWorktree: false, isWorking: false })
-  )
+  assertWorktreeDeleteAllowed({ isMainWorktree: false, isWorking: false })
 
   for (const protectedDir of [
     'agy-sessions',
@@ -252,7 +264,7 @@ test('safety guardrails block main root, working worktree, and protected AppData
   }
 
   for (const allowed of ['logs', 'acp-temp', 'Cache', 'Code Cache', 'GPUCache']) {
-    assert.doesNotThrow(() => assertAppDataCleanAllowed(allowed))
+    assertAppDataCleanAllowed(allowed)
   }
 })
 
@@ -706,6 +718,752 @@ test('workspaceHygiene.open reports not_found when plugin key is missing from pl
   }
 })
 
+function buildReminderSnapshot(overrides?: Partial<HygieneSnapshot>): HygieneSnapshot {
+  return {
+    scanId: 1,
+    environment: 'local',
+    isRemote: false,
+    environments: [
+      { id: 'local', label: '本机', isRemote: false, platform: 'win32' },
+      { id: 'remote-dev', label: 'remote-dev (linux)', isRemote: true, platform: 'linux' }
+    ],
+    scannedAt: 1_798_600_000_000,
+    scanDurationMs: 12,
+    counts: {
+      total: 0,
+      mainRoots: 0,
+      reclaimable: 0,
+      dirtyZombie: 0,
+      aheadBranch: 0,
+      active: 0,
+      remote: 0,
+      conflicts: 0
+    },
+    worktrees: [],
+    storage: {
+      workspacesRoot: 'C:/workspaces',
+      workspacesTotalBytes: 0,
+      workspacesByRepo: [],
+      appDataRoot: 'C:/AppData/orca',
+      appDataTotalBytes: 0,
+      appDataTopDirs: [],
+      scanning: false,
+      scannedAt: 1_798_600_000_000,
+      cacheHits: 0,
+      cacheMisses: 0
+    },
+    logs: [],
+    warnings: [],
+    ...overrides
+  }
+}
+
+function buildWorktreeItem(overrides: Partial<WorktreeItem>): WorktreeItem {
+  return {
+    id: 'repo::wt-1',
+    environment: 'local',
+    isRemote: false,
+    repoName: 'demo-repo',
+    displayName: 'wt-1',
+    path: 'C:/workspaces/demo-repo/wt-1',
+    branch: 'feat/wt-1',
+    isMainWorktree: false,
+    isArchived: false,
+    bucket: 'reclaimable',
+    dirtyCount: 0,
+    stagedCount: 0,
+    unstagedCount: 0,
+    untrackedCount: 0,
+    aheadCount: 0,
+    baseRef: 'origin/main',
+    idleDays: 5,
+    lastActivityAt: 1_798_100_000_000,
+    sizeBytes: 50 * 1024 * 1024,
+    sizeCached: true,
+    occupancy: {
+      status: 'inactive',
+      isWorking: false,
+      liveTerminalCount: 0,
+      activeSessionCount: 0,
+      totalSessionCount: 0,
+      sessions: [],
+      conflict: false,
+      conflictReason: null
+    },
+    canDelete: true,
+    deleteBlockedReason: null,
+    ...overrides
+  }
+}
+
+test('daily reminder: zero reclaimable, zero dirty zombie, and low cache do not trigger reminder', () => {
+  const now = new Date(2026, 11, 30, 10, 0, 0)
+  const snap = buildReminderSnapshot({
+    counts: {
+      total: 1,
+      mainRoots: 0,
+      reclaimable: 0,
+      dirtyZombie: 0,
+      aheadBranch: 0,
+      active: 1,
+      remote: 0,
+      conflicts: 0
+    },
+    worktrees: [buildWorktreeItem({ bucket: 'active', canDelete: false })],
+    storage: {
+      workspacesRoot: 'C:/workspaces',
+      workspacesTotalBytes: 10 * 1024 * 1024,
+      workspacesByRepo: [],
+      appDataRoot: 'C:/AppData/orca',
+      appDataTotalBytes: 50 * 1024 * 1024,
+      appDataTopDirs: [
+        {
+          name: 'logs',
+          path: 'C:/AppData/orca/logs',
+          sizeBytes: 50 * 1024 * 1024,
+          cached: true,
+          cleanable: true,
+          protected: false,
+          note: '日志'
+        }
+      ],
+      scanning: false,
+      scannedAt: now.getTime(),
+      cacheHits: 1,
+      cacheMisses: 0
+    }
+  })
+
+  const reminder = evaluateDailyReminder({
+    snapshot: snap,
+    settings: DEFAULT_DAILY_REMINDER_SETTINGS,
+    persisted: createEmptyPersistedReminderState(),
+    now
+  })
+  assert.equal(reminder.visible, false)
+  assert.equal(reminder.summary, '')
+
+  const statusBar = computeStatusBarUpdate(snap, reminder)
+  assert.deepEqual(statusBar, {
+    id: STATUS_BAR_ITEM_ID,
+    text: 'Hygiene',
+    tone: 'neutral',
+    tooltip: 'Open Workspace Hygiene'
+  })
+})
+
+test('daily reminder: local timezone midnight rollover (including 00:30 local) resets dismissal', () => {
+  // Construct local 00:30 on 2026-12-31 (in UTC+8, toISOString() is still 2026-12-30T16:30:00Z).
+  const earlyMorning = new Date(2026, 11, 31, 0, 30, 0)
+  assert.equal(getLocalDateKey(earlyMorning), '2026-12-31')
+  assert.equal(getLocalHour(earlyMorning), 0)
+
+  const snap = buildReminderSnapshot({
+    counts: {
+      total: 1,
+      mainRoots: 0,
+      reclaimable: 1,
+      dirtyZombie: 0,
+      aheadBranch: 0,
+      active: 0,
+      remote: 0,
+      conflicts: 0
+    },
+    worktrees: [buildWorktreeItem({ bucket: 'reclaimable', sizeBytes: 150 * 1024 * 1024 })]
+  })
+
+  const yesterdayPersisted = parsePersistedReminderState({
+    dismissedDate: '2026-12-30',
+    dismissReason: 'user_dismissed',
+    remindedDate: '2026-12-30',
+    lastAutoCheckDate: '2026-12-30',
+    updatedAt: 1
+  })
+
+  const settings = parseReminderSettings({ reminderHour: 0 })
+  const reminder = evaluateDailyReminder({
+    snapshot: snap,
+    settings,
+    persisted: yesterdayPersisted,
+    now: earlyMorning
+  })
+
+  assert.equal(reminder.dateKey, '2026-12-31')
+  assert.equal(reminder.dismissedToday, false)
+  assert.equal(reminder.visible, true)
+  assert.equal(reminder.actionKind, 'reclaimable')
+  assert.equal(reminder.actionLabel, '去回收')
+})
+
+test('daily reminder: async sizing never fabricates 0 B from null and excludes dirty_zombie bytes', () => {
+  const now = new Date(2026, 11, 30, 11, 0, 0)
+  const snapWithNullSize = buildReminderSnapshot({
+    counts: {
+      total: 2,
+      mainRoots: 0,
+      reclaimable: 1,
+      dirtyZombie: 1,
+      aheadBranch: 0,
+      active: 0,
+      remote: 0,
+      conflicts: 0
+    },
+    worktrees: [
+      buildWorktreeItem({ id: 'repo::r1', bucket: 'reclaimable', sizeBytes: null, sizeCached: false }),
+      buildWorktreeItem({
+        id: 'repo::z1',
+        bucket: 'dirty_zombie',
+        sizeBytes: 900 * 1024 * 1024,
+        dirtyCount: 3
+      })
+    ]
+  })
+
+  // With minReclaimableMB = 0: visible immediately, summary says 体积估算中…, never 0 B or 900 MB
+  const r0 = evaluateDailyReminder({
+    snapshot: snapWithNullSize,
+    settings: DEFAULT_DAILY_REMINDER_SETTINGS,
+    persisted: createEmptyPersistedReminderState(),
+    now
+  })
+  assert.equal(r0.visible, true)
+  assert.equal(r0.reclaimableBytes, null)
+  assert.equal(r0.estimatingSizes, true)
+  assert.match(r0.summary, /体积估算中/)
+  assert.equal(r0.summary.includes('0 B'), false)
+  assert.equal(r0.summary.includes('900'), false)
+
+  // With minReclaimableMB = 100: stays hidden until reclaimable bytes are actually known & >= 100 MB
+  const rWait = evaluateDailyReminder({
+    snapshot: snapWithNullSize,
+    settings: parseReminderSettings({ minReclaimableMB: 100 }),
+    persisted: createEmptyPersistedReminderState(),
+    now
+  })
+  assert.equal(rWait.visible, false)
+
+  // Once async sizing resolves reclaimable worktree to 250 MB, it activates and status bar shows size
+  const snapSized: HygieneSnapshot = {
+    ...snapWithNullSize,
+    worktrees: [
+      { ...snapWithNullSize.worktrees[0], sizeBytes: 250 * 1024 * 1024, sizeCached: true },
+      snapWithNullSize.worktrees[1]
+    ]
+  }
+  const rSized = evaluateDailyReminder({
+    snapshot: snapSized,
+    settings: parseReminderSettings({ minReclaimableMB: 100 }),
+    persisted: createEmptyPersistedReminderState(),
+    now
+  })
+  assert.equal(rSized.visible, true)
+  assert.equal(rSized.reclaimableBytes, 250 * 1024 * 1024)
+  const sb = computeStatusBarUpdate(snapSized, rSized)
+  assert.equal(sb.tone, 'accent')
+  assert.match(sb.text, /^Hygiene · 250 MB$/)
+})
+
+test('daily reminder: conflicts > 0 takes priority over daily reminder in status bar', () => {
+  const now = new Date(2026, 11, 30, 10, 0, 0)
+  const snap = buildReminderSnapshot({
+    counts: {
+      total: 2,
+      mainRoots: 0,
+      reclaimable: 1,
+      dirtyZombie: 0,
+      aheadBranch: 0,
+      active: 1,
+      remote: 0,
+      conflicts: 2
+    },
+    worktrees: [buildWorktreeItem({ bucket: 'reclaimable', sizeBytes: 300 * 1024 * 1024 })]
+  })
+  const reminder = evaluateDailyReminder({
+    snapshot: snap,
+    settings: DEFAULT_DAILY_REMINDER_SETTINGS,
+    persisted: createEmptyPersistedReminderState(),
+    now
+  })
+  assert.equal(reminder.visible, true)
+  const statusBar = computeStatusBarUpdate(snap, reminder)
+  assert.equal(statusBar.tone, 'danger')
+  assert.equal(statusBar.text, 'Hygiene · 2 冲突')
+})
+
+test('daily reminder: reminderHour gate prevents early auto-check and does not consume lastAutoCheckDate', async () => {
+  let currentNow = new Date(2026, 11, 30, 8, 30, 0).getTime()
+  let scanCount = 0
+
+  const mockRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'host' && args[1] === 'list') {
+        return { hosts: [] } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        scanCount += 1
+        return { worktrees: [] } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return { worktrees: [] } as T
+      }
+      return {} as T
+    },
+    async runGit() {
+      return { stdout: '', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+
+  assert.equal(
+    shouldRunDailyAutoCheck(
+      parseReminderSettings({ reminderHour: 9 }),
+      createEmptyPersistedReminderState(),
+      currentNow
+    ),
+    false
+  )
+
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-hygiene-hour-'))
+  main.setWorkerTestDeps({
+    runner: mockRunner,
+    isCheckMode: false,
+    now: () => currentNow,
+    autoCheckDelayMs: 15,
+    watchIntervalMs: 30,
+    serviceOverrides: {
+      workspacesRoot: tmpRoot,
+      appDataRoot: tmpRoot,
+      now: () => currentNow
+    }
+  })
+
+  try {
+    const host = mockHost({ settings: { dailyReminderEnabled: true, reminderHour: 9 } })
+    const worker = await mountWorker(main, { host })
+    try {
+      await new Promise((r) => setTimeout(r, 60))
+      assert.equal(scanCount, 0)
+      assert.equal(host.data().storage[STORAGE_KEY_DAILY_REMINDER], undefined)
+
+      // Advance clock past 09:00 -> watch triggers the single daily auto-check and records lastAutoCheckDate
+      currentNow = new Date(2026, 11, 30, 9, 5, 0).getTime()
+      await new Promise((r) => setTimeout(r, 90))
+      assert.equal(scanCount, 1)
+      const persisted = parsePersistedReminderState(host.data().storage[STORAGE_KEY_DAILY_REMINDER])
+      assert.equal(persisted.lastAutoCheckDate, '2026-12-30')
+
+      // Further ticks on the same day do not trigger another scan
+      await new Promise((r) => setTimeout(r, 80))
+      assert.equal(scanCount, 1)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    main.setWorkerTestDeps(undefined)
+    await fsp.rm(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('worker daily reminder: dismiss persists, cleanup auto-silences, and remote scan does not overwrite local status bar', async () => {
+  const nowMs = new Date(2026, 11, 30, 10, 30, 0).getTime()
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-hygiene-worker-rem-'))
+  const wtDir = path.join(tmpRoot, 'demo-repo', 'feat-cleanable')
+  await fsp.mkdir(wtDir, { recursive: true })
+  await fsp.writeFile(path.join(wtDir, 'payload.bin'), 'hello')
+
+  let worktreeExists = true
+  const mockRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'host' && args[1] === 'list') {
+        return {
+          hosts: [{ name: 'remote-dev', platform: 'linux', status: 'connected' }]
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        const envIdx = args.indexOf('--environment')
+        const env = envIdx >= 0 ? args[envIdx + 1] : 'local'
+        if (env === 'remote-dev') {
+          return {
+            worktrees: [
+              {
+                id: 'remote::wt',
+                repo: 'demo-repo',
+                displayName: 'remote-wt',
+                path: '/srv/demo-repo/remote-wt',
+                branch: 'feat/remote',
+                isMainWorktree: false,
+                status: 'inactive',
+                liveTerminalCount: 0,
+                agents: []
+              }
+            ]
+          } as T
+        }
+        return {
+          worktrees: worktreeExists
+            ? [
+                {
+                  id: 'local::wt1',
+                  repo: 'demo-repo',
+                  displayName: 'feat-cleanable',
+                  path: wtDir,
+                  branch: 'feat/cleanable',
+                  isMainWorktree: false,
+                  status: 'inactive',
+                  liveTerminalCount: 0,
+                  agents: []
+                }
+              ]
+            : []
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return { worktrees: [] } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'rm') {
+        worktreeExists = false
+        return { branchDeleted: false } as T
+      }
+      return {} as T
+    },
+    async runGit() {
+      return { stdout: '## feat/cleanable...origin/feat/cleanable\n', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+
+  main.setWorkerTestDeps({
+    runner: mockRunner,
+    isCheckMode: true,
+    now: () => nowMs,
+    serviceOverrides: {
+      workspacesRoot: tmpRoot,
+      appDataRoot: tmpRoot,
+      now: () => nowMs
+    }
+  })
+
+  try {
+    const host = mockHost({
+      settings: {
+        dailyReminderEnabled: true,
+        reminderHour: 9,
+        minReclaimableCount: 1,
+        minReclaimableMB: 0
+      }
+    })
+    const worker = await mountWorker(main, { host })
+    try {
+      // 1. Local scan triggers reminder and updates status bar
+      const localSnap = await worker.request('hygiene.scan', { environment: 'local' })
+      assert.equal(localSnap.reminder?.visible, true)
+      assert.equal(localSnap.reminder?.actionKind, 'reclaimable')
+
+      const sbCallsBeforeRemote = host.callsOf('statusBar.update')
+      assert.ok(sbCallsBeforeRemote.length >= 1)
+      const lastLocalSb = sbCallsBeforeRemote[sbCallsBeforeRemote.length - 1] as {
+        text: string
+        tone: string
+      }
+      assert.equal(lastLocalSb.tone, 'accent')
+      assert.match(lastLocalSb.text, /Hygiene · 1 待清/)
+
+      // 2. Remote scan returns reminder.visible = false and NEVER overwrites local status bar
+      const remoteSnap = await worker.request('hygiene.scan', { environment: 'remote-dev' })
+      assert.equal(remoteSnap.isRemote, true)
+      assert.equal(remoteSnap.reminder?.visible, false)
+      assert.equal(host.callsOf('statusBar.update').length, sbCallsBeforeRemote.length)
+
+      // 3. Dismiss daily reminder persists state, posts event, resets status bar, and stays hidden on rescan
+      const dismissed = await worker.request('hygiene.dismissDailyReminder')
+      assert.equal(dismissed.visible, false)
+      assert.equal(dismissed.dismissedToday, true)
+      assert.equal(dismissed.dismissReason, 'user_dismissed')
+
+      const persistedAfterDismiss = parsePersistedReminderState(
+        host.data().storage[STORAGE_KEY_DAILY_REMINDER]
+      )
+      assert.equal(persistedAfterDismiss.dismissedDate, '2026-12-30')
+      assert.equal(persistedAfterDismiss.dismissReason, 'user_dismissed')
+      assert.ok(worker.posts.some((p) => p.event === 'hygiene.reminderUpdated'))
+
+      const sbAfterDismiss = host.callsOf('statusBar.update').at(-1) as {
+        text: string
+        tone: string
+      }
+      assert.equal(sbAfterDismiss.text, 'Hygiene')
+      assert.equal(sbAfterDismiss.tone, 'neutral')
+
+      const rescanSameDay = await worker.request('hygiene.scan', { environment: 'local' })
+      assert.equal(rescanSameDay.reminder?.visible, false)
+      assert.equal(rescanSameDay.reminder?.dismissedToday, true)
+    } finally {
+      await worker.deactivate()
+    }
+
+    // 4. Separate run: deleting the last reclaimable worktree auto-silences with dismissReason='cleared'
+    worktreeExists = true
+    const host2 = mockHost({
+      settings: {
+        dailyReminderEnabled: true,
+        reminderHour: 9,
+        minReclaimableCount: 1,
+        minReclaimableMB: 0
+      }
+    })
+    const worker2 = await mountWorker(main, { host: host2 })
+    try {
+      const snapBefore = await worker2.request('hygiene.scan', { environment: 'local' })
+      assert.equal(snapBefore.reminder?.visible, true)
+
+      const delRes = await worker2.request('hygiene.deleteWorktree', {
+        worktreeId: 'local::wt1',
+        path: wtDir,
+        environment: 'local'
+      })
+      assert.equal(delRes.ok, true)
+
+      const persistedCleared = parsePersistedReminderState(
+        host2.data().storage[STORAGE_KEY_DAILY_REMINDER]
+      )
+      assert.equal(persistedCleared.dismissedDate, '2026-12-30')
+      assert.equal(persistedCleared.dismissReason, 'cleared')
+
+      const sbAfterClear = host2.callsOf('statusBar.update').at(-1) as {
+        text: string
+        tone: string
+      }
+      assert.equal(sbAfterClear.text, 'Hygiene')
+      assert.equal(sbAfterClear.tone, 'neutral')
+    } finally {
+      await worker2.deactivate()
+    }
+  } finally {
+    main.setWorkerTestDeps(undefined)
+    await fsp.rm(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('worker daily reminder: settings.onDidChange hot-updates reminder and status bar', async () => {
+  const nowMs = new Date(2026, 11, 30, 11, 0, 0).getTime()
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-hygiene-settings-live-'))
+  const wtDir = path.join(tmpRoot, 'demo-repo', 'feat-live')
+  await fsp.mkdir(wtDir, { recursive: true })
+
+  let settingsListener: ((change: { key: string }) => void) | null = null
+  let currentSettings: Record<string, unknown> = {
+    dailyReminderEnabled: true,
+    reminderHour: 9,
+    minReclaimableCount: 1,
+    minReclaimableMB: 0
+  }
+
+  const mockRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'host' && args[1] === 'list') {
+        return { hosts: [] } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return {
+          worktrees: [
+            {
+              id: 'local::live',
+              repo: 'demo-repo',
+              displayName: 'feat-live',
+              path: wtDir,
+              branch: 'feat/live',
+              isMainWorktree: false,
+              status: 'inactive',
+              liveTerminalCount: 0,
+              agents: []
+            }
+          ]
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return { worktrees: [] } as T
+      }
+      return {} as T
+    },
+    async runGit() {
+      return { stdout: '## feat/live...origin/feat/live\n', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+
+  const store = createMemoryStore()
+  const panelHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+  const postedEvents: Array<{ event: string; payload: unknown }> = []
+  const statusBarUpdates: Array<{ text: string; tone: string }> = []
+  let settingsUnsubscribed = false
+
+  const fakeOrca = {
+    api: { major: 1, minor: 8 },
+    commands: {
+      register: () => ({ dispose: () => {} })
+    },
+    events: {
+      on: () => ({ dispose: () => {} })
+    },
+    hooks: {
+      on: () => ({ dispose: () => {} })
+    },
+    host: {
+      has: (method: string) => method === 'statusBar.update',
+      call: async (method: string, params: unknown) => {
+        if (method === 'statusBar.update') {
+          statusBarUpdates.push(params as { text: string; tone: string })
+        }
+        return { ok: true }
+      }
+    },
+    panels: {
+      handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+        panelHandlers.set(name, fn)
+        return { dispose: () => panelHandlers.delete(name) }
+      },
+      post: (event: string, payload: unknown) => {
+        postedEvents.push({ event, payload })
+      }
+    },
+    storage: {
+      get: (key: string) => store.get(key),
+      set: (key: string, value: unknown) => store.set(key, value),
+      delete: async () => {},
+      keys: async () => [],
+      onDidChange: () => ({ dispose: () => {} })
+    },
+    settings: {
+      get: async (key?: string) => (key ? currentSettings[key] : { ...currentSettings }),
+      set: async (key: string, value: unknown) => {
+        currentSettings[key] = value
+      },
+      onDidChange: (listener: (change: { key: string }) => void) => {
+        settingsListener = listener
+        return {
+          dispose: () => {
+            settingsUnsubscribed = true
+            settingsListener = null
+          }
+        }
+      }
+    },
+    secrets: {
+      get: async () => null,
+      set: async () => {},
+      delete: async () => {}
+    },
+    grantedCapabilities: ['storage:own', 'settings:own'],
+    log: () => {}
+  }
+
+  main.setWorkerTestDeps({
+    runner: mockRunner,
+    isCheckMode: true,
+    now: () => nowMs,
+    serviceOverrides: {
+      workspacesRoot: tmpRoot,
+      appDataRoot: tmpRoot,
+      now: () => nowMs
+    }
+  })
+
+  try {
+    main.default(fakeOrca as never)
+    const scanHandler = panelHandlers.get('hygiene.scan')
+    assert.ok(scanHandler)
+    const initialSnap = (await scanHandler({ environment: 'local' })) as HygieneSnapshot
+    assert.equal(initialSnap.reminder?.visible, true)
+    assert.equal(statusBarUpdates.at(-1)?.tone, 'accent')
+
+    // User turns off dailyReminderEnabled in Settings
+    assert.ok(settingsListener)
+    currentSettings = { ...currentSettings, dailyReminderEnabled: false }
+    ;(settingsListener as (change: { key: string }) => void)({ key: 'dailyReminderEnabled' })
+    await new Promise((r) => setTimeout(r, 30))
+
+    const reminderEvent = postedEvents.find((e) => e.event === 'hygiene.reminderUpdated')
+    assert.ok(reminderEvent)
+    assert.equal((reminderEvent.payload as { visible: boolean }).visible, false)
+    assert.equal(statusBarUpdates.at(-1)?.text, 'Hygiene')
+    assert.equal(statusBarUpdates.at(-1)?.tone, 'neutral')
+
+    main.deactivate()
+    assert.equal(settingsUnsubscribed, true)
+  } finally {
+    main.deactivate()
+    main.setWorkerTestDeps(undefined)
+    await fsp.rm(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('worker daily reminder: isCheckMode creates zero timers and capability_denied degrades gracefully', async () => {
+  const nowMs = new Date(2026, 11, 30, 11, 0, 0).getTime()
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-hygiene-check-cap-'))
+  let scanCalls = 0
+
+  const mockRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'host' && args[1] === 'list') {
+        return { hosts: [] } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        scanCalls += 1
+        return { worktrees: [] } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return { worktrees: [] } as T
+      }
+      return {} as T
+    },
+    async runGit() {
+      return { stdout: '', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+
+  main.setWorkerTestDeps({
+    runner: mockRunner,
+    isCheckMode: true,
+    now: () => nowMs,
+    autoCheckDelayMs: 5,
+    watchIntervalMs: 10,
+    serviceOverrides: {
+      workspacesRoot: tmpRoot,
+      appDataRoot: tmpRoot,
+      now: () => nowMs
+    }
+  })
+
+  try {
+    // Missing settings:own -> orca.settings.get throws capability_denied, worker degrades to defaults
+    const host = mockHost({ capabilities: ['storage:own'] })
+    const worker = await mountWorker(main, { host })
+    try {
+      await new Promise((r) => setTimeout(r, 40))
+      assert.equal(scanCalls, 0, 'isCheckMode must not start background auto-check timers')
+
+      const snap = await worker.request('hygiene.scan', { environment: 'local' })
+      assert.equal(scanCalls, 1)
+      assert.equal(snap.reminder?.visible, false)
+      assert.ok(worker.logs.some((line) => line.includes('settings read degraded')))
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    main.setWorkerTestDeps(undefined)
+    await fsp.rm(tmpRoot, { recursive: true, force: true })
+  }
+})
+
 test('smart batch preselection skips fresh (0-day) items and honest size summary reports unknown entries', () => {
   const mkReclaimable = (
     id: string,
@@ -991,5 +1749,130 @@ test('worker entrypoint streams hygiene.batchDeleteProgress and pushes hygiene.s
     }
   } finally {
     main.setWorkerTestDeps(undefined)
+  }
+})
+
+test('worker linkage: batchDeleteWorktrees clearing all reclaimable items auto-silences daily reminder and resets status bar to neutral', async () => {
+  const nowMs = new Date(2026, 11, 30, 10, 30, 0).getTime()
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-hygiene-batch-rem-'))
+  const wtDir1 = path.join(tmpRoot, 'demo-repo', 'feat-clean-1')
+  const wtDir2 = path.join(tmpRoot, 'demo-repo', 'feat-clean-2')
+  await fsp.mkdir(wtDir1, { recursive: true })
+  await fsp.mkdir(wtDir2, { recursive: true })
+
+  let remaining = [
+    {
+      id: 'wt-1',
+      projectId: 'p1',
+      displayName: 'feat-clean-1',
+      path: wtDir1,
+      branch: 'refs/heads/feat/clean-1',
+      isMainWorktree: false,
+      lastActivityAt: nowMs - 4 * 24 * 60 * 60 * 1000
+    },
+    {
+      id: 'wt-2',
+      projectId: 'p1',
+      displayName: 'feat-clean-2',
+      path: wtDir2,
+      branch: 'refs/heads/feat/clean-2',
+      isMainWorktree: false,
+      lastActivityAt: nowMs - 6 * 24 * 60 * 60 * 1000
+    }
+  ]
+
+  const mockRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'host' && args[1] === 'list') {
+        return { hosts: [] } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return { worktrees: remaining } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return { worktrees: [] } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'rm') {
+        const targetArg = args.find((a) => a.startsWith('id:'))
+        const targetId = targetArg ? targetArg.slice(3) : ''
+        remaining = remaining.filter((item) => item.id !== targetId)
+        return { branchDeleted: true } as T
+      }
+      throw new Error(`Unexpected orca args: ${args.join(' ')}`)
+    },
+    async runGit(): Promise<CommandResult> {
+      return { stdout: '## feat/clean...origin/main\n', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+
+  main.setWorkerTestDeps({
+    runner: mockRunner,
+    isCheckMode: true,
+    now: () => nowMs,
+    serviceOverrides: {
+      workspacesRoot: tmpRoot,
+      appDataRoot: tmpRoot,
+      now: () => nowMs
+    }
+  })
+
+  try {
+    const host = mockHost({
+      settings: { dailyReminderEnabled: true, reminderHour: 9, minReclaimableCount: 1, minReclaimableMB: 0 }
+    })
+    const worker = await mountWorker(main, { host })
+    try {
+      // Initial scan surfaces the daily reminder and accents the status bar.
+      const initial = await worker.request('hygiene.scan', { forceRefresh: true })
+      assert.equal(initial.reminder?.visible, true)
+      assert.equal(initial.reminder?.reclaimableCount, 2)
+      const initialBar = host.callsOf('statusBar.update').at(-1) as {
+        id: string
+        text: string
+        tone: string
+      }
+      assert.equal(initialBar?.tone, 'accent')
+
+      // Batch reclaim clears all reclaimable items -> reminder auto-silences and status bar resets to neutral.
+      const res = await worker.request('hygiene.batchDeleteWorktrees', {
+        environment: 'local',
+        deleteBranch: true,
+        targets: [
+          { worktreeId: 'wt-1', path: wtDir1, displayName: 'feat-clean-1', sizeBytes: 1024 },
+          { worktreeId: 'wt-2', path: wtDir2, displayName: 'feat-clean-2', sizeBytes: 1024 }
+        ]
+      })
+      assert.equal(res.ok, true)
+      assert.equal(res.succeeded, 2)
+
+      const snapEvents = worker.posts.filter((m) => m.event === 'hygiene.snapshotUpdated')
+      assert.equal(snapEvents.length, 1)
+      const updatedSnap = snapEvents[0].payload as HygieneSnapshot
+      assert.equal(updatedSnap.counts.reclaimable, 0)
+      assert.equal(updatedSnap.reminder?.visible, false)
+      assert.equal(updatedSnap.reminder?.dismissedToday, true)
+      assert.equal(updatedSnap.reminder?.dismissReason, 'cleared')
+
+      const persisted = parsePersistedReminderState(host.data().storage[STORAGE_KEY_DAILY_REMINDER])
+      assert.equal(persisted.dismissedDate, '2026-12-30')
+      assert.equal(persisted.dismissReason, 'cleared')
+
+      const lastBar = host.callsOf('statusBar.update').at(-1) as {
+        id: string
+        text: string
+        tone: string
+      }
+      assert.equal(lastBar?.id, STATUS_BAR_ITEM_ID)
+      assert.equal(lastBar?.tone, 'neutral')
+      assert.equal(lastBar?.text, 'Hygiene')
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    main.setWorkerTestDeps(undefined)
+    await fsp.rm(tmpRoot, { recursive: true, force: true })
   }
 })

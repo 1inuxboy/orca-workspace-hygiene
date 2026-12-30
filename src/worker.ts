@@ -1,9 +1,35 @@
 // Orca trusted-worker entrypoint for Workspace Hygiene.
-// Exposes RPC handlers for the sidebar panel, global open command, and pushes async disk-size updates.
+// Exposes RPC handlers for the sidebar panel, global open command, daily reminder lifecycle,
+// dynamic status bar updates, and pushes async disk-size updates.
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { type CommandRunner, NodeCommandRunner } from './cli.ts'
 import { HygieneService, type HygieneServiceOptions } from './hygiene-service.ts'
-import { COMMAND_OPEN_HYGIENE, PANEL_ID } from './protocol.ts'
+import {
+  COMMAND_OPEN_HYGIENE,
+  PANEL_ID,
+  type DailyReminderSettings,
+  type DailyReminderState,
+  type HygieneSnapshot,
+  type PersistedDailyReminderState,
+  type SizesUpdatedPayload
+} from './protocol.ts'
+import {
+  computeStatusBarUpdate,
+  createDefaultStatusBarUpdate,
+  createEmptyPersistedReminderState,
+  DEFAULT_DAILY_REMINDER_SETTINGS,
+  evaluateDailyReminder,
+  getLocalDateKey,
+  getLocalHour,
+  parsePersistedReminderState,
+  parseReminderSettings,
+  shouldRunDailyAutoCheck,
+  STORAGE_KEY_DAILY_REMINDER,
+  type StatusBarUpdatePayload
+} from './reminder.ts'
+
+const AUTO_CHECK_DELAY_MS = 4_000
+const WATCH_INTERVAL_MS = 15 * 60 * 1000
 
 type PluginListResult = {
   plugins?: Array<{
@@ -22,6 +48,10 @@ export type OpenPanelResult = {
 export type WorkerTestDeps = {
   runner?: CommandRunner
   isCheckMode?: boolean
+  now?: () => number
+  autoCheckDelayMs?: number
+  watchIntervalMs?: number
+  serviceOverrides?: Partial<HygieneServiceOptions>
 }
 
 let testDepsOverride: WorkerTestDeps | undefined
@@ -48,6 +78,26 @@ function extractErrorCode(err: unknown): string {
   return 'action_failed'
 }
 
+function mergeSizesIntoSnapshot(
+  snapshot: HygieneSnapshot,
+  payload: SizesUpdatedPayload
+): HygieneSnapshot {
+  const nextWorktrees = snapshot.worktrees.map((wt) => {
+    const updated = payload.worktreeSizes[wt.id]
+    if (!updated) return wt
+    return {
+      ...wt,
+      sizeBytes: updated.sizeBytes,
+      sizeCached: updated.cached
+    }
+  })
+  return {
+    ...snapshot,
+    worktrees: nextWorktrees,
+    storage: payload.storage
+  }
+}
+
 export function createWorkerService(
   orca: OrcaWorkerApi,
   overrides?: Partial<HygieneServiceOptions>
@@ -68,9 +118,199 @@ export function createWorkerService(
 export default function activate(orca: OrcaWorkerApi): void {
   const runner = testDepsOverride?.runner ?? new NodeCommandRunner()
   const isCheckMode = testDepsOverride?.isCheckMode ?? detectPluginCheckRuntime()
-  const service = createWorkerService(orca, { runner })
+  const nowFn = testDepsOverride?.now ?? (() => Date.now())
+  const autoCheckDelayMs = testDepsOverride?.autoCheckDelayMs ?? AUTO_CHECK_DELAY_MS
+  const watchIntervalMs = testDepsOverride?.watchIntervalMs ?? WATCH_INTERVAL_MS
 
+  let disposed = false
   let cachedPluginKey: string | null = null
+  let latestLocalSnapshot: HygieneSnapshot | null = null
+  let cachedSettings: DailyReminderSettings = { ...DEFAULT_DAILY_REMINDER_SETTINGS }
+  let lastStatusBarPayload: StatusBarUpdatePayload | null = null
+  let loggedSettingsDenied = false
+  let autoCheckInFlight = false
+  let lastObservedDateKey = getLocalDateKey(nowFn())
+  let lastAutoCheckRunDate: string | null = null
+  let lastDismissedDateMem: string | null = null
+
+  const readReminderSettings = async (): Promise<DailyReminderSettings> => {
+    if (!orca.settings || typeof orca.settings.get !== 'function') {
+      return { ...DEFAULT_DAILY_REMINDER_SETTINGS }
+    }
+    try {
+      const raw = await orca.settings.get()
+      cachedSettings = parseReminderSettings(raw)
+      return cachedSettings
+    } catch (err) {
+      const code = extractErrorCode(err)
+      if (!loggedSettingsDenied) {
+        loggedSettingsDenied = true
+        orca.log(`workspace-hygiene: settings read degraded to defaults (${code})`)
+      }
+      cachedSettings = { ...DEFAULT_DAILY_REMINDER_SETTINGS }
+      return cachedSettings
+    }
+  }
+
+  const readPersistedReminder = async (): Promise<PersistedDailyReminderState> => {
+    try {
+      const raw = await orca.storage.get(STORAGE_KEY_DAILY_REMINDER)
+      const parsed = parsePersistedReminderState(raw)
+      lastAutoCheckRunDate = parsed.lastAutoCheckDate
+      lastDismissedDateMem = parsed.dismissedDate
+      return parsed
+    } catch {
+      return createEmptyPersistedReminderState()
+    }
+  }
+
+  const writePersistedReminder = async (next: PersistedDailyReminderState): Promise<void> => {
+    lastAutoCheckRunDate = next.lastAutoCheckDate
+    lastDismissedDateMem = next.dismissedDate
+    try {
+      await orca.storage.set(STORAGE_KEY_DAILY_REMINDER, next as never)
+    } catch (err) {
+      const code = extractErrorCode(err)
+      orca.log(`workspace-hygiene: reminder state persist skipped (${code})`)
+    }
+  }
+
+  const applyStatusBar = async (payload: StatusBarUpdatePayload): Promise<void> => {
+    if (disposed) return
+    if (
+      lastStatusBarPayload &&
+      lastStatusBarPayload.text === payload.text &&
+      lastStatusBarPayload.tone === payload.tone &&
+      lastStatusBarPayload.tooltip === payload.tooltip
+    ) {
+      return
+    }
+    if (!orca.host || typeof orca.host.call !== 'function') {
+      return
+    }
+    if (typeof orca.host.has === 'function' && !orca.host.has('statusBar.update')) {
+      return
+    }
+    try {
+      await orca.host.call('statusBar.update', payload)
+      lastStatusBarPayload = payload
+    } catch (err) {
+      const code = extractErrorCode(err)
+      if (code !== 'unknown_method' && code !== 'unavailable') {
+        orca.log(`workspace-hygiene: statusBar.update skipped (${code})`)
+      }
+    }
+  }
+
+  const evaluateAndSyncLocal = async (
+    snapshot: HygieneSnapshot,
+    options?: { afterMutation?: boolean; markAutoChecked?: boolean }
+  ): Promise<HygieneSnapshot> => {
+    const nowMs = nowFn()
+    const settings = await readReminderSettings()
+    let persisted = await readPersistedReminder()
+
+    // Remote snapshots never trigger local reminders or overwrite local status bar.
+    if (snapshot.isRemote) {
+      const remoteReminder = evaluateDailyReminder({
+        snapshot,
+        settings,
+        persisted,
+        now: nowMs
+      })
+      return { ...snapshot, reminder: remoteReminder }
+    }
+
+    latestLocalSnapshot = snapshot
+    const today = getLocalDateKey(nowMs)
+    let persistedChanged = false
+
+    if (options?.markAutoChecked && persisted.lastAutoCheckDate !== today) {
+      persisted = {
+        ...persisted,
+        lastAutoCheckDate: today,
+        updatedAt: nowMs
+      }
+      persistedChanged = true
+    }
+
+    let reminder = evaluateDailyReminder({
+      snapshot,
+      settings,
+      persisted,
+      now: nowMs
+    })
+
+    // After a user cleanup drops reclaimable items below threshold, auto-silence for today.
+    if (
+      options?.afterMutation &&
+      !reminder.visible &&
+      !reminder.dismissedToday &&
+      settings.dailyReminderEnabled &&
+      getLocalHour(nowMs) >= settings.reminderHour
+    ) {
+      persisted = {
+        ...persisted,
+        dismissedDate: today,
+        dismissReason: 'cleared',
+        updatedAt: nowMs
+      }
+      persistedChanged = true
+      reminder = evaluateDailyReminder({
+        snapshot,
+        settings,
+        persisted,
+        now: nowMs
+      })
+    }
+
+    if (reminder.visible && persisted.remindedDate !== today) {
+      persisted = {
+        ...persisted,
+        remindedDate: today,
+        updatedAt: nowMs
+      }
+      persistedChanged = true
+    }
+
+    if (persistedChanged) {
+      await writePersistedReminder(persisted)
+    }
+
+    await applyStatusBar(computeStatusBarUpdate(snapshot, reminder))
+    return { ...snapshot, reminder }
+  }
+
+  const handleAsyncSizesUpdated = async (payload: SizesUpdatedPayload): Promise<void> => {
+    if (disposed) return
+    if (!latestLocalSnapshot) {
+      orca.panels.post('hygiene.sizesUpdated', payload)
+      return
+    }
+    if (
+      typeof payload.scanId === 'number' &&
+      typeof latestLocalSnapshot.scanId === 'number' &&
+      payload.scanId < latestLocalSnapshot.scanId
+    ) {
+      orca.panels.post('hygiene.sizesUpdated', payload)
+      return
+    }
+    const merged = mergeSizesIntoSnapshot(latestLocalSnapshot, payload)
+    const enriched = await evaluateAndSyncLocal(merged)
+    if (disposed) return
+    orca.panels.post('hygiene.sizesUpdated', {
+      ...payload,
+      reminder: enriched.reminder
+    })
+  }
+
+  const service = createWorkerService(orca, {
+    runner,
+    onSizesUpdated: (payload) => {
+      void handleAsyncSizesUpdated(payload)
+    },
+    ...(testDepsOverride?.serviceOverrides ?? {})
+  })
 
   const openHygienePanel = async (): Promise<OpenPanelResult> => {
     if (isCheckMode) {
@@ -107,9 +347,36 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  const runDailyAutoCheckIfDue = async (): Promise<void> => {
+    if (disposed || autoCheckInFlight) return
+    const nowMs = nowFn()
+    const settings = await readReminderSettings()
+    const persisted = await readPersistedReminder()
+    if (!shouldRunDailyAutoCheck(settings, persisted, nowMs)) {
+      return
+    }
+    autoCheckInFlight = true
+    try {
+      const snap = await service.scanFast({ forceRefresh: false })
+      if (disposed) return
+      await evaluateAndSyncLocal(snap, { markAutoChecked: true })
+    } catch (err) {
+      const code = extractErrorCode(err)
+      orca.log(`workspace-hygiene: daily auto-check skipped (${code})`)
+    } finally {
+      autoCheckInFlight = false
+    }
+  }
+
   const track = (disposable: Disposable): void => {
     activeDisposables.add(disposable)
   }
+
+  track({
+    dispose: () => {
+      disposed = true
+    }
+  })
 
   track(
     orca.commands.register(COMMAND_OPEN_HYGIENE, async () => {
@@ -119,11 +386,12 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   track(
     orca.panels.handle('hygiene.scan', async (input) => {
-      return service.scanFast({
+      const snap = await service.scanFast({
         forceRefresh: Boolean(input?.forceRefresh),
         includeMainRoots: Boolean(input?.includeMainRoots),
         environment: input?.environment
       })
+      return evaluateAndSyncLocal(snap)
     })
   )
 
@@ -141,7 +409,10 @@ export default function activate(orca: OrcaWorkerApi): void {
           forceRefresh: false,
           environment: input.environment
         })
-        orca.panels.post('hygiene.snapshotUpdated', refreshed)
+        const enriched = await evaluateAndSyncLocal(refreshed, {
+          afterMutation: !refreshed.isRemote
+        })
+        orca.panels.post('hygiene.snapshotUpdated', enriched)
       }
       return result
     })
@@ -157,7 +428,10 @@ export default function activate(orca: OrcaWorkerApi): void {
           forceRefresh: false,
           environment: 'local'
         })
-        orca.panels.post('hygiene.snapshotUpdated', refreshed)
+        const enriched = await evaluateAndSyncLocal(refreshed, {
+          afterMutation: true
+        })
+        orca.panels.post('hygiene.snapshotUpdated', enriched)
       }
       return result
     })
@@ -174,7 +448,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const result = await service.cleanAppDataCache(input.dirName)
       if (result.ok) {
         const refreshed = await service.scanFast({ forceRefresh: false })
-        orca.panels.post('hygiene.snapshotUpdated', refreshed)
+        const enriched = await evaluateAndSyncLocal(refreshed, { afterMutation: true })
+        orca.panels.post('hygiene.snapshotUpdated', enriched)
       }
       return result
     })
@@ -185,6 +460,125 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { logs: await service.getLogs() }
     })
   )
+
+  track(
+    orca.panels.handle('hygiene.dismissDailyReminder', async () => {
+      const nowMs = nowFn()
+      const today = getLocalDateKey(nowMs)
+      const prev = await readPersistedReminder()
+      const nextPersisted: PersistedDailyReminderState = {
+        ...prev,
+        dismissedDate: today,
+        dismissReason: 'user_dismissed',
+        updatedAt: nowMs
+      }
+      await writePersistedReminder(nextPersisted)
+
+      let reminder: DailyReminderState
+      if (latestLocalSnapshot) {
+        const settings = await readReminderSettings()
+        reminder = evaluateDailyReminder({
+          snapshot: latestLocalSnapshot,
+          settings,
+          persisted: nextPersisted,
+          now: nowMs
+        })
+        await applyStatusBar(computeStatusBarUpdate(latestLocalSnapshot, reminder))
+      } else {
+        reminder = {
+          visible: false,
+          dateKey: today,
+          tone: 'accent',
+          summary: '',
+          actionKind: 'reclaimable',
+          actionLabel: '去回收',
+          reclaimableCount: 0,
+          dirtyZombieCount: 0,
+          reclaimableBytes: null,
+          cacheCleanableBytes: null,
+          estimatingSizes: false,
+          dismissedToday: true,
+          dismissReason: 'user_dismissed'
+        }
+        await applyStatusBar(createDefaultStatusBarUpdate())
+      }
+      orca.panels.post('hygiene.reminderUpdated', reminder)
+      return reminder
+    })
+  )
+
+  // Live settings subscription with graceful degradation on capability_denied or older hosts.
+  if (orca.settings && typeof orca.settings.onDidChange === 'function') {
+    try {
+      const settingsDisposable = orca.settings.onDidChange(() => {
+        if (disposed) return
+        void (async () => {
+          const settings = await readReminderSettings()
+          if (disposed || !latestLocalSnapshot) return
+          const persisted = await readPersistedReminder()
+          const reminder = evaluateDailyReminder({
+            snapshot: latestLocalSnapshot,
+            settings,
+            persisted,
+            now: nowFn()
+          })
+          await applyStatusBar(computeStatusBarUpdate(latestLocalSnapshot, reminder))
+          if (disposed) return
+          orca.panels.post('hygiene.reminderUpdated', reminder)
+        })()
+      })
+      track(settingsDisposable)
+    } catch (err) {
+      const code = extractErrorCode(err)
+      orca.log(`workspace-hygiene: settings.onDidChange degraded (${code})`)
+    }
+  }
+
+  // Zero-power startup lightweight check + 15-minute in-memory date-rollover watch (skipped in check mode).
+  if (!isCheckMode) {
+    const startupTimer = setTimeout(() => {
+      void runDailyAutoCheckIfDue()
+    }, autoCheckDelayMs)
+    if (typeof startupTimer === 'object' && startupTimer !== null && 'unref' in startupTimer) {
+      ;(startupTimer as { unref?: () => void }).unref?.()
+    }
+    track({
+      dispose: () => {
+        clearTimeout(startupTimer)
+      }
+    })
+
+    const watchTimer = setInterval(() => {
+      if (disposed) return
+      const nowMs = nowFn()
+      const currentDate = getLocalDateKey(nowMs)
+      const currentHour = getLocalHour(nowMs)
+      const dateRolledOver = currentDate !== lastObservedDateKey
+      lastObservedDateKey = currentDate
+
+      // Pure in-memory gate: 0 I/O when today was already checked or dismissed or before reminderHour.
+      if (!cachedSettings.dailyReminderEnabled) {
+        return
+      }
+      if (currentHour < cachedSettings.reminderHour) {
+        return
+      }
+      if (lastDismissedDateMem === currentDate || lastAutoCheckRunDate === currentDate) {
+        return
+      }
+      if (dateRolledOver || lastAutoCheckRunDate !== currentDate) {
+        void runDailyAutoCheckIfDue()
+      }
+    }, watchIntervalMs)
+    if (typeof watchTimer === 'object' && watchTimer !== null && 'unref' in watchTimer) {
+      ;(watchTimer as { unref?: () => void }).unref?.()
+    }
+    track({
+      dispose: () => {
+        clearInterval(watchTimer)
+      }
+    })
+  }
 }
 
 export function deactivate(): void {
