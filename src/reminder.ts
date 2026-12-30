@@ -1,6 +1,6 @@
 // Pure daily reminder evaluation and status-bar projection for Workspace Hygiene.
 // Zero I/O, zero token, strictly uses local timezone dates (never toISOString UTC dates).
-import { formatBytes } from './domain.ts'
+import { DEFAULT_LOW_DISK_WARNING_GB, formatBytes } from './domain.ts'
 import { getMessages, type SupportedLocale } from './i18n.ts'
 import {
   STATUS_BAR_ITEM_ID,
@@ -18,7 +18,8 @@ export const DEFAULT_DAILY_REMINDER_SETTINGS: DailyReminderSettings = {
   dailyReminderEnabled: true,
   reminderHour: 9,
   minReclaimableCount: 1,
-  minReclaimableMB: 0
+  minReclaimableMB: 0,
+  lowDiskWarningGB: DEFAULT_LOW_DISK_WARNING_GB
 }
 
 export const CACHE_REMINDER_FLOOR_MB = 200
@@ -107,6 +108,12 @@ export function parseReminderSettings(raw: unknown): DailyReminderSettings {
       DEFAULT_DAILY_REMINDER_SETTINGS.minReclaimableMB,
       0,
       1024 * 1024
+    ),
+    lowDiskWarningGB: parseIntInRange(
+      record.lowDiskWarningGB,
+      DEFAULT_LOW_DISK_WARNING_GB,
+      0,
+      10_240
     )
   }
 }
@@ -422,8 +429,20 @@ export function computeStatusBarUpdate(
     }
   }
 
+  const lowDiskSuffix =
+    snapshot.storage.lowDiskWarningActive && typeof snapshot.storage.freeDiskBytes === 'number'
+      ? m.statusBarLowDiskSuffix(formatBytes(snapshot.storage.freeDiskBytes, { locale }))
+      : null
+
   if (!reminder.visible) {
-    return createDefaultStatusBarUpdate(locale)
+    const base = createDefaultStatusBarUpdate(locale)
+    if (lowDiskSuffix) {
+      return {
+        ...base,
+        tooltip: truncateText(`${base.tooltip} · ${lowDiskSuffix}`, STATUS_BAR_TOOLTIP_MAX_LEN)
+      }
+    }
+    return base
   }
 
   let text: string
@@ -447,12 +466,15 @@ export function computeStatusBarUpdate(
     text = m.statusBarPendingText(pendingCount)
   }
 
+  const baseTooltip = m.statusBarReminderTooltip(
+    reminder.summary || m.statusBarReminderFallbackSummary
+  )
   return {
     id: STATUS_BAR_ITEM_ID,
     text: truncateText(text, STATUS_BAR_TEXT_MAX_LEN),
     tone: reminder.actionKind === 'dirty_zombie' ? 'warning' : 'accent',
     tooltip: truncateText(
-      m.statusBarReminderTooltip(reminder.summary || m.statusBarReminderFallbackSummary),
+      lowDiskSuffix ? `${baseTooltip} · ${lowDiskSuffix}` : baseTooltip,
       STATUS_BAR_TOOLTIP_MAX_LEN
     )
   }

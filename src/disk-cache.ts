@@ -27,12 +27,14 @@ export interface DiskFsAdapter {
   readdirWithTypes(
     target: string
   ): Promise<Array<{ name: string; isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean }>>
+  statfs?(target: string): Promise<{ bsize: number; bavail: number; blocks: number }>
 }
 
 export const defaultDiskFs: DiskFsAdapter = {
   stat: (target) => fsp.stat(target),
   lstat: (target) => fsp.lstat(target),
-  readdirWithTypes: (target) => fsp.readdir(target, { withFileTypes: true })
+  readdirWithTypes: (target) => fsp.readdir(target, { withFileTypes: true }),
+  statfs: typeof fsp.statfs === 'function' ? (target) => fsp.statfs(target) : undefined
 }
 
 export function normalizeCacheKey(targetPath: string): string {

@@ -268,6 +268,51 @@ export interface Messages {
   tabRadarConflictLabel: (count: number) => string
   tabRadarLabel: string
   tabStorageLabel: string
+
+  // v0.3: Explainable classification
+  explainMainRoot: string
+  explainRemote: string
+  explainActive: (activeSessions: number, liveTerminals: number) => string
+  explainActiveFallback: string
+  explainDirty: (modifiedCount: number, untrackedCount: number, idleDays: number) => string
+  explainAhead: (aheadCount: number, baseRef: string) => string
+  explainReclaimable: (idleDays: number) => string
+
+  // v0.3: Ghost prunable worktrees
+  ghostNoticeSummary: (count: number, repoCount: number) => string
+  ghostExpandBtn: string
+  ghostCollapseBtn: string
+  ghostPruneBtn: string
+  ghostConfirmTitle: (count: number, repoCount: number) => string
+  ghostConfirmDesc: string
+  ghostConfirmBtn: string
+  ghostPruningBtn: string
+  ghostPruneSuccessTitle: string
+  ghostPruneFailedTitle: string
+  ghostPruneNoneToPrune: string
+  ghostPruneRepoSuccess: (repoName: string, count: number) => string
+  ghostPruneRepoFailed: (repoName: string, err: string) => string
+  ghostPruneSummarySuccess: (pruned: number, repos: number) => string
+  ghostPruneSummaryPartial: (pruned: number, succeeded: number, failed: number) => string
+
+  // v0.3: File-lock retry & hint
+  deleteRetriedSuffix: string
+  deleteFileLockHint: (rawErr: string) => string
+
+  // v0.3: Read-only SQLite DBs & Low Free Disk
+  freeDiskSpaceLabel: string
+  freeDiskUnknown: string
+  lowDiskWarningTitle: (freeFormatted: string, thresholdGB: number) => string
+  lowDiskWarningDesc: string
+  statusBarLowDiskSuffix: (freeFormatted: string) => string
+  orcaDbsHeading: string
+  orcaDbsReadOnlyNote: string
+  orcaDbsEmpty: string
+  orcaDbReadOnlyBadge: string
+  orcaDbLargeBadge: string
+  orcaDbStaleJournalBadge: string
+  orcaDbAgeDays: (days: number) => string
+  orcaDbAgeToday: string
 }
 
 const EN_MESSAGES: Messages = {
@@ -509,7 +554,72 @@ const EN_MESSAGES: Messages = {
   emptyNoMatchDesc: 'Switch bucket filter or reset search query to restore the list.',
   tabRadarConflictLabel: (count) => `Radar (${count} conflict${count === 1 ? '' : 's'})`,
   tabRadarLabel: 'Radar',
-  tabStorageLabel: 'Storage'
+  tabStorageLabel: 'Storage',
+
+  // v0.3: Explainable classification
+  explainMainRoot: 'Protected main repository checkout — never deleted',
+  explainRemote: 'Remote environment — local git status and disk size skipped',
+  explainActive: (activeSessions, liveTerminals) =>
+    `Active lock · ${activeSessions} live session${activeSessions === 1 ? '' : 's'} · ${liveTerminals} terminal${liveTerminals === 1 ? '' : 's'}`,
+  explainActiveFallback: 'Active lock · worktree currently marked working',
+  explainDirty: (modifiedCount, untrackedCount, idleDays) => {
+    const parts: string[] = []
+    if (modifiedCount > 0) parts.push(`${modifiedCount} modified`)
+    if (untrackedCount > 0) parts.push(`${untrackedCount} untracked`)
+    const changeSummary = parts.length > 0 ? parts.join(', ') : 'uncommitted changes'
+    return `${changeSummary} · idle ${idleDays}d · .patch backup recommended`
+  },
+  explainAhead: (aheadCount, baseRef) =>
+    `+${aheadCount} unpushed commit${aheadCount === 1 ? '' : 's'} vs ${baseRef} · protected from batch reclaim`,
+  explainReclaimable: (idleDays) =>
+    `Clean · 0 unpushed · no live agent · idle ${idleDays}d`,
+
+  // v0.3: Ghost prunable worktrees
+  ghostNoticeSummary: (count, repoCount) =>
+    `${count} ghost worktree${count === 1 ? '' : 's'} across ${repoCount} repo${repoCount === 1 ? '' : 's'}`,
+  ghostExpandBtn: 'Details',
+  ghostCollapseBtn: 'Hide',
+  ghostPruneBtn: 'Prune Ghosts',
+  ghostConfirmTitle: (count, repoCount) =>
+    `Confirm git worktree prune (${count} ghost${count === 1 ? '' : 's'} in ${repoCount} repo${repoCount === 1 ? '' : 's'})`,
+  ghostConfirmDesc:
+    'Runs git worktree prune on affected repos to clean stale Git metadata for missing directories. No existing folders or branches are deleted.',
+  ghostConfirmBtn: 'Confirm Prune',
+  ghostPruningBtn: 'Pruning...',
+  ghostPruneSuccessTitle: 'Ghost worktrees pruned',
+  ghostPruneFailedTitle: 'Ghost prune failed',
+  ghostPruneNoneToPrune: 'No prunable ghost worktree metadata found',
+  ghostPruneRepoSuccess: (repoName, count) =>
+    `Pruned ${count} ghost entr${count === 1 ? 'y' : 'ies'} in ${repoName}`,
+  ghostPruneRepoFailed: (repoName, err) =>
+    `git worktree prune failed in ${repoName}: ${err}`,
+  ghostPruneSummarySuccess: (pruned, repos) =>
+    `Pruned ${pruned} ghost entr${pruned === 1 ? 'y' : 'ies'} across ${repos} repo${repos === 1 ? '' : 's'}`,
+  ghostPruneSummaryPartial: (pruned, succeeded, failed) =>
+    `Pruned ${pruned} ghost entr${pruned === 1 ? 'y' : 'ies'} (${succeeded} repos succeeded, ${failed} failed)`,
+
+  // v0.3: File-lock retry & hint
+  deleteRetriedSuffix: 'succeeded after lock backoff retry',
+  deleteFileLockHint: (rawErr) =>
+    `${rawErr} — File handle lock persisted after retry. Close open terminals, IDE windows, or file explorer tabs using this folder and retry.`,
+
+  // v0.3: Read-only SQLite DBs & Low Free Disk
+  freeDiskSpaceLabel: 'Free Disk Space',
+  freeDiskUnknown: '—',
+  lowDiskWarningTitle: (freeFormatted, thresholdGB) =>
+    `Low free disk space: ${freeFormatted} left (below ${thresholdGB} GB threshold)`,
+  lowDiskWarningDesc:
+    'Consider reclaiming idle worktrees or cleaning whitelisted caches to avoid build or agent failures.',
+  statusBarLowDiskSuffix: (freeFormatted) => `Low disk: ${freeFormatted} free`,
+  orcaDbsHeading: 'Orca Databases (Read-Only)',
+  orcaDbsReadOnlyNote:
+    'Read-only size visibility via fs.stat. Never opened, vacuumed, or deleted by this plugin.',
+  orcaDbsEmpty: 'No top-level SQLite database files detected in Orca data directory.',
+  orcaDbReadOnlyBadge: 'Read-Only',
+  orcaDbLargeBadge: 'Large DB',
+  orcaDbStaleJournalBadge: 'Stale Journal',
+  orcaDbAgeDays: (days) => `Updated ${days}d ago`,
+  orcaDbAgeToday: 'Updated today'
 }
 
 const ZH_MESSAGES: Messages = {
@@ -747,7 +857,72 @@ const ZH_MESSAGES: Messages = {
   emptyNoMatchDesc: '可切换状态分桶或重置搜索条件恢复列表。',
   tabRadarConflictLabel: (count) => `雷达 (${count} 冲突)`,
   tabRadarLabel: '占用雷达',
-  tabStorageLabel: '存储体检'
+  tabStorageLabel: '存储体检',
+
+  // v0.3: Explainable classification
+  explainMainRoot: '受保护主仓检出目录 — 永不删除',
+  explainRemote: '远端环境 — 已跳过本机 Git 状态与磁盘体积探测',
+  explainActive: (activeSessions, liveTerminals) =>
+    `活跃锁定 · ${activeSessions} 个活跃会话 · ${liveTerminals} 个运行中终端`,
+  explainActiveFallback: '活跃锁定 · 当前工作区处于运行中状态',
+  explainDirty: (modifiedCount, untrackedCount, idleDays) => {
+    const parts: string[] = []
+    if (modifiedCount > 0) parts.push(`${modifiedCount} 项修改`)
+    if (untrackedCount > 0) parts.push(`${untrackedCount} 项未跟踪`)
+    const changeSummary = parts.length > 0 ? parts.join('、') : '存在未提交改动'
+    return `${changeSummary} · 闲置 ${idleDays} 天 · 建议先导出 .patch 备份`
+  },
+  explainAhead: (aheadCount, baseRef) =>
+    `领先 ${baseRef} 共 +${aheadCount} 个未推送提交 · 已移出批量回收`,
+  explainReclaimable: (idleDays) =>
+    `工作区干净 · 0 未推送 · 无活跃 Agent · 闲置 ${idleDays} 天`,
+
+  // v0.3: Ghost prunable worktrees
+  ghostNoticeSummary: (count, repoCount) =>
+    `发现 ${count} 条失效幽灵 worktree 元数据（涉及 ${repoCount} 个仓库）`,
+  ghostExpandBtn: '详情',
+  ghostCollapseBtn: '收起',
+  ghostPruneBtn: '清理幽灵',
+  ghostConfirmTitle: (count, repoCount) =>
+    `二次确认：执行 git worktree prune（${count} 条幽灵，${repoCount} 个仓库）`,
+  ghostConfirmDesc:
+    '仅对受影响仓库执行 git worktree prune 以清理缺失目录对应的残留 Git 元数据，不会删除任何现存目录或分支。',
+  ghostConfirmBtn: '确认清理',
+  ghostPruningBtn: '清理中…',
+  ghostPruneSuccessTitle: '幽灵 worktree 元数据已清理',
+  ghostPruneFailedTitle: '幽灵 worktree 清理失败',
+  ghostPruneNoneToPrune: '未检测到可清理的幽灵 worktree 元数据',
+  ghostPruneRepoSuccess: (repoName, count) =>
+    `已清理 ${repoName} 的 ${count} 条幽灵元数据`,
+  ghostPruneRepoFailed: (repoName, err) =>
+    `${repoName} 执行 git worktree prune 失败：${err}`,
+  ghostPruneSummarySuccess: (pruned, repos) =>
+    `已清理 ${pruned} 条幽灵元数据（共 ${repos} 个仓库）`,
+  ghostPruneSummaryPartial: (pruned, succeeded, failed) =>
+    `已清理 ${pruned} 条幽灵元数据（成功 ${succeeded} 个仓库，失败 ${failed} 个）`,
+
+  // v0.3: File-lock retry & hint
+  deleteRetriedSuffix: '文件占用退避重试后成功',
+  deleteFileLockHint: (rawErr) =>
+    `${rawErr} — 退避重试后仍存在文件句柄占用，请关闭占用该目录的终端、编辑器或文件管理器窗口后重试。`,
+
+  // v0.3: Read-only SQLite DBs & Low Free Disk
+  freeDiskSpaceLabel: '所在卷可用空间',
+  freeDiskUnknown: '—',
+  lowDiskWarningTitle: (freeFormatted, thresholdGB) =>
+    `可用磁盘空间偏低：剩余 ${freeFormatted}（低于 ${thresholdGB} GB 阈值）`,
+  lowDiskWarningDesc:
+    '建议回收闲置工作区或清理无状态缓存目录，避免构建或 Agent 运行受阻。',
+  statusBarLowDiskSuffix: (freeFormatted) => `可用空间偏低：剩余 ${freeFormatted}`,
+  orcaDbsHeading: 'Orca 数据库（只读观测）',
+  orcaDbsReadOnlyNote:
+    '仅通过只读文件元信息统计体积，本插件永不打开、压缩或删除任何数据库文件。',
+  orcaDbsEmpty: 'Orca 数据目录顶层未检测到 SQLite 数据库文件。',
+  orcaDbReadOnlyBadge: '只读',
+  orcaDbLargeBadge: '体积较大',
+  orcaDbStaleJournalBadge: '陈旧日志库',
+  orcaDbAgeDays: (days) => `${days} 天前更新`,
+  orcaDbAgeToday: '今日更新'
 }
 
 const MESSAGES: Record<SupportedLocale, Messages> = {

@@ -978,3 +978,294 @@ test('i18n: en-US renders zero CJK characters across tabs, zh-CN renders Chinese
   assert.ok(viewForceZh.find({ text: '存储体检' }))
   await viewForceZh.unmount()
 })
+
+test('v0.3 panel: explain reasons, ghost prune two-step flow, read-only SQLite DBs (zero delete buttons), and low-disk states', async () => {
+  const CJK_RE = /[\u4e00-\u9fff]/
+  const GB = 1024 * 1024 * 1024
+  const MB = 1024 * 1024
+
+  const v03Snap: HygieneSnapshot = {
+    scanId: 30,
+    environment: 'local',
+    isRemote: false,
+    environments: [{ id: 'local', label: 'Local', isRemote: false, platform: 'win32' }],
+    scannedAt: 1_798_600_000_000,
+    scanDurationMs: 25,
+    counts: {
+      total: 3,
+      mainRoots: 1,
+      reclaimable: 1,
+      dirtyZombie: 1,
+      aheadBranch: 1,
+      active: 0,
+      remote: 0,
+      conflicts: 0
+    },
+    prunableEntries: [
+      {
+        repoName: 'acme-web',
+        repoPath: '/repos/acme-web',
+        missingPath: '/ws/acme-web/deleted-wt',
+        reason: 'gitdir file points to non-existent location'
+      }
+    ],
+    worktrees: [
+      {
+        id: 'wt-clean',
+        environment: 'local',
+        isRemote: false,
+        repoName: 'acme-web',
+        displayName: 'feat-clean',
+        path: '/ws/acme-web/feat-clean',
+        branch: 'feat/clean',
+        isMainWorktree: false,
+        isArchived: false,
+        bucket: 'reclaimable',
+        dirtyCount: 0,
+        stagedCount: 0,
+        unstagedCount: 0,
+        untrackedCount: 0,
+        aheadCount: 0,
+        baseRef: 'origin/main',
+        idleDays: 5,
+        lastActivityAt: 1_798_000_000_000,
+        sizeBytes: 120 * MB,
+        sizeCached: true,
+        occupancy: {
+          status: 'inactive',
+          isWorking: false,
+          liveTerminalCount: 0,
+          activeSessionCount: 0,
+          totalSessionCount: 0,
+          sessions: [],
+          conflict: false,
+          conflictReason: null
+        },
+        canDelete: true,
+        deleteBlockedReason: null
+      },
+      {
+        id: 'wt-dirty',
+        environment: 'local',
+        isRemote: false,
+        repoName: 'acme-web',
+        displayName: 'exp-dirty',
+        path: '/ws/acme-web/exp-dirty',
+        branch: 'exp/dirty',
+        isMainWorktree: false,
+        isArchived: false,
+        bucket: 'dirty_zombie',
+        dirtyCount: 3,
+        stagedCount: 1,
+        unstagedCount: 1,
+        untrackedCount: 1,
+        aheadCount: 0,
+        baseRef: 'origin/main',
+        idleDays: 4,
+        lastActivityAt: 1_798_100_000_000,
+        sizeBytes: 64 * MB,
+        sizeCached: true,
+        occupancy: {
+          status: 'inactive',
+          isWorking: false,
+          liveTerminalCount: 0,
+          activeSessionCount: 0,
+          totalSessionCount: 0,
+          sessions: [],
+          conflict: false,
+          conflictReason: null
+        },
+        canDelete: true,
+        deleteBlockedReason: null
+      },
+      {
+        id: 'wt-ahead',
+        environment: 'local',
+        isRemote: false,
+        repoName: 'acme-web',
+        displayName: 'feat-ahead',
+        path: '/ws/acme-web/feat-ahead',
+        branch: 'feat/ahead',
+        isMainWorktree: false,
+        isArchived: false,
+        bucket: 'ahead_branch',
+        dirtyCount: 0,
+        stagedCount: 0,
+        unstagedCount: 0,
+        untrackedCount: 0,
+        aheadCount: 2,
+        baseRef: 'origin/main',
+        idleDays: 2,
+        lastActivityAt: 1_798_400_000_000,
+        sizeBytes: 48 * MB,
+        sizeCached: true,
+        occupancy: {
+          status: 'inactive',
+          isWorking: false,
+          liveTerminalCount: 0,
+          activeSessionCount: 0,
+          totalSessionCount: 0,
+          sessions: [],
+          conflict: false,
+          conflictReason: null
+        },
+        canDelete: true,
+        deleteBlockedReason: null
+      }
+    ],
+    storage: {
+      workspacesRoot: '/ws',
+      workspacesTotalBytes: 232 * MB,
+      workspacesByRepo: [],
+      appDataRoot: '/appdata/orca',
+      appDataTotalBytes: 900 * MB,
+      appDataTopDirs: [],
+      orcaDatabases: [
+        {
+          name: 'agent-session-domain.db',
+          path: '/appdata/orca/agent-session-domain.db',
+          sizeBytes: 640 * MB,
+          mtimeMs: 1_798_500_000_000,
+          idleDays: 1,
+          isLegacyJournal: false,
+          advisory: 'large'
+        },
+        {
+          name: 'agent-session-journal.db',
+          path: '/appdata/orca/agent-session-journal.db',
+          sizeBytes: 260 * MB,
+          mtimeMs: 1_797_000_000_000,
+          idleDays: 18,
+          isLegacyJournal: true,
+          advisory: 'stale_journal'
+        }
+      ],
+      freeDiskBytes: 10 * GB,
+      lowDiskWarningGB: 15,
+      lowDiskWarningActive: true,
+      scanning: false,
+      scannedAt: 1_798_600_000_000,
+      cacheHits: 1,
+      cacheMisses: 0
+    },
+    logs: [],
+    warnings: []
+  }
+
+  let pruneCalledWith: { repoPaths?: string[] } | undefined
+  const host = mockHost({
+    settings: { language: 'en' },
+    requests: {
+      'hygiene.scan': () => v03Snap,
+      'hygiene.pruneGhostWorktrees': (input) => {
+        pruneCalledWith = input
+        return {
+          ok: true,
+          totalRepos: 1,
+          succeededRepos: 1,
+          failedRepos: 0,
+          totalPruned: 1,
+          results: [{ repoName: 'acme-web', repoPath: '/repos/acme-web', ok: true, prunedCount: 1, detail: 'ok' }],
+          detail: 'Pruned 1 ghost entry across 1 repo'
+        }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host, locale: 'en-US' })
+  try {
+    // 1. Explain reasons rendered on all cards with zero CJK
+    assert.equal(CJK_RE.test(JSON.stringify(view.tree())), false)
+    assert.ok(view.find({ text: 'Clean · 0 unpushed · no live agent · idle 5d' }))
+    assert.ok(view.find({ text: '2 modified, 1 untracked · idle 4d · .patch backup recommended' }))
+    assert.ok(view.find({ text: '+2 unpushed commits vs origin/main · protected from batch reclaim' }))
+
+    // 2. Ghost notice bar expands and requires two-step confirmation before calling RPC
+    assert.ok(view.find({ text: '1 ghost worktree across 1 repo' }))
+    await view.press({ text: 'Details' })
+    assert.ok(view.find({ text: 'acme-web · /ws/acme-web/deleted-wt' }))
+    await view.press({ text: 'Prune Ghosts' })
+    assert.equal(pruneCalledWith, undefined)
+    assert.ok(view.find({ text: 'Confirm Prune' }))
+    assert.equal(CJK_RE.test(JSON.stringify(view.tree())), false)
+    await view.press({ text: 'Confirm Prune' })
+    assert.deepEqual(pruneCalledWith, { repoPaths: ['/repos/acme-web'] })
+    assert.equal(JSON.stringify(view.tree()).includes('Ghost worktrees pruned'), true)
+
+    // 3. Storage tab: Free Disk Space + Low Disk warning + Read-Only SQLite DBs with ZERO delete buttons
+    await view.select({ label: 'Hygiene Modules' }, 'storage')
+    const storageTreeJson = JSON.stringify(view.tree())
+    assert.equal(CJK_RE.test(storageTreeJson), false)
+    assert.equal(storageTreeJson.includes('Free Disk Space'), true)
+    assert.equal(storageTreeJson.includes('10.0 GB'), true)
+    assert.equal(
+      storageTreeJson.includes('Low free disk space: 10.0 GB left (below 15 GB threshold)'),
+      true
+    )
+    assert.ok(view.find({ text: 'Orca Databases (Read-Only)' }))
+    assert.ok(view.find({ text: 'agent-session-domain.db' }))
+    assert.ok(view.find({ text: 'Large DB' }))
+    assert.ok(view.find({ text: 'agent-session-journal.db' }))
+    assert.ok(view.find({ text: 'Stale Journal' }))
+    // Strictly zero destructive buttons on DB rows (and appDataTopDirs is empty here)
+    assert.equal(view.findAll({ type: 'Button', text: 'Delete' }).length, 0)
+    assert.equal(view.findAll({ type: 'Button', text: 'Safe Clean' }).length, 0)
+    assert.equal(view.findAll({ type: 'Button', text: 'Vacuum' }).length, 0)
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view.unmount()
+  }
+
+  // 4. Hidden ghost bar when empty, unknown freeDiskBytes renders '—' (never '0 B'), and lowDiskWarningGB=0 suppresses warning
+  const degradedSnap: HygieneSnapshot = {
+    ...v03Snap,
+    prunableEntries: [],
+    storage: {
+      ...v03Snap.storage,
+      freeDiskBytes: null,
+      lowDiskWarningGB: 15,
+      lowDiskWarningActive: false
+    }
+  }
+  const hostDegraded = mockHost({
+    settings: { language: 'en' },
+    requests: { 'hygiene.scan': () => degradedSnap }
+  })
+  const viewDegraded = await mount(panel, { host: hostDegraded, locale: 'en-US' })
+  try {
+    assert.equal(viewDegraded.findAll({ text: 'Prune Ghosts' }).length, 0)
+    await viewDegraded.select({ label: 'Hygiene Modules' }, 'storage')
+    const degradedTreeJson = JSON.stringify(viewDegraded.tree())
+    assert.equal(degradedTreeJson.includes('Free Disk Space'), true)
+    assert.equal(degradedTreeJson.includes('"value":"—"'), true)
+    assert.equal(degradedTreeJson.includes('"value":"0 B"'), false)
+    assert.equal(degradedTreeJson.includes('Low free disk space'), false)
+  } finally {
+    await viewDegraded.unmount()
+  }
+
+  // 5. lowDiskWarningGB = 0 suppresses warning even when freeDiskBytes is 10 GB
+  const disabledWarnSnap: HygieneSnapshot = {
+    ...v03Snap,
+    prunableEntries: [],
+    storage: {
+      ...v03Snap.storage,
+      freeDiskBytes: 10 * GB,
+      lowDiskWarningGB: 0,
+      lowDiskWarningActive: false
+    }
+  }
+  const hostDisabled = mockHost({
+    settings: { language: 'en' },
+    requests: { 'hygiene.scan': () => disabledWarnSnap }
+  })
+  const viewDisabled = await mount(panel, { host: hostDisabled, locale: 'en-US' })
+  try {
+    await viewDisabled.select({ label: 'Hygiene Modules' }, 'storage')
+    const disabledTreeJson = JSON.stringify(viewDisabled.tree())
+    assert.equal(disabledTreeJson.includes('10.0 GB'), true)
+    assert.equal(disabledTreeJson.includes('Low free disk space'), false)
+  } finally {
+    await viewDisabled.unmount()
+  }
+})

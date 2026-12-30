@@ -36,13 +36,16 @@ import {
 } from 'orca'
 import {
   computeSmartBatchPreselection,
+  DEFAULT_LOW_DISK_WARNING_GB,
   formatBytes,
   formatClockTime,
   formatFreedSpaceSummary,
   isBatchReclaimEligible,
+  isLowFreeDisk,
   sortWorktrees,
   summarizeBatchSelection
 } from './domain.ts'
+import { explainWorktree } from './explain.ts'
 import {
   getMessages,
   normalizeLanguageSetting,
@@ -59,6 +62,8 @@ import type {
   DirtyDetail,
   EnvironmentOption,
   HygieneSnapshot,
+  OrcaDatabaseEntry,
+  PrunableWorktreeEntry,
   SizesUpdatedPayload,
   WorktreeBucket,
   WorktreeItem,
@@ -110,6 +115,11 @@ const pendingCacheClean = atom<string | null>(null)
 const busyTargetId = atom<string | null>(null)
 const dismissingReminder = atom<boolean>(false)
 const notice = atom<BannerNotice | null>(null)
+
+// Ghost prunable worktrees state (local only).
+const ghostDetailsOpen = atom<boolean>(false)
+const ghostConfirmOpen = atom<boolean>(false)
+const ghostPruning = atom<boolean>(false)
 
 // Batch safe reclaim state (local + reclaimable bucket only).
 const batchSelectedIds = atom<Record<string, boolean>>({})
@@ -425,8 +435,35 @@ function switchEnvironment(nextEnv: string): Promise<void> {
   set(pendingDelete, null)
   set(pendingCacheClean, null)
   set(expandedDirtyIds, {})
+  set(ghostDetailsOpen, false)
+  set(ghostConfirmOpen, false)
   resetBatchState()
   return runScan(false, undefined, nextEnv)
+}
+
+async function confirmPruneGhosts(entries: readonly PrunableWorktreeEntry[]): Promise<void> {
+  const m = getMessages(currentLocale())
+  const repoPaths = [...new Set(entries.map((e) => e.repoPath))]
+  if (repoPaths.length === 0) return
+  set(ghostPruning, true)
+  try {
+    const res = await plugin.request('hygiene.pruneGhostWorktrees', { repoPaths })
+    set(ghostConfirmOpen, false)
+    set(ghostDetailsOpen, false)
+    set(notice, {
+      tone: res.ok ? 'success' : 'warning',
+      title: res.ok ? m.ghostPruneSuccessTitle : m.ghostPruneFailedTitle,
+      detail: res.detail
+    })
+  } catch (err) {
+    set(notice, {
+      tone: 'danger',
+      title: m.ghostPruneFailedTitle,
+      detail: err instanceof Error ? err.message : String(err)
+    })
+  } finally {
+    set(ghostPruning, false)
+  }
 }
 
 async function toggleDirtyDetail(wt: WorktreeItem): Promise<void> {
@@ -699,6 +736,7 @@ function WorktreeCard(props: {
       })
   const dirtyCount = wt.dirtyCount
   const aheadCount = wt.aheadCount
+  const explanation = explainWorktree(wt, locale)
 
   const cardBorder: boolean | Tone =
     itemBatchStatus === 'deleting'
@@ -796,6 +834,10 @@ function WorktreeCard(props: {
           </>
         )}
       </Row>
+
+      <Text size="xs" muted truncate>
+        {explanation.text}
+      </Text>
 
       {wt.occupancy.conflict && wt.occupancy.conflictReason ? (
         <Text size="xs" tone="danger">
@@ -1130,6 +1172,16 @@ function StorageTab(props: { data: HygieneSnapshot; locale: SupportedLocale }) {
     )
   }
 
+  const freeDiskBytes = storage.freeDiskBytes
+  const lowDiskThresholdGB = storage.lowDiskWarningGB ?? DEFAULT_LOW_DISK_WARNING_GB
+  const lowDiskActive =
+    storage.lowDiskWarningActive ?? isLowFreeDisk(freeDiskBytes, lowDiskThresholdGB)
+  const freeDiskValue =
+    typeof freeDiskBytes === 'number' && Number.isFinite(freeDiskBytes)
+      ? formatBytes(freeDiskBytes, { locale })
+      : m.freeDiskUnknown
+  const orcaDatabases: readonly OrcaDatabaseEntry[] = storage.orcaDatabases ?? []
+
   return (
     <Stack gap="sm">
       <KeyValue
@@ -1144,6 +1196,11 @@ function StorageTab(props: { data: HygieneSnapshot; locale: SupportedLocale }) {
             value: formatBytes(storage.appDataTotalBytes, { scanning: storage.scanning, locale })
           },
           {
+            label: m.freeDiskSpaceLabel,
+            value: freeDiskValue,
+            tone: lowDiskActive ? 'warning' : undefined
+          },
+          {
             label: m.sizeStatusLabel,
             value: storage.scanning
               ? m.sizeStatusScanning
@@ -1156,6 +1213,15 @@ function StorageTab(props: { data: HygieneSnapshot; locale: SupportedLocale }) {
           }
         ]}
       />
+
+      {lowDiskActive && typeof freeDiskBytes === 'number' ? (
+        <Callout
+          tone="warning"
+          title={m.lowDiskWarningTitle(formatBytes(freeDiskBytes, { locale }), lowDiskThresholdGB)}
+        >
+          <Text size="xs">{m.lowDiskWarningDesc}</Text>
+        </Callout>
+      ) : null}
 
       {storage.scanning ? <Spinner label={m.backgroundSizingSpinner} /> : null}
 
@@ -1298,6 +1364,48 @@ function StorageTab(props: { data: HygieneSnapshot; locale: SupportedLocale }) {
         })}
       </Stack>
 
+      <Separator />
+
+      <Stack gap="xs">
+        <Heading level={3}>{m.orcaDbsHeading}</Heading>
+        <Text size="xs" muted>
+          {m.orcaDbsReadOnlyNote}
+        </Text>
+        {orcaDatabases.length === 0 ? (
+          <Text size="xs" muted>
+            {m.orcaDbsEmpty}
+          </Text>
+        ) : (
+          orcaDatabases.map((db) => (
+            <Box key={db.path} border padding="xs" radius="sm" background="card" gap="xs">
+              <Row justify="between" align="center" gap="xs">
+                <Box grow minWidth={0}>
+                  <Text size="sm" weight="medium" truncate>
+                    {db.name}
+                  </Text>
+                </Box>
+                <Box shrink={false}>
+                  <Row gap="xs" align="center">
+                    <Badge tone={db.advisory !== 'none' ? 'warning' : 'neutral'}>
+                      {formatBytes(db.sizeBytes, { locale })}
+                    </Badge>
+                    {db.advisory === 'stale_journal' ? (
+                      <Badge tone="warning">{m.orcaDbStaleJournalBadge}</Badge>
+                    ) : db.advisory === 'large' ? (
+                      <Badge tone="warning">{m.orcaDbLargeBadge}</Badge>
+                    ) : null}
+                    <Badge tone="neutral">{m.orcaDbReadOnlyBadge}</Badge>
+                  </Row>
+                </Box>
+              </Row>
+              <Text size="xs" muted>
+                {db.idleDays > 0 ? m.orcaDbAgeDays(db.idleDays) : m.orcaDbAgeToday}
+              </Text>
+            </Box>
+          ))
+        )}
+      </Stack>
+
       <Collapsible title={m.auditLogsTitle(logs.length)} defaultOpen={false}>
         {logs.length === 0 ? (
           <Text size="xs" muted>
@@ -1320,6 +1428,91 @@ function StorageTab(props: { data: HygieneSnapshot; locale: SupportedLocale }) {
         )}
       </Collapsible>
     </Stack>
+  )
+}
+
+function GhostWorktreesBar(props: {
+  entries: readonly PrunableWorktreeEntry[]
+  disabled: boolean
+  locale: SupportedLocale
+}) {
+  const { entries, disabled, locale } = props
+  if (entries.length === 0) return null
+
+  const m = getMessages(locale)
+  const detailsOpen = read(ghostDetailsOpen)
+  const confirmOpen = read(ghostConfirmOpen)
+  const isPruning = read(ghostPruning)
+  const repoCount = new Set(entries.map((e) => e.repoPath.toLowerCase())).size
+
+  return (
+    <Box border="warning" padding="xs" radius="sm" background="card" gap="xs">
+      <Row justify="between" align="center" gap="xs">
+        <Box grow minWidth={0}>
+          <Text size="xs" weight="medium" truncate>
+            {m.ghostNoticeSummary(entries.length, repoCount)}
+          </Text>
+        </Box>
+        <Box shrink={false}>
+          <Row gap="xs" align="center">
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={disabled || isPruning}
+              onPress={() => set(ghostDetailsOpen, !detailsOpen)}
+            >
+              {detailsOpen ? m.ghostCollapseBtn : m.ghostExpandBtn}
+            </Button>
+            <Button
+              size="xs"
+              variant="outline"
+              tone="warning"
+              disabled={disabled || isPruning}
+              onPress={() => set(ghostConfirmOpen, true)}
+            >
+              {m.ghostPruneBtn}
+            </Button>
+          </Row>
+        </Box>
+      </Row>
+
+      {detailsOpen ? (
+        <Box padding="xs" radius="sm" background="muted" gap="xs">
+          {entries.map((entry) => (
+            <Text key={`${entry.repoPath}:${entry.missingPath}`} size="xs" muted truncate>
+              {`${entry.repoName} · ${entry.missingPath}`}
+            </Text>
+          ))}
+        </Box>
+      ) : null}
+
+      {confirmOpen ? (
+        <Callout tone="warning" title={m.ghostConfirmTitle(entries.length, repoCount)}>
+          <Stack gap="xs">
+            <Text size="xs">{m.ghostConfirmDesc}</Text>
+            <Row gap="xs">
+              <Button
+                size="xs"
+                variant="solid"
+                tone="warning"
+                disabled={isPruning}
+                onPress={() => confirmPruneGhosts(entries)}
+              >
+                {isPruning ? m.ghostPruningBtn : m.ghostConfirmBtn}
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={isPruning}
+                onPress={() => set(ghostConfirmOpen, false)}
+              >
+                {m.cancelBtn}
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : null}
+    </Box>
   )
 }
 
@@ -1858,6 +2051,14 @@ export default function Panel() {
                     </Button>
                   ) : null}
                 </Row>
+
+                {!data.isRemote && (data.prunableEntries?.length ?? 0) > 0 ? (
+                  <GhostWorktreesBar
+                    entries={data.prunableEntries ?? []}
+                    disabled={isBatchBusy}
+                    locale={locale}
+                  />
+                ) : null}
 
                 {!data.isRemote &&
                 currentBucket === 'reclaimable' &&

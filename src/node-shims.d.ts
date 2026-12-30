@@ -80,10 +80,17 @@ declare module 'node:fs/promises' {
     isSymbolicLink(): boolean
   }
 
+  export type StatFsResult = {
+    bsize: number
+    bavail: number
+    blocks: number
+  }
+
   export function readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>
   export function readdir(path: string): Promise<string[]>
   export function stat(path: string): Promise<FileStats>
   export function lstat(path: string): Promise<FileStats>
+  export function statfs(path: string): Promise<StatFsResult>
   export function readFile(path: string, encoding: 'utf8'): Promise<string>
   export function writeFile(path: string, data: string, encoding?: 'utf8'): Promise<void>
   export function mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>

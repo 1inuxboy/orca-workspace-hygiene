@@ -12,16 +12,22 @@ import {
   assertAppDataCleanAllowed,
   assertWorktreeDeleteAllowed,
   buildEnvironmentArgs,
+  classifyOrcaDatabase,
   classifyWorktreeBucket,
   computeCounts,
   computeSmartBatchPreselection,
   evaluateOccupancy,
   formatBytes,
+  isLowFreeDisk,
+  isOrcaDatabaseFileName,
+  isTransientFileLockError,
   parseGitPorcelain,
+  parseGitWorktreeListPorcelain,
   parseHostListEnvironments,
   sortWorktrees,
   summarizeBatchSelection
 } from './domain.ts'
+import { explainWorktree } from './explain.ts'
 import { HygieneService, STORAGE_KEY_OP_LOGS } from './hygiene-service.ts'
 import { getMessages, STORAGE_KEY_HOST_LOCALE } from './i18n.ts'
 import {
@@ -2014,5 +2020,468 @@ test('zh-CN i18n messages stay cross-platform neutral without Windows drive-lett
       false,
       `zh-CN message "${key}" should not contain Windows-specific drive letter wording: ${rendered}`
     )
+  }
+})
+
+test('en i18n messages contain zero CJK characters', () => {
+  const cjkRe = /[\u4e00-\u9fff]/
+  const en = getMessages('en')
+  for (const [key, entry] of Object.entries(en)) {
+    const rendered =
+      typeof entry === 'function'
+        ? (entry as (...args: unknown[]) => string)('sample', 2, 1, '512 MB')
+        : entry
+    assert.equal(
+      cjkRe.test(String(rendered)),
+      false,
+      `en message "${key}" should not contain CJK characters: ${rendered}`
+    )
+  }
+})
+
+test('v0.3 explainWorktree covers all buckets (reclaimable, dirty, ahead, active, main root, remote) in en and zh-CN', () => {
+  const CJK_RE = /[\u4e00-\u9fff]/
+  const baseOccupancy = {
+    status: 'inactive',
+    isWorking: false,
+    liveTerminalCount: 0,
+    activeSessionCount: 0,
+    totalSessionCount: 0,
+    sessions: [],
+    conflict: false,
+    conflictReason: null
+  }
+  const makeItem = (overrides: Partial<WorktreeItem>): WorktreeItem => ({
+    id: 'wt-1',
+    environment: 'local',
+    isRemote: false,
+    repoName: 'acme-app',
+    displayName: 'feat-a',
+    path: '/ws/acme-app/feat-a',
+    branch: 'feat/a',
+    isMainWorktree: false,
+    isArchived: false,
+    bucket: 'reclaimable',
+    dirtyCount: 0,
+    stagedCount: 0,
+    unstagedCount: 0,
+    untrackedCount: 0,
+    aheadCount: 0,
+    baseRef: 'origin/main',
+    idleDays: 5,
+    lastActivityAt: 1_798_000_000_000,
+    sizeBytes: 1024,
+    sizeCached: true,
+    occupancy: baseOccupancy,
+    canDelete: true,
+    deleteBlockedReason: null,
+    ...overrides
+  })
+
+  const cases: Array<{ kind: string; item: WorktreeItem; enMatch: RegExp; zhMatch: RegExp }> = [
+    {
+      kind: 'reclaimable',
+      item: makeItem({ bucket: 'reclaimable', idleDays: 4 }),
+      enMatch: /Clean.*0 unpushed.*idle 4d/,
+      zhMatch: /干净.*0 未推送.*闲置 4 天/
+    },
+    {
+      kind: 'dirty_zombie',
+      item: makeItem({ bucket: 'dirty_zombie', dirtyCount: 5, stagedCount: 1, unstagedCount: 2, untrackedCount: 2, idleDays: 6 }),
+      enMatch: /3 modified, 2 untracked.*\.patch/,
+      zhMatch: /3 项修改、2 项未跟踪.*\.patch/
+    },
+    {
+      kind: 'ahead_branch',
+      item: makeItem({ bucket: 'ahead_branch', aheadCount: 3, baseRef: 'origin/main' }),
+      enMatch: /\+3 unpushed commits vs origin\/main/,
+      zhMatch: /领先 origin\/main 共 \+3 个未推送提交/
+    },
+    {
+      kind: 'active',
+      item: makeItem({
+        bucket: 'active',
+        occupancy: { ...baseOccupancy, status: 'working', isWorking: true, activeSessionCount: 2, liveTerminalCount: 1 }
+      }),
+      enMatch: /2 live sessions.*1 terminal/,
+      zhMatch: /2 个活跃会话.*1 个运行中终端/
+    },
+    {
+      kind: 'main_root',
+      item: makeItem({ isMainWorktree: true, canDelete: false }),
+      enMatch: /Protected main repository/,
+      zhMatch: /受保护主仓/
+    },
+    {
+      kind: 'remote',
+      item: makeItem({ isRemote: true, environment: 'dev-remote', bucket: 'remote', dirtyCount: null, aheadCount: null }),
+      enMatch: /Remote environment.*skipped/,
+      zhMatch: /远端环境.*跳过/
+    }
+  ]
+
+  for (const c of cases) {
+    const enExp = explainWorktree(c.item, 'en')
+    const zhExp = explainWorktree(c.item, 'zh-CN')
+    assert.equal(enExp.kind, c.kind)
+    assert.equal(zhExp.kind, c.kind)
+    assert.match(enExp.text, c.enMatch)
+    assert.equal(CJK_RE.test(enExp.text), false)
+    assert.match(zhExp.text, c.zhMatch)
+  }
+})
+
+test('v0.3 parseGitWorktreeListPorcelain and HygieneService pruneGhostWorktrees detect and safely prune ghosts', async () => {
+  const porcelain = [
+    'worktree /repos/acme',
+    'HEAD 1111111111111111111111111111111111111111',
+    'branch refs/heads/main',
+    '',
+    'worktree /ws/acme/ghost-1',
+    'HEAD 2222222222222222222222222222222222222222',
+    'branch refs/heads/feat/ghost-1',
+    'prunable gitdir file points to non-existent location',
+    '',
+    'worktree /ws/acme/ghost-2',
+    'HEAD 3333333333333333333333333333333333333333',
+    'detached',
+    'prunable'
+  ].join('\n')
+
+  const parsed = parseGitWorktreeListPorcelain(porcelain, 'acme', '/repos/acme')
+  assert.equal(parsed.length, 2)
+  assert.equal(parsed[0].missingPath, '/ws/acme/ghost-1')
+  assert.match(parsed[0].reason, /non-existent/)
+  assert.equal(parsed[1].missingPath, '/ws/acme/ghost-2')
+
+  const nowMs = new Date(2026, 11, 30, 10, 0, 0).getTime()
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-hygiene-ghost-'))
+  let pruned = false
+  const gitCalls: Array<{ cwd: string; args: readonly string[] }> = []
+
+  const mockRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'host' && args[1] === 'list') {
+        return { hosts: [{ kind: 'environment', name: 'remote-box', platform: 'linux' }] } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return {
+          worktrees: [
+            {
+              id: 'wt-main',
+              projectId: 'acme',
+              path: '/repos/acme',
+              branch: 'refs/heads/main',
+              isMainWorktree: true,
+              lastActivityAt: nowMs
+            }
+          ]
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return { worktrees: [] } as T
+      }
+      throw new Error(`Unexpected orca args: ${args.join(' ')}`)
+    },
+    async runGit(cwd: string, args: readonly string[]): Promise<CommandResult> {
+      gitCalls.push({ cwd, args })
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return { stdout: pruned ? 'worktree /repos/acme\nHEAD 111\n' : porcelain, stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'worktree' && args[1] === 'prune') {
+        pruned = true
+        return { stdout: '', stderr: '', exitCode: 0 }
+      }
+      return { stdout: '## main...origin/main\n', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+
+  main.setWorkerTestDeps({
+    runner: mockRunner,
+    isCheckMode: true,
+    now: () => nowMs,
+    serviceOverrides: {
+      workspacesRoot: tmpRoot,
+      appDataRoot: tmpRoot,
+      now: () => nowMs
+    }
+  })
+
+  try {
+    const host = mockHost({ settings: { language: 'en' } })
+    const worker = await mountWorker(main, { host })
+    try {
+      // Remote scan skips prunable probe cleanly
+      const remoteSnap = await worker.request('hygiene.scan', { environment: 'remote-box' })
+      assert.deepEqual(remoteSnap.prunableEntries, [])
+
+      // Local scan detects 2 ghosts and NEVER auto-prunes
+      const localSnap = await worker.request('hygiene.scan', { environment: 'local' })
+      assert.equal(localSnap.prunableEntries?.length, 2)
+      assert.equal(gitCalls.some((c) => c.args[1] === 'prune'), false)
+
+      // Explicit prune RPC runs git worktree prune and pushes refreshed snapshot with 0 ghosts
+      const pruneRes = await worker.request('hygiene.pruneGhostWorktrees', {
+        repoPaths: ['/repos/acme']
+      })
+      assert.equal(pruneRes.ok, true)
+      assert.equal(pruneRes.totalPruned, 2)
+      assert.equal(gitCalls.some((c) => c.args[0] === 'worktree' && c.args[1] === 'prune'), true)
+
+      const updated = worker.posts.find((p) => p.event === 'hygiene.snapshotUpdated')
+        ?.payload as HygieneSnapshot
+      assert.ok(updated)
+      assert.deepEqual(updated.prunableEntries, [])
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    main.setWorkerTestDeps(undefined)
+    await fsp.rm(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('v0.3 Windows file-lock backoff retry succeeds on 2nd attempt and yields actionable hint on exhaustion (single & batch)', async () => {
+  assert.equal(isTransientFileLockError(new Error('EBUSY: resource busy or locked')), true)
+  assert.equal(isTransientFileLockError(new Error('Unable to unlink file: Permission denied')), true)
+  assert.equal(isTransientFileLockError(new Error('git_remove failed: Directory not empty')), true)
+  assert.equal(isTransientFileLockError(new Error('fatal: not a git repository')), false)
+
+  const nowMs = new Date(2026, 11, 30, 11, 0, 0).getTime()
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-hygiene-lock-'))
+  const storeData: Record<string, unknown> = {}
+  const storage = {
+    async get(k: string) {
+      return storeData[k]
+    },
+    async set(k: string, v: unknown) {
+      storeData[k] = v
+    }
+  }
+
+  const attempts = new Map<string, number>()
+  const worktrees = [
+    { id: 'wt-retry-ok', projectId: 'acme', path: path.join(tmpRoot, 'wt-retry-ok'), branch: 'refs/heads/f1', isMainWorktree: false, lastActivityAt: nowMs - 5 * 86_400_000 },
+    { id: 'wt-retry-fail', projectId: 'acme', path: path.join(tmpRoot, 'wt-retry-fail'), branch: 'refs/heads/f2', isMainWorktree: false, lastActivityAt: nowMs - 5 * 86_400_000 },
+    { id: 'wt-after-fail', projectId: 'acme', path: path.join(tmpRoot, 'wt-after-fail'), branch: 'refs/heads/f3', isMainWorktree: false, lastActivityAt: nowMs - 5 * 86_400_000 }
+  ]
+
+  const mockRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'host' && args[1] === 'list') return { hosts: [] } as T
+      if (args[0] === 'worktree' && args[1] === 'list') return { worktrees } as T
+      if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [] } as T
+      if (args[0] === 'worktree' && args[1] === 'rm') {
+        const idArg = args.find((a) => a.startsWith('id:')) ?? ''
+        const id = idArg.slice(3)
+        const count = (attempts.get(id) ?? 0) + 1
+        attempts.set(id, count)
+        if (id === 'wt-retry-ok' && count === 1) {
+          throw new Error('EBUSY: file is being used by another process')
+        }
+        if (id === 'wt-retry-fail') {
+          throw new Error('EPERM: operation not permitted, unlink')
+        }
+        return { branchDeleted: true } as T
+      }
+      throw new Error(`Unexpected args: ${args.join(' ')}`)
+    },
+    async runGit(): Promise<CommandResult> {
+      return { stdout: '## feat...origin/main\n', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+
+  const service = new HygieneService({
+    runner: mockRunner,
+    storage,
+    workspacesRoot: tmpRoot,
+    appDataRoot: tmpRoot,
+    retryDelayMs: 0,
+    now: () => nowMs,
+    getLocale: () => 'en'
+  })
+
+  try {
+    // 1. Single delete: transient EBUSY fails once, succeeds on 2nd attempt with retried=true
+    const singleOk = await service.deleteWorktree({
+      worktreeId: 'wt-retry-ok',
+      path: worktrees[0].path
+    })
+    assert.equal(singleOk.ok, true)
+    assert.equal(singleOk.retried, true)
+    assert.equal(attempts.get('wt-retry-ok'), 2)
+
+    // 2. Single delete: persistent EPERM exhausts retry and throws actionable lock hint
+    attempts.set('wt-retry-fail', 0)
+    await assert.rejects(
+      () =>
+        service.deleteWorktree({
+          worktreeId: 'wt-retry-fail',
+          path: worktrees[1].path
+        }),
+      /File handle lock persisted after retry/
+    )
+    assert.equal(attempts.get('wt-retry-fail'), 2)
+
+    // 3. Batch delete: item 1 retries & succeeds, item 2 fails with lock hint, item 3 still proceeds
+    attempts.clear()
+    const batchRes = await service.batchDeleteWorktrees({
+      environment: 'local',
+      deleteBranch: false,
+      targets: worktrees.map((w) => ({ worktreeId: w.id, path: w.path, displayName: w.id, sizeBytes: 512 }))
+    })
+    assert.equal(batchRes.ok, false)
+    assert.equal(batchRes.succeeded, 2)
+    assert.equal(batchRes.failed, 1)
+    assert.equal(batchRes.results[0].status, 'deleted')
+    assert.equal(batchRes.results[0].retried, true)
+    assert.equal(batchRes.results[1].status, 'failed')
+    assert.match(batchRes.results[1].error ?? '', /File handle lock persisted after retry/)
+    assert.equal(batchRes.results[2].status, 'deleted')
+  } finally {
+    await fsp.rm(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('v0.3 read-only SQLite DB discovery/advisory and statfs low-disk warning (with unknown & disabled=0 handling)', async () => {
+  assert.equal(isOrcaDatabaseFileName('agent-session-domain.db'), true)
+  assert.equal(isOrcaDatabaseFileName('agent-session-domain.db-wal'), true)
+  assert.equal(isOrcaDatabaseFileName('agent-session-journal.db-shm'), true)
+  assert.equal(isOrcaDatabaseFileName('settings.json'), false)
+
+  assert.equal(
+    classifyOrcaDatabase({ name: 'agent-session-domain.db', sizeBytes: 600 * 1024 * 1024, idleDays: 0 }).advisory,
+    'large'
+  )
+  assert.equal(
+    classifyOrcaDatabase({ name: 'agent-session-journal.db', sizeBytes: 250 * 1024 * 1024, idleDays: 14 }).advisory,
+    'stale_journal'
+  )
+  assert.equal(
+    classifyOrcaDatabase({ name: 'small.db', sizeBytes: 2 * 1024 * 1024, idleDays: 1 }).advisory,
+    'none'
+  )
+
+  const GB = 1024 * 1024 * 1024
+  assert.equal(isLowFreeDisk(10 * GB, 15), true)
+  assert.equal(isLowFreeDisk(20 * GB, 15), false)
+  assert.equal(isLowFreeDisk(null, 15), false)
+  assert.equal(isLowFreeDisk(undefined, 15), false)
+  assert.equal(isLowFreeDisk(1 * GB, 0), false)
+
+  const nowMs = new Date(2026, 11, 30, 12, 0, 0).getTime()
+  const mockFs = {
+    async stat(target: string) {
+      if (target.endsWith('agent-session-domain.db')) {
+        return { size: 620 * 1024 * 1024, mtimeMs: nowMs - 86_400_000, isDirectory: () => false }
+      }
+      if (target.endsWith('agent-session-journal.db')) {
+        return { size: 260 * 1024 * 1024, mtimeMs: nowMs - 15 * 86_400_000, isDirectory: () => false }
+      }
+      return { size: 0, mtimeMs: nowMs, isDirectory: () => true }
+    },
+    async lstat() {
+      return { size: 0, mtimeMs: nowMs, isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false }
+    },
+    async readdirWithTypes(target: string) {
+      if (target === '/mock-appdata') {
+        return [
+          { name: 'agent-session-domain.db', isDirectory: () => false, isFile: () => true, isSymbolicLink: () => false },
+          { name: 'agent-session-journal.db', isDirectory: () => false, isFile: () => true, isSymbolicLink: () => false },
+          { name: 'Cache', isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false }
+        ]
+      }
+      return []
+    },
+    async statfs() {
+      // 8 GB free
+      return { bsize: 4096, bavail: (8 * GB) / 4096, blocks: (100 * GB) / 4096 }
+    }
+  }
+
+  const mockRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'host' && args[1] === 'list') return { hosts: [] } as T
+      if (args[0] === 'worktree' && args[1] === 'list') return { worktrees: [] } as T
+      if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [] } as T
+      throw new Error(`Unexpected orca args: ${args.join(' ')}`)
+    },
+    async runGit(): Promise<CommandResult> {
+      return { stdout: '', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+
+  // 1. Low disk active (8 GB < 15 GB) + 2 SQLite DBs discovered read-only
+  main.setWorkerTestDeps({
+    runner: mockRunner,
+    isCheckMode: true,
+    now: () => nowMs,
+    serviceOverrides: {
+      fsAdapter: mockFs,
+      workspacesRoot: '/mock-ws',
+      appDataRoot: '/mock-appdata',
+      now: () => nowMs
+    }
+  })
+
+  try {
+    const host = mockHost({ settings: { language: 'en', lowDiskWarningGB: 15 } })
+    const worker = await mountWorker(main, { host })
+    try {
+      const snap = await worker.request('hygiene.scan', { forceRefresh: true })
+      assert.equal(snap.storage.orcaDatabases?.length, 2)
+      assert.equal(snap.storage.orcaDatabases?.[0].name, 'agent-session-domain.db')
+      assert.equal(snap.storage.orcaDatabases?.[0].advisory, 'large')
+      assert.equal(snap.storage.orcaDatabases?.[1].name, 'agent-session-journal.db')
+      assert.equal(snap.storage.orcaDatabases?.[1].advisory, 'stale_journal')
+      assert.equal(snap.storage.freeDiskBytes, 8 * GB)
+      assert.equal(snap.storage.lowDiskWarningGB, 15)
+      assert.equal(snap.storage.lowDiskWarningActive, true)
+
+      const bar = host.callsOf('statusBar.update').at(-1) as { tooltip: string }
+      assert.match(bar.tooltip, /Low disk: 8\.0 GB free/)
+    } finally {
+      await worker.deactivate()
+    }
+
+    // 1b. Setting lowDiskWarningGB=0 disables warning without fabricating 0 free bytes
+    const hostDisabled = mockHost({ settings: { language: 'en', lowDiskWarningGB: 0 } })
+    const workerDisabled = await mountWorker(main, { host: hostDisabled })
+    try {
+      const snapDisabled = await workerDisabled.request('hygiene.scan', { forceRefresh: true })
+      assert.equal(snapDisabled.storage.freeDiskBytes, 8 * GB)
+      assert.equal(snapDisabled.storage.lowDiskWarningGB, 0)
+      assert.equal(snapDisabled.storage.lowDiskWarningActive, false)
+    } finally {
+      await workerDisabled.deactivate()
+    }
+
+    // 2. When statfs throws/unavailable, freeDiskBytes degrades to null (NEVER 0)
+    const serviceNoStatfs = new HygieneService({
+      runner: mockRunner,
+      storage: { async get() { return undefined }, async set() {} },
+      fsAdapter: {
+        ...mockFs,
+        async statfs() {
+          throw new Error('ENOSYS')
+        }
+      },
+      workspacesRoot: '/mock-ws',
+      appDataRoot: '/mock-appdata',
+      now: () => nowMs
+    })
+    const degradedSnap = await serviceNoStatfs.scanFast({ skipBackgroundScan: true })
+    assert.equal(degradedSnap.storage.freeDiskBytes, null)
+  } finally {
+    main.setWorkerTestDeps(undefined)
   }
 })

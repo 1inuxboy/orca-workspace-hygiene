@@ -3,6 +3,7 @@
 // dynamic status bar updates, and pushes async disk-size updates.
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { type CommandRunner, NodeCommandRunner } from './cli.ts'
+import { DEFAULT_LOW_DISK_WARNING_GB, isLowFreeDisk } from './domain.ts'
 import { HygieneService, type HygieneServiceOptions } from './hygiene-service.ts'
 import {
   detectFallbackSystemLocale,
@@ -276,7 +277,21 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { ...snapshot, reminder: remoteReminder }
     }
 
-    latestLocalSnapshot = snapshot
+    const lowDiskWarningGB =
+      typeof settings.lowDiskWarningGB === 'number'
+        ? settings.lowDiskWarningGB
+        : DEFAULT_LOW_DISK_WARNING_GB
+    const lowDiskWarningActive = isLowFreeDisk(snapshot.storage.freeDiskBytes, lowDiskWarningGB)
+    const enrichedSnapshot: HygieneSnapshot = {
+      ...snapshot,
+      storage: {
+        ...snapshot.storage,
+        lowDiskWarningGB,
+        lowDiskWarningActive
+      }
+    }
+
+    latestLocalSnapshot = enrichedSnapshot
     const today = getLocalDateKey(nowMs)
     let persistedChanged = false
 
@@ -290,7 +305,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     let reminder = evaluateDailyReminder({
-      snapshot,
+      snapshot: enrichedSnapshot,
       settings,
       persisted,
       now: nowMs,
@@ -313,7 +328,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       persistedChanged = true
       reminder = evaluateDailyReminder({
-        snapshot,
+        snapshot: enrichedSnapshot,
         settings,
         persisted,
         now: nowMs,
@@ -334,8 +349,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       await writePersistedReminder(persisted)
     }
 
-    await applyStatusBar(computeStatusBarUpdate(snapshot, reminder, locale))
-    return { ...snapshot, reminder }
+    await applyStatusBar(computeStatusBarUpdate(enrichedSnapshot, reminder, locale))
+    return { ...enrichedSnapshot, reminder }
   }
 
   const handleAsyncSizesUpdated = async (payload: SizesUpdatedPayload): Promise<void> => {
@@ -357,6 +372,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (disposed) return
     orca.panels.post('hygiene.sizesUpdated', {
       ...payload,
+      storage: enriched.storage,
       reminder: enriched.reminder
     })
   }
@@ -527,6 +543,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   track(
+    orca.panels.handle('hygiene.pruneGhostWorktrees', async (input) => {
+      const result = await service.pruneGhostWorktrees(input)
+      const refreshed = await service.scanFast({ forceRefresh: false })
+      const enriched = await evaluateAndSyncLocal(refreshed, { afterMutation: true })
+      orca.panels.post('hygiene.snapshotUpdated', enriched)
+      return result
+    })
+  )
+
+  track(
     orca.panels.handle('hygiene.cleanAppDataCache', async (input) => {
       const result = await service.cleanAppDataCache(input.dirName)
       if (result.ok) {
@@ -602,6 +628,24 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (disposed || !latestLocalSnapshot) return
           const locale = getActiveLocale()
           const persisted = await readPersistedReminder()
+          const lowDiskWarningGB =
+            typeof settings.lowDiskWarningGB === 'number'
+              ? settings.lowDiskWarningGB
+              : DEFAULT_LOW_DISK_WARNING_GB
+          const lowDiskWarningActive = isLowFreeDisk(
+            latestLocalSnapshot.storage.freeDiskBytes,
+            lowDiskWarningGB
+          )
+          const prevLowDiskGB = latestLocalSnapshot.storage.lowDiskWarningGB
+          const prevLowDiskActive = latestLocalSnapshot.storage.lowDiskWarningActive
+          latestLocalSnapshot = {
+            ...latestLocalSnapshot,
+            storage: {
+              ...latestLocalSnapshot.storage,
+              lowDiskWarningGB,
+              lowDiskWarningActive
+            }
+          }
           const reminder = evaluateDailyReminder({
             snapshot: latestLocalSnapshot,
             settings,
@@ -612,6 +656,9 @@ export default function activate(orca: OrcaWorkerApi): void {
           await applyStatusBar(computeStatusBarUpdate(latestLocalSnapshot, reminder, locale))
           if (disposed) return
           orca.panels.post('hygiene.reminderUpdated', reminder)
+          if (prevLowDiskGB !== lowDiskWarningGB || prevLowDiskActive !== lowDiskWarningActive) {
+            orca.panels.post('hygiene.snapshotUpdated', { ...latestLocalSnapshot, reminder })
+          }
         })()
       })
       track(settingsDisposable)

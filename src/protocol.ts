@@ -92,6 +92,18 @@ export type AppDataDirEntry = {
   note: string
 }
 
+export type OrcaDatabaseAdvisory = 'none' | 'large' | 'stale_journal'
+
+export type OrcaDatabaseEntry = {
+  name: string
+  path: string
+  sizeBytes: number
+  mtimeMs: number
+  idleDays: number
+  isLegacyJournal: boolean
+  advisory: OrcaDatabaseAdvisory
+}
+
 export type StorageOverview = {
   workspacesRoot: string
   workspacesTotalBytes: number | null
@@ -99,10 +111,39 @@ export type StorageOverview = {
   appDataRoot: string
   appDataTotalBytes: number | null
   appDataTopDirs: AppDataDirEntry[]
+  orcaDatabases?: OrcaDatabaseEntry[]
+  freeDiskBytes?: number | null
+  lowDiskWarningGB?: number
+  lowDiskWarningActive?: boolean
   scanning: boolean
   scannedAt: number | null
   cacheHits: number
   cacheMisses: number
+}
+
+export type PrunableWorktreeEntry = {
+  repoName: string
+  repoPath: string
+  missingPath: string
+  reason: string
+}
+
+export type PruneGhostRepoResult = {
+  repoName: string
+  repoPath: string
+  ok: boolean
+  prunedCount: number
+  detail: string
+}
+
+export type PruneGhostWorktreesResult = {
+  ok: boolean
+  totalRepos: number
+  succeededRepos: number
+  failedRepos: number
+  totalPruned: number
+  results: PruneGhostRepoResult[]
+  detail: string
 }
 
 export type OperationLogEntry = {
@@ -112,6 +153,7 @@ export type OperationLogEntry = {
     | 'delete_worktree'
     | 'backup_and_delete'
     | 'batch_delete_worktree'
+    | 'prune_ghost_worktrees'
     | 'clean_cache'
     | 'open_folder'
   target: string
@@ -139,6 +181,7 @@ export type DailyReminderSettings = {
   reminderHour: number
   minReclaimableCount: number
   minReclaimableMB: number
+  lowDiskWarningGB?: number
 }
 
 export type PersistedDailyReminderState = {
@@ -173,6 +216,7 @@ export type HygieneSnapshot = {
   scannedAt: number
   scanDurationMs: number
   worktrees: WorktreeItem[]
+  prunableEntries?: PrunableWorktreeEntry[]
   counts: HygieneCounts
   storage: StorageOverview
   logs: OperationLogEntry[]
@@ -194,6 +238,7 @@ export type DeleteWorktreeResult = {
   path: string
   patchPath: string | null
   branchDeleted: boolean | null
+  retried?: boolean
   detail: string
 }
 
@@ -220,6 +265,7 @@ export type BatchDeleteItemResult = {
   status: 'deleted' | 'failed'
   sizeBytes: number | null
   branchDeleted: boolean | null
+  retried?: boolean
   detail: string
   error: string | null
 }
@@ -289,6 +335,11 @@ declare module 'orca' {
     'hygiene.batchDeleteWorktrees': {
       input: BatchDeleteWorktreesInput
       output: BatchDeleteWorktreesResult
+    }
+    /** Runs git worktree prune on local repos that have prunable ghost entries. */
+    'hygiene.pruneGhostWorktrees': {
+      input: { repoPaths?: string[] } | undefined
+      output: PruneGhostWorktreesResult
     }
     /** Opens a folder in the OS file manager. */
     'hygiene.openFolder': { input: { path: string }; output: { ok: boolean; detail: string } }

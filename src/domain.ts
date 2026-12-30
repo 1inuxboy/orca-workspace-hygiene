@@ -3,6 +3,8 @@ import type {
   DirtyFileEntry,
   EnvironmentOption,
   HygieneCounts,
+  OrcaDatabaseAdvisory,
+  PrunableWorktreeEntry,
   SessionSummary,
   WorktreeBucket,
   WorktreeItem,
@@ -630,4 +632,113 @@ export function evaluateBatchDeleteGuard(
     }
   }
   return { allowed: true, reason: null }
+}
+
+// --- v0.3: Ghost prunable worktrees, Windows file-lock detection, Read-Only SQLite & Free Disk ---
+
+export const ORCA_DB_LARGE_THRESHOLD_BYTES = 500 * 1024 * 1024
+export const ORCA_LEGACY_JOURNAL_THRESHOLD_BYTES = 200 * 1024 * 1024
+export const ORCA_LEGACY_JOURNAL_STALE_DAYS = 7
+export const DEFAULT_LOW_DISK_WARNING_GB = 15
+
+/**
+ * Parses `git worktree list --porcelain` output and returns entries marked `prunable`.
+ */
+export function parseGitWorktreeListPorcelain(
+  stdout: string,
+  repoName: string,
+  repoPath: string
+): PrunableWorktreeEntry[] {
+  const entries: PrunableWorktreeEntry[] = []
+  const blocks = stdout.split(/\r?\n\r?\n/)
+  for (const rawBlock of blocks) {
+    const lines = rawBlock
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+    if (lines.length === 0) continue
+
+    let worktreePath = ''
+    let prunableReason: string | null = null
+
+    for (const line of lines) {
+      if (line.startsWith('worktree ')) {
+        worktreePath = line.slice('worktree '.length).trim()
+      } else if (line === 'prunable') {
+        prunableReason = 'gitdir file points to non-existent location'
+      } else if (line.startsWith('prunable ')) {
+        prunableReason = line.slice('prunable '.length).trim() || 'prunable'
+      }
+    }
+
+    if (worktreePath && prunableReason !== null) {
+      entries.push({
+        repoName,
+        repoPath,
+        missingPath: worktreePath,
+        reason: prunableReason
+      })
+    }
+  }
+  return entries
+}
+
+const TRANSIENT_FILE_LOCK_PATTERNS: readonly RegExp[] = [
+  /\bEBUSY\b/i,
+  /\bEPERM\b/i,
+  /\bEACCES\b/i,
+  /permission denied/i,
+  /unable to unlink/i,
+  /git_remove/i,
+  /being used by another process/i,
+  /directory not empty/i,
+  /resource busy/i
+]
+
+export function isTransientFileLockError(err: unknown): boolean {
+  const text =
+    err instanceof Error
+      ? `${err.message} ${String((err as { stderr?: unknown }).stderr ?? '')}`
+      : String(err ?? '')
+  return TRANSIENT_FILE_LOCK_PATTERNS.some((pattern) => pattern.test(text))
+}
+
+const ORCA_DB_FILE_PATTERN = /\.(db|db-wal|db-shm)$/i
+
+export function isOrcaDatabaseFileName(name: string): boolean {
+  const trimmed = name.trim()
+  if (!trimmed) return false
+  return ORCA_DB_FILE_PATTERN.test(trimmed)
+}
+
+export function classifyOrcaDatabase(entry: {
+  name: string
+  sizeBytes: number
+  idleDays: number
+}): { isLegacyJournal: boolean; advisory: OrcaDatabaseAdvisory } {
+  const isLegacyJournal = entry.name.toLowerCase() === 'agent-session-journal.db'
+  if (
+    isLegacyJournal &&
+    entry.sizeBytes >= ORCA_LEGACY_JOURNAL_THRESHOLD_BYTES &&
+    entry.idleDays >= ORCA_LEGACY_JOURNAL_STALE_DAYS
+  ) {
+    return { isLegacyJournal: true, advisory: 'stale_journal' }
+  }
+  if (entry.sizeBytes >= ORCA_DB_LARGE_THRESHOLD_BYTES) {
+    return { isLegacyJournal, advisory: 'large' }
+  }
+  return { isLegacyJournal, advisory: 'none' }
+}
+
+export function isLowFreeDisk(
+  freeDiskBytes: number | null | undefined,
+  thresholdGB: number
+): boolean {
+  if (!Number.isFinite(thresholdGB) || thresholdGB <= 0) {
+    return false
+  }
+  if (typeof freeDiskBytes !== 'number' || !Number.isFinite(freeDiskBytes) || freeDiskBytes < 0) {
+    return false
+  }
+  return freeDiskBytes < thresholdGB * 1024 * 1024 * 1024
 }

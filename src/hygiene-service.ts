@@ -23,6 +23,7 @@ import {
   assertWorktreeDeleteAllowed,
   buildEnvironmentArgs,
   classifyAppDataDir,
+  classifyOrcaDatabase,
   classifyWorktreeBucket,
   computeCounts,
   computeIdleDays,
@@ -31,9 +32,12 @@ import {
   evaluateDeleteGuard,
   evaluateOccupancy,
   formatFreedSpaceSummary,
+  isOrcaDatabaseFileName,
+  isTransientFileLockError,
   normalizeEnvironment,
   normalizeFsPath,
   parseGitPorcelain,
+  parseGitWorktreeListPorcelain,
   parseHostListEnvironments,
   stripRefsHeads
 } from './domain.ts'
@@ -51,6 +55,10 @@ import type {
   EnvironmentOption,
   HygieneSnapshot,
   OperationLogEntry,
+  OrcaDatabaseEntry,
+  PrunableWorktreeEntry,
+  PruneGhostRepoResult,
+  PruneGhostWorktreesResult,
   RepoStorageEntry,
   SizesUpdatedPayload,
   StorageOverview,
@@ -89,6 +97,7 @@ export type HygieneServiceOptions = {
   appDataRoot?: string
   workspacesRoot?: string
   backupRoot?: string
+  retryDelayMs?: number
   now?: () => number
   getLocale?: () => SupportedLocale
   onSizesUpdated?: (payload: SizesUpdatedPayload) => void
@@ -136,6 +145,7 @@ export class HygieneService {
   private readonly appDataRoot: string
   private readonly defaultWorkspacesRoot: string
   private readonly backupRoot: string
+  private readonly retryDelayMs: number
   private readonly now: () => number
   private readonly getLocale: () => SupportedLocale
   private readonly onSizesUpdated?: (payload: SizesUpdatedPayload) => void
@@ -145,6 +155,7 @@ export class HygieneService {
   private cacheLoaded = false
   private bgScanToken = 0
   private lastWorktrees: WorktreeItem[] = []
+  private lastPrunableEntries: PrunableWorktreeEntry[] = []
 
   constructor(options: HygieneServiceOptions) {
     this.getLocale = options.getLocale ?? (() => 'en')
@@ -154,6 +165,10 @@ export class HygieneService {
     this.appDataRoot = options.appDataRoot ?? resolveOrcaAppDataRoot()
     this.defaultWorkspacesRoot = options.workspacesRoot ?? resolveDefaultWorkspacesRoot()
     this.backupRoot = options.backupRoot ?? resolveDefaultBackupRoot()
+    this.retryDelayMs =
+      typeof options.retryDelayMs === 'number' && options.retryDelayMs >= 0
+        ? options.retryDelayMs
+        : 900
     this.now = options.now ?? (() => Date.now())
     this.onSizesUpdated = options.onSizesUpdated
     this.logFn = options.log
@@ -460,6 +475,9 @@ export class HygieneService {
         appDataRoot: '',
         appDataTotalBytes: null,
         appDataTopDirs: [],
+        orcaDatabases: [],
+        freeDiskBytes: null,
+        lowDiskWarningActive: false,
         scanning: false,
         scannedAt: null,
         cacheHits: 0,
@@ -473,6 +491,7 @@ export class HygieneService {
         scannedAt: this.now(),
         scanDurationMs: Math.max(0, this.now() - startedAt),
         worktrees,
+        prunableEntries: [],
         counts: computeCounts(worktrees),
         storage: remoteStorage,
         logs,
@@ -481,10 +500,15 @@ export class HygieneService {
     }
 
     const workspacesRoot = inferWorkspacesRootFromList(rawWorktrees, this.defaultWorkspacesRoot)
-    const [wsRepoDirs, appDataDirNames] = await Promise.all([
-      this.listTopDirNames(workspacesRoot),
-      this.listTopDirNames(this.appDataRoot)
-    ])
+    const [wsRepoDirs, appDataDirNames, prunableEntries, orcaDatabases, freeDiskBytes] =
+      await Promise.all([
+        this.listTopDirNames(workspacesRoot),
+        this.listTopDirNames(this.appDataRoot),
+        this.scanPrunableWorktrees(rawWorktrees),
+        this.inspectOrcaDatabases(nowMs),
+        this.inspectFreeDiskBytes()
+      ])
+    this.lastPrunableEntries = prunableEntries
 
     const wtCountByRepo = new Map<string, number>()
     for (const wt of worktrees) {
@@ -527,6 +551,8 @@ export class HygieneService {
       appDataRoot: this.appDataRoot,
       appDataTotalBytes: sumKnownBytes(appDataTopDirs.map((d) => d.sizeBytes)),
       appDataTopDirs: sortByBytesDesc(appDataTopDirs).slice(0, 20),
+      orcaDatabases,
+      freeDiskBytes,
       scanning: !options?.skipBackgroundScan,
       scannedAt: null,
       cacheHits: 0,
@@ -541,6 +567,7 @@ export class HygieneService {
       scannedAt: this.now(),
       scanDurationMs: Math.max(0, this.now() - startedAt),
       worktrees,
+      prunableEntries,
       counts: computeCounts(worktrees),
       storage,
       logs,
@@ -555,11 +582,264 @@ export class HygieneService {
         wsRepoDirs,
         wtCountByRepo,
         appDataDirNames,
+        orcaDatabases,
+        freeDiskBytes,
         forceRefresh: Boolean(options?.forceRefresh)
       })
     }
 
     return snapshot
+  }
+
+  private async scanPrunableWorktrees(
+    rawWorktrees: readonly RawListWorktree[]
+  ): Promise<PrunableWorktreeEntry[]> {
+    // Deduplicate one probe root per repository (prefer main worktree checkout).
+    const repoTargets = new Map<string, { repoName: string; repoPath: string; isMain: boolean }>()
+    for (const wt of rawWorktrees) {
+      const repoName = deriveRepoName(wt.projectId, wt.path)
+      const key = repoName.toLowerCase()
+      const existing = repoTargets.get(key)
+      if (!existing || (wt.isMainWorktree && !existing.isMain)) {
+        repoTargets.set(key, {
+          repoName,
+          repoPath: wt.path,
+          isMain: Boolean(wt.isMainWorktree)
+        })
+      }
+    }
+
+    const targets = [...repoTargets.values()]
+    if (targets.length === 0) return []
+
+    const perRepo = await mapWithConcurrency(targets, 4, async (target) => {
+      try {
+        const res = await this.runner.runGit(
+          target.repoPath,
+          ['worktree', 'list', '--porcelain'],
+          5_000
+        )
+        if (res.exitCode !== 0 || !res.stdout) return []
+        return parseGitWorktreeListPorcelain(res.stdout, target.repoName, target.repoPath)
+      } catch {
+        return []
+      }
+    })
+
+    const deduped = new Map<string, PrunableWorktreeEntry>()
+    for (const list of perRepo) {
+      for (const entry of list) {
+        const key = normalizeFsPath(entry.missingPath)
+        if (!deduped.has(key)) {
+          deduped.set(key, entry)
+        }
+      }
+    }
+    return [...deduped.values()]
+  }
+
+  /**
+   * Read-only inspection of top-level SQLite DB files in Orca AppData via fs.stat ONLY.
+   * NEVER opens SQLite connections, NEVER modifies, vacuums, or deletes any DB file.
+   */
+  private async inspectOrcaDatabases(nowMs: number): Promise<OrcaDatabaseEntry[]> {
+    try {
+      const entries = await this.fsAdapter.readdirWithTypes(this.appDataRoot)
+      const dbFiles = entries.filter((e) => e.isFile() && isOrcaDatabaseFileName(e.name))
+      if (dbFiles.length === 0) return []
+
+      const results = await Promise.all(
+        dbFiles.map(async (entry) => {
+          const fullPath = path.join(this.appDataRoot, entry.name)
+          try {
+            const st = await this.fsAdapter.stat(fullPath)
+            const idleDays = computeIdleDays(st.mtimeMs, nowMs)
+            const cls = classifyOrcaDatabase({
+              name: entry.name,
+              sizeBytes: st.size,
+              idleDays
+            })
+            return {
+              name: entry.name,
+              path: fullPath,
+              sizeBytes: st.size,
+              mtimeMs: st.mtimeMs,
+              idleDays,
+              isLegacyJournal: cls.isLegacyJournal,
+              advisory: cls.advisory
+            } satisfies OrcaDatabaseEntry
+          } catch {
+            return null
+          }
+        })
+      )
+
+      return results
+        .filter((item): item is OrcaDatabaseEntry => item !== null)
+        .sort((a, b) => b.sizeBytes - a.sizeBytes)
+    } catch {
+      return []
+    }
+  }
+
+  private async inspectFreeDiskBytes(): Promise<number | null> {
+    if (typeof this.fsAdapter.statfs !== 'function') {
+      return null
+    }
+    try {
+      const fsInfo = await this.fsAdapter.statfs(this.appDataRoot)
+      const free = fsInfo.bavail * fsInfo.bsize
+      if (Number.isFinite(free) && free >= 0 && fsInfo.bsize > 0) {
+        return free
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+
+  private async removeWorktreeWithLockRetry(
+    rmArgs: readonly string[],
+    isRemote: boolean
+  ): Promise<{ branchDeleted: boolean | null; retried: boolean }> {
+    const parseBranchDeleted = (res: { branchDeleted?: boolean } | undefined): boolean | null =>
+      typeof res?.branchDeleted === 'boolean' ? res.branchDeleted : null
+
+    try {
+      const rmRes = await this.runner.runOrcaJson<{ branchDeleted?: boolean }>(rmArgs, 20_000)
+      return { branchDeleted: parseBranchDeleted(rmRes), retried: false }
+    } catch (err) {
+      if (isRemote || !isTransientFileLockError(err)) {
+        throw err
+      }
+      if (this.retryDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, this.retryDelayMs))
+      }
+      try {
+        const retryRes = await this.runner.runOrcaJson<{ branchDeleted?: boolean }>(rmArgs, 20_000)
+        return { branchDeleted: parseBranchDeleted(retryRes), retried: true }
+      } catch (retryErr) {
+        if (isTransientFileLockError(retryErr)) {
+          const m = getMessages(this.getLocale())
+          const rawMsg = retryErr instanceof Error ? retryErr.message : String(retryErr)
+          const hinted = new Error(m.deleteFileLockHint(rawMsg)) as Error & { code?: string }
+          const existingCode = (retryErr as { code?: unknown })?.code
+          hinted.code = typeof existingCode === 'string' && existingCode ? existingCode : 'file_locked'
+          throw hinted
+        }
+        throw retryErr
+      }
+    }
+  }
+
+  async pruneGhostWorktrees(input?: {
+    repoPaths?: string[]
+  }): Promise<PruneGhostWorktreesResult> {
+    const locale = this.getLocale()
+    const m = getMessages(locale)
+
+    const targetMap = new Map<string, { repoName: string; repoPath: string }>()
+    if (Array.isArray(input?.repoPaths) && input.repoPaths.length > 0) {
+      for (const rawPath of input.repoPaths) {
+        if (typeof rawPath !== 'string' || !rawPath.trim()) continue
+        const key = normalizeFsPath(rawPath)
+        const known = this.lastPrunableEntries.find((e) => normalizeFsPath(e.repoPath) === key)
+        targetMap.set(key, {
+          repoName: known?.repoName ?? deriveRepoName(null, rawPath),
+          repoPath: rawPath
+        })
+      }
+    } else {
+      for (const entry of this.lastPrunableEntries) {
+        const key = normalizeFsPath(entry.repoPath)
+        if (!targetMap.has(key)) {
+          targetMap.set(key, { repoName: entry.repoName, repoPath: entry.repoPath })
+        }
+      }
+    }
+
+    const targets = [...targetMap.values()]
+    if (targets.length === 0) {
+      return {
+        ok: true,
+        totalRepos: 0,
+        succeededRepos: 0,
+        failedRepos: 0,
+        totalPruned: 0,
+        results: [],
+        detail: m.ghostPruneNoneToPrune
+      }
+    }
+
+    const results: PruneGhostRepoResult[] = []
+    let succeededRepos = 0
+    let failedRepos = 0
+    let totalPruned = 0
+
+    for (const target of targets) {
+      const preList = await this.runner.runGit(
+        target.repoPath,
+        ['worktree', 'list', '--porcelain'],
+        5_000
+      )
+      const beforeEntries =
+        preList.exitCode === 0
+          ? parseGitWorktreeListPorcelain(preList.stdout, target.repoName, target.repoPath)
+          : []
+      const expectedPruned = beforeEntries.length
+
+      const pruneRes = await this.runner.runGit(target.repoPath, ['worktree', 'prune'], 10_000)
+      if (pruneRes.exitCode === 0) {
+        succeededRepos += 1
+        totalPruned += expectedPruned
+        const detail = m.ghostPruneRepoSuccess(target.repoName, expectedPruned)
+        results.push({
+          repoName: target.repoName,
+          repoPath: target.repoPath,
+          ok: true,
+          prunedCount: expectedPruned,
+          detail
+        })
+        await this.appendLog({
+          action: 'prune_ghost_worktrees',
+          target: target.repoPath,
+          ok: true,
+          detail
+        })
+      } else {
+        failedRepos += 1
+        const errText = pruneRes.stderr.trim() || pruneRes.stdout.trim() || `exit ${pruneRes.exitCode}`
+        const detail = m.ghostPruneRepoFailed(target.repoName, errText)
+        results.push({
+          repoName: target.repoName,
+          repoPath: target.repoPath,
+          ok: false,
+          prunedCount: 0,
+          detail
+        })
+        await this.appendLog({
+          action: 'prune_ghost_worktrees',
+          target: target.repoPath,
+          ok: false,
+          detail
+        })
+      }
+    }
+
+    const detail =
+      failedRepos === 0
+        ? m.ghostPruneSummarySuccess(totalPruned, succeededRepos)
+        : m.ghostPruneSummaryPartial(totalPruned, succeededRepos, failedRepos)
+
+    return {
+      ok: failedRepos === 0,
+      totalRepos: targets.length,
+      succeededRepos,
+      failedRepos,
+      totalPruned,
+      results,
+      detail
+    }
   }
 
   private startBackgroundSizeScan(params: {
@@ -569,6 +849,8 @@ export class HygieneService {
     wsRepoDirs: string[]
     wtCountByRepo: Map<string, number>
     appDataDirNames: string[]
+    orcaDatabases: OrcaDatabaseEntry[]
+    freeDiskBytes: number | null
     forceRefresh: boolean
   }): void {
     const token = params.scanId
@@ -617,6 +899,8 @@ export class HygieneService {
           appDataRoot: this.appDataRoot,
           appDataTotalBytes: sumKnownBytes(sortedAppData.map((d) => d.sizeBytes)),
           appDataTopDirs: sortedAppData.slice(0, 20),
+          orcaDatabases: params.orcaDatabases,
+          freeDiskBytes: params.freeDiskBytes,
           scanning,
           scannedAt: scanning ? null : this.now(),
           cacheHits,
@@ -885,11 +1169,11 @@ export class HygieneService {
     }
 
     let branchDeleted: boolean | null = null
+    let retried = false
     try {
-      const rmRes = await this.runner.runOrcaJson<{ branchDeleted?: boolean }>(rmArgs, 20_000)
-      if (typeof rmRes?.branchDeleted === 'boolean') {
-        branchDeleted = rmRes.branchDeleted
-      }
+      const rmRes = await this.removeWorktreeWithLockRetry(rmArgs, isRemote)
+      branchDeleted = rmRes.branchDeleted
+      retried = rmRes.retried
     } catch (err) {
       const detail = m.deleteWorktreeFailed(environment, String(err))
       await this.appendLog({
@@ -907,6 +1191,7 @@ export class HygieneService {
     }
 
     const detailParts = [m.worktreeRemoved(environment, path.basename(input.path))]
+    if (retried) detailParts.push(m.deleteRetriedSuffix)
     if (patchPath) detailParts.push(m.backupLabel(patchPath))
     if (input.deleteBranch) {
       detailParts.push(branchDeleted === true ? m.branchDeletedSafely : m.branchKeptProtected)
@@ -926,6 +1211,7 @@ export class HygieneService {
       path: input.path,
       patchPath,
       branchDeleted,
+      retried,
       detail
     }
   }
@@ -1102,9 +1388,9 @@ export class HygieneService {
       }
 
       try {
-        const rmRes = await this.runner.runOrcaJson<{ branchDeleted?: boolean }>(rmArgs, 20_000)
-        const branchDeleted =
-          typeof rmRes?.branchDeleted === 'boolean' ? rmRes.branchDeleted : null
+        const rmRes = await this.removeWorktreeWithLockRetry(rmArgs, false)
+        const branchDeleted = rmRes.branchDeleted
+        const retried = rmRes.retried
 
         delete this.diskCache[normalizeCacheKey(livePath)]
         cacheDirty = true
@@ -1116,6 +1402,7 @@ export class HygieneService {
         }
 
         const detailParts = [m.batchReclaimedLog(displayName)]
+        if (retried) detailParts.push(m.deleteRetriedSuffix)
         if (deleteBranch) {
           detailParts.push(
             branchDeleted === true ? m.branchDeletedSafely : m.branchKeptProtected
@@ -1133,6 +1420,7 @@ export class HygieneService {
           status: 'deleted',
           sizeBytes: knownSize,
           branchDeleted,
+          retried,
           detail,
           error: null
         })
