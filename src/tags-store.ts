@@ -79,10 +79,18 @@ export function sanitizeTagsState(raw: unknown): WorktreeTagsState {
   return out
 }
 
+function makeCorruptTagsError(detail: string): Error & { code: string } {
+  const err = new Error(
+    `Corrupt tags/pins store payload (${detail}); refusing to assume unpinned state.`
+  ) as Error & { code: string }
+  err.code = 'corrupt_storage'
+  return err
+}
+
 /**
  * Strict fail-closed loader used by destructive paths (batch/single delete & mutations).
- * Throws on storage read failure or corrupt non-null/non-object payloads so callers never
- * assume an unpinned state or overwrite existing tags/pins.
+ * Strictly validates EVERY key and nested entry (never silently drops malformed entries)
+ * so callers fail closed instead of assuming an unpinned state or overwriting existing data.
  */
 export async function loadTagsStateStrict(storage: SimpleKeyValueStore): Promise<WorktreeTagsState> {
   const raw = await storage.get(STORAGE_KEY_TAGS_PINS)
@@ -90,18 +98,70 @@ export async function loadTagsStateStrict(storage: SimpleKeyValueStore): Promise
     return {}
   }
   if (typeof raw !== 'object' || Array.isArray(raw)) {
-    const err = new Error(
-      'Corrupt tags/pins store payload; refusing to assume unpinned state.'
-    ) as Error & { code?: string }
-    err.code = 'corrupt_storage'
-    throw err
+    throw makeCorruptTagsError('root value must be an object')
   }
-  return sanitizeTagsState(raw)
+
+  const out: WorktreeTagsState = {}
+  for (const [rawId, rawMeta] of Object.entries(raw as Record<string, unknown>)) {
+    const id = rawId.trim()
+    if (!id || id !== rawId || FORBIDDEN_KEYS.has(id)) {
+      throw makeCorruptTagsError(`invalid worktree key "${rawId}"`)
+    }
+    if (!rawMeta || typeof rawMeta !== 'object' || Array.isArray(rawMeta)) {
+      throw makeCorruptTagsError(`entry for "${id}" must be an object`)
+    }
+    const rec = rawMeta as Record<string, unknown>
+    if (typeof rec.pinned !== 'boolean') {
+      throw makeCorruptTagsError(`entry "${id}" has non-boolean pinned flag`)
+    }
+    if (!Array.isArray(rec.tags)) {
+      throw makeCorruptTagsError(`entry "${id}" has non-array tags field`)
+    }
+    if (rec.tags.length > MAX_TAGS_PER_WORKTREE) {
+      throw makeCorruptTagsError(`entry "${id}" exceeds max tags limit`)
+    }
+    if (
+      rec.updatedAt !== undefined &&
+      (typeof rec.updatedAt !== 'number' || !Number.isFinite(rec.updatedAt) || rec.updatedAt < 0)
+    ) {
+      throw makeCorruptTagsError(`entry "${id}" has invalid updatedAt`)
+    }
+
+    const tags: string[] = []
+    const seen = new Set<string>()
+    for (const candidate of rec.tags) {
+      if (typeof candidate !== 'string') {
+        throw makeCorruptTagsError(`entry "${id}" contains non-string tag`)
+      }
+      const normalized = normalizeTag(candidate)
+      if (!normalized) {
+        throw makeCorruptTagsError(`entry "${id}" contains empty/invalid tag "${candidate}"`)
+      }
+      if (seen.has(normalized)) {
+        throw makeCorruptTagsError(`entry "${id}" contains duplicate tag "${normalized}"`)
+      }
+      seen.add(normalized)
+      tags.push(normalized)
+    }
+
+    if (tags.length === 0 && !rec.pinned) {
+      throw makeCorruptTagsError(`entry "${id}" has neither tags nor pinned flag`)
+    }
+
+    out[id] = {
+      tags,
+      pinned: rec.pinned,
+      updatedAt: typeof rec.updatedAt === 'number' ? Math.trunc(rec.updatedAt) : 0
+    }
+  }
+
+  return out
 }
 
 export async function loadTagsState(storage: SimpleKeyValueStore): Promise<WorktreeTagsState> {
   try {
-    return await loadTagsStateStrict(storage)
+    const raw = await storage.get(STORAGE_KEY_TAGS_PINS)
+    return sanitizeTagsState(raw)
   } catch {
     return {}
   }

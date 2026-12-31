@@ -9,6 +9,7 @@ import {
   isWorktreePinned,
   listAllTags,
   loadTagsState,
+  loadTagsStateStrict,
   MAX_TAG_LENGTH,
   MAX_TAGS_PER_WORKTREE,
   normalizeTag,
@@ -167,4 +168,45 @@ test('sanitizeTagsState strips malformed entries, empty no-ops, and forbidden pr
   assert.deepEqual(loaded.valid, { tags: ['api', 'ops'], pinned: false, updatedAt: 42 })
   assert.deepEqual(sanitizeTagsState(null), {})
   assert.deepEqual(sanitizeTagsState(['bad']), {})
+})
+
+test('Codex R2 P1 #5: loadTagsStateStrict rejects every malformed nested entry instead of silently dropping', async () => {
+  const corruptPayloads: unknown[] = [
+    'not-an-object',
+    ['array-not-object'],
+    { 'wt-1': null },
+    { 'wt-1': { pinned: 'yes', tags: [] } },
+    { 'wt-1': { pinned: true, tags: 'not-an-array' } },
+    { 'wt-1': { pinned: false, tags: [123] } },
+    { 'wt-1': { pinned: false, tags: ['   '] } },
+    { 'wt-1': { pinned: false, tags: ['ops', 'OPS'] } },
+    { 'wt-1': { pinned: false, tags: [] } },
+    { 'wt-1': { pinned: true, tags: [], updatedAt: -1 } },
+    { '  wt-1 ': { pinned: true, tags: [], updatedAt: 1 } },
+    { constructor: { pinned: true, tags: [], updatedAt: 1 } },
+    {
+      'wt-1': {
+        pinned: false,
+        tags: Array.from({ length: MAX_TAGS_PER_WORKTREE + 1 }, (_, i) => `t${i}`),
+        updatedAt: 1
+      }
+    }
+  ]
+
+  for (const payload of corruptPayloads) {
+    const storage = createMemoryStore()
+    await storage.set(STORAGE_KEY_TAGS_PINS, payload)
+    await assert.rejects(
+      () => loadTagsStateStrict(storage),
+      (err: unknown) => (err as { code?: string })?.code === 'corrupt_storage'
+    )
+  }
+
+  // Valid strict state succeeds cleanly
+  const validStorage = createMemoryStore()
+  await validStorage.set(STORAGE_KEY_TAGS_PINS, {
+    'wt-ok': { pinned: true, tags: ['release'], updatedAt: 123 }
+  })
+  const loaded = await loadTagsStateStrict(validStorage)
+  assert.deepEqual(loaded['wt-ok'], { pinned: true, tags: ['release'], updatedAt: 123 })
 })

@@ -1,13 +1,17 @@
+import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
 import type { CommandRunner } from './cli.ts'
 import {
   type RawPsWorktree,
+  assertLocalWorktreeHost,
   deriveRepoName,
   evaluateOccupancy,
+  findStrictPsMatch,
   normalizeFsPath,
   parseGitPorcelain,
   stripRefsHeads
 } from './domain.ts'
+import { detectWslTarget, isValidWslDistroName } from './wsl-git.ts'
 
 export type ReintegrateMode = 'ff-only' | 'merge' | 'squash'
 
@@ -39,6 +43,7 @@ export type ReintegrateWorktreeRef = {
   parentWorktreeId?: string | null
   baseRef?: string | null
   isWorking?: boolean
+  occupancyVerified?: boolean
   wslDistro?: string | null
 }
 
@@ -598,25 +603,92 @@ function parseHeadSha(stdout: string): string | null {
   return /^[0-9a-f]{7,64}$/i.test(raw) ? raw : null
 }
 
-function normalizeCommonDir(rawOut: string, worktreePath: string): string {
+function normalizePosixPathCaseSensitive(p: string): string {
+  const normalized = path.posix.normalize(p.replace(/\\/g, '/'))
+  if (normalized === '/') return '/'
+  return normalized.replace(/\/+$/, '') || '/'
+}
+
+function resolveHostFsPathForGit(worktreePath: string, wslDistro?: string | null): string {
+  const wsl = detectWslTarget(worktreePath, wslDistro)
+  if (
+    process.platform === 'win32' &&
+    wsl.isWsl &&
+    wsl.distro &&
+    wsl.linuxPath &&
+    isValidWslDistroName(wsl.distro) &&
+    wsl.linuxPath.startsWith('/')
+  ) {
+    const trimmed = wsl.linuxPath.replace(/^\/+/, '').replace(/\//g, '\\')
+    return trimmed
+      ? `\\\\wsl.localhost\\${wsl.distro}\\${trimmed}`
+      : `\\\\wsl.localhost\\${wsl.distro}`
+  }
+  return worktreePath
+}
+
+async function pathExistsOnDisk(fsPath: string): Promise<boolean> {
+  try {
+    await fsp.lstat(fsPath)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Host- and case-aware canonicalization of `git rev-parse --git-common-dir`:
+ * - WSL checkouts -> `wsl:<distro.toLowerCase()>:<case-sensitive-linux-path>`
+ * - Windows drive / non-WSL UNC -> `win:<lowercased-windows-path>`
+ * - Native POSIX -> `posix:<case-sensitive-posix-path>`
+ * Never folds distinct POSIX/WSL cases (`/home/dev/Repo` vs `/home/dev/repo`) or distinct WSL distros.
+ */
+export function normalizeCommonDir(
+  rawOut: string,
+  worktreePath: string,
+  wslDistro?: string | null
+): string {
   const firstLine = rawOut.trim().split(/\r?\n/)[0]?.trim() ?? ''
   if (!firstLine) return ''
-  // Resolve relative git-common-dir (Git < 2.31 fallback) cleanly for both POSIX and Windows paths.
-  const isPosixAbs = firstLine.startsWith('/')
-  const isWinAbs = /^[a-zA-Z]:[\\/]/.test(firstLine) || firstLine.startsWith('\\\\')
-  if (isPosixAbs || isWinAbs) {
-    return normalizeFsPath(firstLine)
+
+  const wtWsl = detectWslTarget(worktreePath, wslDistro)
+  const outWsl = detectWslTarget(firstLine, null)
+
+  if (outWsl.isWsl && outWsl.distro && outWsl.linuxPath) {
+    return `wsl:${outWsl.distro.toLowerCase()}:${normalizePosixPathCaseSensitive(outWsl.linuxPath)}`
   }
-  const usePosix = worktreePath.startsWith('/') && !worktreePath.startsWith('//')
-  const resolved = usePosix
-    ? path.posix.resolve(worktreePath, firstLine)
-    : path.resolve(worktreePath, firstLine)
-  return normalizeFsPath(resolved)
+  if (wtWsl.isWsl && wtWsl.distro && wtWsl.linuxPath) {
+    const resolvedLinux = firstLine.startsWith('/')
+      ? normalizePosixPathCaseSensitive(firstLine)
+      : normalizePosixPathCaseSensitive(path.posix.resolve(wtWsl.linuxPath, firstLine))
+    return `wsl:${wtWsl.distro.toLowerCase()}:${resolvedLinux}`
+  }
+
+  const isWinAbs =
+    /^[a-zA-Z]:[\\/]/.test(firstLine) ||
+    firstLine.startsWith('\\\\') ||
+    firstLine.startsWith('//')
+  const isWtWin =
+    /^[a-zA-Z]:[\\/]/.test(worktreePath) ||
+    worktreePath.startsWith('\\\\') ||
+    worktreePath.startsWith('//')
+
+  if (isWinAbs) {
+    return `win:${normalizeFsPath(firstLine)}`
+  }
+  if (firstLine.startsWith('/')) {
+    return `posix:${normalizePosixPathCaseSensitive(firstLine)}`
+  }
+  if (isWtWin) {
+    return `win:${normalizeFsPath(path.win32.resolve(worktreePath, firstLine))}`
+  }
+  return `posix:${normalizePosixPathCaseSensitive(path.posix.resolve(worktreePath, firstLine))}`
 }
 
 async function resolveCanonicalGitCommonDir(
   worktreePath: string,
-  runner: Pick<CommandRunner, 'runGit'>
+  runner: Pick<CommandRunner, 'runGit'>,
+  wslDistro?: string | null
 ): Promise<{ ok: true; commonDir: string } | { ok: false; error: string }> {
   const absRes = await runner.runGit(
     worktreePath,
@@ -624,12 +696,12 @@ async function resolveCanonicalGitCommonDir(
     8_000
   )
   if (absRes.exitCode === 0 && absRes.stdout.trim()) {
-    return { ok: true, commonDir: normalizeCommonDir(absRes.stdout, worktreePath) }
+    return { ok: true, commonDir: normalizeCommonDir(absRes.stdout, worktreePath, wslDistro) }
   }
   // Fallback for Git < 2.31 where --path-format=absolute is unsupported.
   const relRes = await runner.runGit(worktreePath, ['rev-parse', '--git-common-dir'], 8_000)
   if (relRes.exitCode === 0 && relRes.stdout.trim()) {
-    return { ok: true, commonDir: normalizeCommonDir(relRes.stdout, worktreePath) }
+    return { ok: true, commonDir: normalizeCommonDir(relRes.stdout, worktreePath, wslDistro) }
   }
   return {
     ok: false,
@@ -638,6 +710,59 @@ async function resolveCanonicalGitCommonDir(
       relRes.stdout || absRes.stdout
     )
   }
+}
+
+async function checkSquashMsgExistsOnDisk(
+  worktreePath: string,
+  wslDistro: string | null | undefined,
+  runner: Pick<CommandRunner, 'runGit'>
+): Promise<{ checkedOnDisk: boolean; exists: boolean }> {
+  const hostWt = resolveHostFsPathForGit(worktreePath, wslDistro)
+  if (!(await pathExistsOnDisk(hostWt))) {
+    return { checkedOnDisk: false, exists: false }
+  }
+  const gpRes = await runner.runGit(worktreePath, ['rev-parse', '--git-path', 'SQUASH_MSG'], 8_000)
+  if (gpRes.exitCode !== 0) {
+    return { checkedOnDisk: true, exists: false }
+  }
+  const relOrAbs = gpRes.stdout.trim().split(/\r?\n/)[0]?.trim() ?? ''
+  if (!relOrAbs) {
+    return { checkedOnDisk: true, exists: false }
+  }
+  const wtWsl = detectWslTarget(worktreePath, wslDistro)
+  let resolvedHost: string
+  if (wtWsl.isWsl && wtWsl.distro && wtWsl.linuxPath) {
+    const linuxTarget = relOrAbs.startsWith('/')
+      ? relOrAbs
+      : path.posix.resolve(wtWsl.linuxPath, relOrAbs)
+    resolvedHost = resolveHostFsPathForGit(linuxTarget, wtWsl.distro)
+  } else if (path.isAbsolute(relOrAbs)) {
+    resolvedHost = relOrAbs
+  } else {
+    resolvedHost = path.resolve(hostWt, relOrAbs)
+  }
+  return { checkedOnDisk: true, exists: await pathExistsOnDisk(resolvedHost) }
+}
+
+async function detectPreExistingInProgressGitOps(
+  parentPath: string,
+  wslDistro: string | null | undefined,
+  runner: Pick<CommandRunner, 'runGit'>
+): Promise<string[]> {
+  const [mergeHead, cherryPickHead, rebaseHead, squashMsg] = await Promise.all([
+    runner.runGit(parentPath, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], 8_000),
+    runner.runGit(parentPath, ['rev-parse', '-q', '--verify', 'CHERRY_PICK_HEAD'], 8_000),
+    runner.runGit(parentPath, ['rev-parse', '-q', '--verify', 'REBASE_HEAD'], 8_000),
+    checkSquashMsgExistsOnDisk(parentPath, wslDistro, runner)
+  ])
+  const found: string[] = []
+  if (mergeHead.exitCode === 0 && parseHeadSha(mergeHead.stdout)) found.push('MERGE_HEAD')
+  if (cherryPickHead.exitCode === 0 && parseHeadSha(cherryPickHead.stdout)) {
+    found.push('CHERRY_PICK_HEAD')
+  }
+  if (rebaseHead.exitCode === 0 && parseHeadSha(rebaseHead.stdout)) found.push('REBASE_HEAD')
+  if (squashMsg.exists) found.push('SQUASH_MSG')
+  return found
 }
 
 export async function previewReintegrate(
@@ -735,6 +860,20 @@ export async function previewReintegrate(
     return baseResult()
   }
 
+  if (child.occupancyVerified === false) {
+    addBlock(
+      'git_error',
+      'Live occupancy for child worktree could not be confirmed (omitted from worktree ps); reintegration blocked for safety.'
+    )
+  }
+
+  if (parentRef?.occupancyVerified === false) {
+    addBlock(
+      'git_error',
+      'Live occupancy for parent worktree could not be confirmed (omitted from worktree ps); reintegration blocked for safety.'
+    )
+  }
+
   if (Boolean(child.isWorking)) {
     addBlock(
       'child_active',
@@ -759,14 +898,27 @@ export async function previewReintegrate(
   ] = await Promise.all([
     runner.runGit(child.path, ['status', '--porcelain'], 10_000),
     runner.runGit(parentPath, ['status', '--porcelain'], 10_000),
-    resolveCanonicalGitCommonDir(child.path, runner),
-    resolveCanonicalGitCommonDir(parentPath, runner),
+    resolveCanonicalGitCommonDir(child.path, runner, child.wslDistro),
+    resolveCanonicalGitCommonDir(parentPath, runner, parentRef?.wslDistro),
     runner.runGit(child.path, ['rev-parse', 'HEAD'], 8_000),
     runner.runGit(parentPath, ['rev-parse', 'HEAD'], 8_000)
   ])
 
   const childHeadSha = childHeadRes.exitCode === 0 ? parseHeadSha(childHeadRes.stdout) : null
   const parentHeadSha = parentHeadRes.exitCode === 0 ? parseHeadSha(parentHeadRes.stdout) : null
+
+  if (!childHeadSha) {
+    addBlock(
+      'git_error',
+      `Failed to resolve child worktree HEAD commit SHA (${formatErrorSnippet(childHeadRes.stderr, childHeadRes.stdout)}); reintegration blocked for safety.`
+    )
+  }
+  if (!parentHeadSha) {
+    addBlock(
+      'git_error',
+      `Failed to resolve parent worktree HEAD commit SHA (${formatErrorSnippet(parentHeadRes.stderr, parentHeadRes.stdout)}); reintegration blocked for safety.`
+    )
+  }
 
   let childDirtyCount = 0
   let parentDirtyCount = 0
@@ -1022,13 +1174,21 @@ export async function executeReintegrate(
   const effectiveParent: ReintegrateWorktreeRef = {
     ...input.parent,
     ...freshParent,
-    isWorking: Boolean(input.parent.isWorking || freshParent.isWorking)
+    isWorking: Boolean(input.parent.isWorking || freshParent.isWorking),
+    occupancyVerified:
+      input.parent.occupancyVerified === false || freshParent.occupancyVerified === false
+        ? false
+        : (freshParent.occupancyVerified ?? input.parent.occupancyVerified)
   }
 
   const effectiveChild: ReintegrateWorktreeRef = {
     ...input.child,
     ...(freshChild ?? {}),
     isWorking: Boolean(input.child.isWorking || freshChild?.isWorking),
+    occupancyVerified:
+      input.child.occupancyVerified === false || freshChild?.occupancyVerified === false
+        ? false
+        : (freshChild?.occupancyVerified ?? input.child.occupancyVerified),
     parentWorktreeId: effectiveParent.id
   }
 
@@ -1067,24 +1227,42 @@ export async function executeReintegrate(
     )
   }
 
-  if (
-    input.expectedChildHeadSha &&
-    preview.childHeadSha !== input.expectedChildHeadSha
-  ) {
+  const expectedChildHeadSha = parseHeadSha(input.expectedChildHeadSha ?? '')
+  if (!expectedChildHeadSha) {
     return fail(
       'stale_preview',
-      `Child worktree HEAD changed since preview (expected ${input.expectedChildHeadSha.slice(0, 8)}, got ${preview.childHeadSha?.slice(0, 8) ?? 'unknown'}). Re-run preview before merging.`,
+      'Missing verified child HEAD SHA from preview. Re-run preview before merging.',
+      { childBranch: resolvedChildBranch, parentBranch: resolvedParentBranch }
+    )
+  }
+
+  const expectedParentHeadSha = parseHeadSha(input.expectedParentHeadSha ?? '')
+  if (!expectedParentHeadSha) {
+    return fail(
+      'stale_preview',
+      'Missing verified parent HEAD SHA from preview. Re-run preview before merging.',
       { childBranch: resolvedChildBranch, parentBranch: resolvedParentBranch }
     )
   }
 
   if (
-    input.expectedParentHeadSha &&
-    preview.parentHeadSha !== input.expectedParentHeadSha
+    !preview.childHeadSha ||
+    preview.childHeadSha.toLowerCase() !== expectedChildHeadSha.toLowerCase()
   ) {
     return fail(
       'stale_preview',
-      `Parent worktree HEAD changed since preview (expected ${input.expectedParentHeadSha.slice(0, 8)}, got ${preview.parentHeadSha?.slice(0, 8) ?? 'unknown'}). Re-run preview before merging.`,
+      `Child worktree HEAD changed since preview (expected ${expectedChildHeadSha.slice(0, 8)}, got ${preview.childHeadSha?.slice(0, 8) ?? 'unknown'}). Re-run preview before merging.`,
+      { childBranch: resolvedChildBranch, parentBranch: resolvedParentBranch }
+    )
+  }
+
+  if (
+    !preview.parentHeadSha ||
+    preview.parentHeadSha.toLowerCase() !== expectedParentHeadSha.toLowerCase()
+  ) {
+    return fail(
+      'stale_preview',
+      `Parent worktree HEAD changed since preview (expected ${expectedParentHeadSha.slice(0, 8)}, got ${preview.parentHeadSha?.slice(0, 8) ?? 'unknown'}). Re-run preview before merging.`,
       { childBranch: resolvedChildBranch, parentBranch: resolvedParentBranch }
     )
   }
@@ -1101,6 +1279,24 @@ export async function executeReintegrate(
   }
 
   const parentPath = effectiveParent.path
+
+  // Pre-mutation guard: refuse to start merge/squash if parent already has an in-progress
+  // Git operation (MERGE_HEAD, SQUASH_MSG, CHERRY_PICK_HEAD, or REBASE_HEAD).
+  const preExistingOps = await detectPreExistingInProgressGitOps(
+    parentPath,
+    effectiveParent.wslDistro,
+    runner
+  )
+  if (preExistingOps.length > 0) {
+    return fail(
+      'git_error',
+      `Parent worktree already has an in-progress Git operation (${preExistingOps.join(', ')}); refusing to merge or modify existing Git state.`,
+      {
+        childBranch: resolvedChildBranch,
+        parentBranch: resolvedParentBranch
+      }
+    )
+  }
 
   if (mode === 'ff-only') {
     const mergeRes = await runner.runGit(parentPath, ['merge', '--ff-only', resolvedChildBranch], 30_000)
@@ -1131,21 +1327,30 @@ export async function executeReintegrate(
         files.length > 0 || /CONFLICT\s*\(|Automatic merge failed/i.test(combined)
       const errSnippet = formatErrorSnippet(mergeRes.stderr, mergeRes.stdout)
 
-      // Only run `git merge --abort` if our merge actually left an in-progress MERGE_HEAD,
-      // and strictly verify rollback exit status before claiming recovery.
+      // Ownership-verified rollback: ONLY run `git merge --abort` if MERGE_HEAD equals the exact
+      // childHeadSha we just attempted to merge, and verify abort exit status before claiming recovery.
       const mergeHeadCheck = await runner.runGit(
         parentPath,
         ['rev-parse', '-q', '--verify', 'MERGE_HEAD'],
         8_000
       )
+      const liveMergeHead =
+        mergeHeadCheck.exitCode === 0 ? parseHeadSha(mergeHeadCheck.stdout) : null
       let recoveryText = 'no in-progress MERGE_HEAD was left.'
       if (mergeHeadCheck.exitCode === 0) {
-        const abortRes = await runner.runGit(parentPath, ['merge', '--abort'], 15_000)
-        if (abortRes.exitCode === 0) {
-          recoveryText = 'merge was cleanly aborted.'
+        if (
+          !liveMergeHead ||
+          liveMergeHead.toLowerCase() !== preview.childHeadSha.toLowerCase()
+        ) {
+          recoveryText = `AUTOMATIC ROLLBACK REFUSED (MERGE_HEAD ${liveMergeHead?.slice(0, 8) ?? 'unknown'} does not match expected child HEAD ${preview.childHeadSha.slice(0, 8)}). Inspect ${parentPath} manually before running 'git merge --abort'.`
         } else {
-          const abortErr = formatErrorSnippet(abortRes.stderr, abortRes.stdout)
-          recoveryText = `ROLLBACK FAILED (git merge --abort failed: ${abortErr}). Inspect and run 'git merge --abort' manually in ${parentPath}.`
+          const abortRes = await runner.runGit(parentPath, ['merge', '--abort'], 15_000)
+          if (abortRes.exitCode === 0) {
+            recoveryText = 'merge was cleanly aborted.'
+          } else {
+            const abortErr = formatErrorSnippet(abortRes.stderr, abortRes.stdout)
+            recoveryText = `ROLLBACK FAILED (git merge --abort failed: ${abortErr}). Inspect and run 'git merge --abort' manually in ${parentPath}.`
+          }
         }
       }
 
@@ -1163,14 +1368,39 @@ export async function executeReintegrate(
     }
   } else {
     // mode === 'squash'
-    const rollbackSquashIfDirty = async (): Promise<string> => {
-      const postStatus = await runner.runGit(parentPath, ['status', '--porcelain'], 8_000)
+    const rollbackSquashIfOwned = async (): Promise<string> => {
+      const [liveHeadRes, liveMergeHeadRes, postStatus, squashMsgCheck] = await Promise.all([
+        runner.runGit(parentPath, ['rev-parse', 'HEAD'], 8_000),
+        runner.runGit(parentPath, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], 8_000),
+        runner.runGit(parentPath, ['status', '--porcelain'], 8_000),
+        checkSquashMsgExistsOnDisk(parentPath, effectiveParent.wslDistro, runner)
+      ])
+      const liveHead = liveHeadRes.exitCode === 0 ? parseHeadSha(liveHeadRes.stdout) : null
+      if (!liveHead || liveHead.toLowerCase() !== preview.parentHeadSha!.toLowerCase()) {
+        return `AUTOMATIC ROLLBACK REFUSED (parent HEAD changed from ${preview.parentHeadSha!.slice(0, 8)} to ${liveHead?.slice(0, 8) ?? 'unknown'}). Inspect ${parentPath} manually before resetting.`
+      }
+      if (liveMergeHeadRes.exitCode === 0 && parseHeadSha(liveMergeHeadRes.stdout)) {
+        return `AUTOMATIC ROLLBACK REFUSED (unexpected MERGE_HEAD present in ${parentPath}). Inspect ${parentPath} manually.`
+      }
       if (postStatus.exitCode !== 0) {
         return `ROLLBACK STATUS UNKNOWN (git status failed: ${formatErrorSnippet(postStatus.stderr, postStatus.stdout)}). Inspect ${parentPath} and run 'git reset --merge' if needed.`
       }
-      if (!postStatus.stdout.trim()) {
+      const hasDirtyStatus = Boolean(postStatus.stdout.trim())
+      if (!hasDirtyStatus && !squashMsgCheck.exists) {
         return 'parent worktree remained clean (no reset needed).'
       }
+      // Ownership check: on disk, SQUASH_MSG MUST exist (we verified it did not exist before our run);
+      // for virtual/mocked paths not on disk, require staged/unmerged porcelain entries (`X !== ' ' && X !== '?'`).
+      const hasStagedOrUnmerged = postStatus.stdout
+        .split(/\r?\n/)
+        .some((line) => line.length >= 2 && line[0] !== ' ' && line[0] !== '?')
+      const ownsSquashState = squashMsgCheck.checkedOnDisk
+        ? squashMsgCheck.exists
+        : hasStagedOrUnmerged
+      if (!ownsSquashState) {
+        return `AUTOMATIC ROLLBACK REFUSED (no SQUASH_MSG or staged squash state owned by this operation was detected; refusing to reset potential user edits). Inspect ${parentPath} manually.`
+      }
+
       const resetRes = await runner.runGit(parentPath, ['reset', '--merge'], 15_000)
       if (resetRes.exitCode !== 0) {
         return `ROLLBACK FAILED (git reset --merge failed: ${formatErrorSnippet(resetRes.stderr, resetRes.stdout)}). Inspect and run 'git reset --merge' manually in ${parentPath}.`
@@ -1184,7 +1414,7 @@ export async function executeReintegrate(
 
     const squashRes = await runner.runGit(parentPath, ['merge', '--squash', resolvedChildBranch], 30_000)
     if (squashRes.exitCode !== 0) {
-      const recoveryText = await rollbackSquashIfDirty()
+      const recoveryText = await rollbackSquashIfOwned()
       const combined = `${squashRes.stdout}\n${squashRes.stderr}`
       const files = extractConflictPathsFromMessages(combined)
       const isConflict =
@@ -1207,7 +1437,7 @@ export async function executeReintegrate(
       `Squash merge '${resolvedChildBranch}' into '${resolvedParentBranch}'`
     const commitRes = await runner.runGit(parentPath, ['commit', '-m', commitMessage], 30_000)
     if (commitRes.exitCode !== 0) {
-      const recoveryText = await rollbackSquashIfDirty()
+      const recoveryText = await rollbackSquashIfOwned()
       return fail(
         'git_error',
         `Squash commit failed (${formatErrorSnippet(commitRes.stderr, commitRes.stdout)}); ${recoveryText}`,
@@ -1227,32 +1457,60 @@ export async function executeReintegrate(
   let cleanupNote = ''
 
   if (input.cleanupChildAfterMerge === true && !effectiveChild.isMainWorktree) {
-    // Re-verify live child occupancy AND clean working tree immediately before calling `orca worktree rm`.
+    // Re-verify live child identity in `worktree list` (with local host check), explicit presence
+    // & idle occupancy in `worktree ps`, AND clean Git working tree immediately before `orca worktree rm`.
     let cleanupBlockedReason: string | null = null
     try {
-      const [livePsRes, liveChildStatus] = await Promise.all([
+      const [liveListRes, livePsRes, liveChildStatus] = await Promise.all([
+        runner.runOrcaJson<{
+          worktrees?: Array<{
+            id?: string
+            path?: string
+            isMainWorktree?: boolean
+            hostId?: string | null
+            identity?: { executionHostId?: string | null } | null
+          }>
+        }>(['worktree', 'list', '--json', '--environment', 'local'], 10_000),
         runner.runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
-          ['worktree', 'ps', '--since', '30d', '--json', '--environment', 'local'],
+          ['worktree', 'ps', '--limit', '500', '--json', '--environment', 'local'],
           10_000
         ),
         runner.runGit(effectiveChild.path, ['status', '--porcelain'], 8_000)
       ])
-      const childPs = (livePsRes?.worktrees ?? []).find(
-        (p) =>
-          p.worktreeId === effectiveChild.id ||
-          (p.path ? normalizeFsPath(p.path) === normalizeFsPath(effectiveChild.path) : false)
+      const liveChildListEntry = (liveListRes?.worktrees ?? []).find(
+        (w) =>
+          w.id === effectiveChild.id &&
+          Boolean(w.path) &&
+          normalizeFsPath(w.path!) === normalizeFsPath(effectiveChild.path)
       )
-      const liveOccupancy = evaluateOccupancy(childPs, 0, 'en')
-      if (liveOccupancy.isWorking) {
-        cleanupBlockedReason = 'child worktree became active during merge'
-      } else if (liveChildStatus.exitCode !== 0) {
-        cleanupBlockedReason = `could not verify child git status (${formatErrorSnippet(liveChildStatus.stderr, liveChildStatus.stdout)})`
-      } else if (parseGitPorcelain(liveChildStatus.stdout).dirtyCount > 0) {
-        cleanupBlockedReason = 'child worktree has uncommitted changes'
+      if (!liveChildListEntry) {
+        cleanupBlockedReason = 'child worktree is missing from live worktree list'
+      } else if (liveChildListEntry.isMainWorktree) {
+        cleanupBlockedReason = 'child worktree is marked as protected main root'
+      } else {
+        assertLocalWorktreeHost(liveChildListEntry)
+        const childPs = findStrictPsMatch(
+          livePsRes?.worktrees,
+          effectiveChild.id,
+          effectiveChild.path,
+          false
+        )
+        if (!childPs) {
+          cleanupBlockedReason = 'live occupancy could not be confirmed (child omitted from worktree ps)'
+        } else {
+          const liveOccupancy = evaluateOccupancy(childPs, 0, 'en')
+          if (liveOccupancy.isWorking) {
+            cleanupBlockedReason = 'child worktree became active during merge'
+          } else if (liveChildStatus.exitCode !== 0) {
+            cleanupBlockedReason = `could not verify child git status (${formatErrorSnippet(liveChildStatus.stderr, liveChildStatus.stdout)})`
+          } else if (parseGitPorcelain(liveChildStatus.stdout).dirtyCount > 0) {
+            cleanupBlockedReason = 'child worktree has uncommitted changes'
+          }
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      cleanupBlockedReason = `could not verify live session occupancy (${msg})`
+      cleanupBlockedReason = `could not verify live worktree identity/occupancy (${msg})`
     }
 
     if (cleanupBlockedReason) {

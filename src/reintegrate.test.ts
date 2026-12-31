@@ -4,8 +4,10 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, test } from 'orca/testing'
 import { type CommandResult, NodeCommandRunner } from './cli.ts'
+import { normalizeFsPath } from './domain.ts'
 import {
   executeReintegrate,
+  normalizeCommonDir,
   parseMergeTreeConflicts,
   previewReintegrate,
   type ReintegrateRunner,
@@ -477,8 +479,16 @@ test('executeReintegrate re-verifies fresh state, aborts cleanly on runtime fail
       return {} as T
     }
   }
+  const headSha = '1111111111111111111111111111111111111111'
   const blocked = await executeReintegrate(
-    { child, parent, mode: 'ff-only', cleanupChildAfterMerge: true },
+    {
+      child,
+      parent,
+      mode: 'ff-only',
+      cleanupChildAfterMerge: true,
+      expectedChildHeadSha: headSha,
+      expectedParentHeadSha: headSha
+    },
     [{ ...parent, isWorking: true }, child],
     activeGuardRunner
   )
@@ -486,8 +496,9 @@ test('executeReintegrate re-verifies fresh state, aborts cleanly on runtime fail
   assert.equal(blocked.blockedCode, 'parent_active')
   assert.deepEqual(mutatingCalls, [])
 
-  // 2. Unexpected merge conflict during `merge` mode triggers `git merge --abort` and skips cleanup
+  // 2. Unexpected merge conflict during `merge` mode triggers `git merge --abort` (when owned) and skips cleanup
   const mergeAbortLog: string[] = []
+  let mergeAttempted = false
   const abortRunner: ReintegrateRunner = {
     async runGit(_cwd, args) {
       mergeAbortLog.push(args.join(' '))
@@ -496,16 +507,22 @@ test('executeReintegrate re-verifies fresh state, aborts cleanly on runtime fail
         return { stdout: '/repo/.git\n', stderr: '', exitCode: 0 }
       }
       if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
-        return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+        return { stdout: `${headSha}\n`, stderr: '', exitCode: 0 }
       }
       if (args[0] === 'rev-parse' && args.includes('MERGE_HEAD')) {
-        return { stdout: '9999999999999999999999999999999999999999\n', stderr: '', exitCode: 0 }
+        return mergeAttempted
+          ? { stdout: `${headSha}\n`, stderr: '', exitCode: 0 }
+          : { stdout: '', stderr: '', exitCode: 1 }
+      }
+      if (args[0] === 'rev-parse' && (args.includes('CHERRY_PICK_HEAD') || args.includes('REBASE_HEAD'))) {
+        return { stdout: '', stderr: '', exitCode: 1 }
       }
       if (args[0] === 'rev-list') return { stdout: '1\t1\n', stderr: '', exitCode: 0 }
       if (args[0] === 'merge-tree') {
         return { stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n', stderr: '', exitCode: 0 }
       }
       if (args[0] === 'merge' && args[1] === '--no-ff') {
+        mergeAttempted = true
         return {
           stdout: 'CONFLICT (content): Merge conflict in src/race.ts\nAutomatic merge failed',
           stderr: '',
@@ -523,7 +540,14 @@ test('executeReintegrate re-verifies fresh state, aborts cleanly on runtime fail
     }
   }
   const mergeFailed = await executeReintegrate(
-    { child, parent, mode: 'merge', cleanupChildAfterMerge: true },
+    {
+      child,
+      parent,
+      mode: 'merge',
+      cleanupChildAfterMerge: true,
+      expectedChildHeadSha: headSha,
+      expectedParentHeadSha: headSha
+    },
     [parent, child],
     abortRunner
   )
@@ -551,7 +575,15 @@ test('executeReintegrate re-verifies fresh state, aborts cleanly on runtime fail
         return { stdout: '/repo/.git\n', stderr: '', exitCode: 0 }
       }
       if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
-        return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+        return { stdout: `${headSha}\n`, stderr: '', exitCode: 0 }
+      }
+      if (
+        args[0] === 'rev-parse' &&
+        (args.includes('MERGE_HEAD') ||
+          args.includes('CHERRY_PICK_HEAD') ||
+          args.includes('REBASE_HEAD'))
+      ) {
+        return { stdout: '', stderr: '', exitCode: 1 }
       }
       if (args[0] === 'rev-list') return { stdout: '0\t2\n', stderr: '', exitCode: 0 }
       if (args[0] === 'merge-tree') {
@@ -576,7 +608,14 @@ test('executeReintegrate re-verifies fresh state, aborts cleanly on runtime fail
     }
   }
   const squashFailed = await executeReintegrate(
-    { child, parent, mode: 'squash', cleanupChildAfterMerge: true },
+    {
+      child,
+      parent,
+      mode: 'squash',
+      cleanupChildAfterMerge: true,
+      expectedChildHeadSha: headSha,
+      expectedParentHeadSha: headSha
+    },
     [parent, child],
     squashFailRunner
   )
@@ -586,31 +625,56 @@ test('executeReintegrate re-verifies fresh state, aborts cleanly on runtime fail
   assert.equal(squashResetLog.some((c) => c.startsWith('orca ')), false)
 
   // 4. Merge succeeds but optional `orca worktree rm` throws -> ok remains true with mergedCommitSha & childCleanedUp=false
+  const ffHeadSha = '1234567890abcdef1234567890abcdef12345678'
   const cleanupFailRunner: ReintegrateRunner = {
     async runGit(_cwd, args) {
       if (args[0] === 'status') return { stdout: '', stderr: '', exitCode: 0 }
       if (args[0] === 'rev-parse' && args.includes('--git-common-dir')) {
         return { stdout: '/repo/.git\n', stderr: '', exitCode: 0 }
       }
+      if (
+        args[0] === 'rev-parse' &&
+        (args.includes('MERGE_HEAD') ||
+          args.includes('CHERRY_PICK_HEAD') ||
+          args.includes('REBASE_HEAD'))
+      ) {
+        return { stdout: '', stderr: '', exitCode: 1 }
+      }
       if (args[0] === 'rev-list') return { stdout: '0\t1\n', stderr: '', exitCode: 0 }
       if (args[0] === 'merge-tree') {
         return { stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n', stderr: '', exitCode: 0 }
       }
       if (args[0] === 'merge') return { stdout: 'Fast-forward\n', stderr: '', exitCode: 0 }
-      if (args[0] === 'rev-parse') {
-        return { stdout: '1234567890abcdef1234567890abcdef12345678\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+        return { stdout: `${ffHeadSha}\n`, stderr: '', exitCode: 0 }
       }
       return { stdout: '', stderr: '', exitCode: 0 }
     },
     async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return {
+          worktrees: [
+            { id: child.id, path: child.path, isMainWorktree: false, hostId: 'local' }
+          ]
+        } as T
+      }
       if (args[0] === 'worktree' && args[1] === 'ps') {
-        return { worktrees: [] } as T
+        return {
+          worktrees: [{ worktreeId: child.id, path: child.path, status: 'inactive', hostId: 'local', agents: [] }]
+        } as T
       }
       throw new Error('EBUSY: file locked')
     }
   }
   const partialOk = await executeReintegrate(
-    { child, parent, mode: 'ff-only', cleanupChildAfterMerge: true },
+    {
+      child,
+      parent,
+      mode: 'ff-only',
+      cleanupChildAfterMerge: true,
+      expectedChildHeadSha: ffHeadSha,
+      expectedParentHeadSha: ffHeadSha
+    },
     [parent, child],
     cleanupFailRunner
   )
@@ -673,7 +737,14 @@ test('real Git worktree integration: ff-only reintegration + nothing_to_merge af
     assert.deepEqual(preview.supportedModes, ['ff-only', 'merge', 'squash'])
 
     const execRes = await executeReintegrate(
-      { child: childRef, parent: mainRef, mode: 'ff-only', cleanupChildAfterMerge: false },
+      {
+        child: childRef,
+        parent: mainRef,
+        mode: 'ff-only',
+        cleanupChildAfterMerge: false,
+        expectedChildHeadSha: preview.childHeadSha,
+        expectedParentHeadSha: preview.parentHeadSha
+      },
       [mainRef, childRef],
       runner
     )
@@ -749,7 +820,13 @@ test('real Git worktree integration: diverged merge refuses ff-only, succeeds wi
 
     // Refuses ff-only cleanly without changing parent HEAD
     const ffAttempt = await executeReintegrate(
-      { child: childRef, parent: mainRef, mode: 'ff-only' },
+      {
+        child: childRef,
+        parent: mainRef,
+        mode: 'ff-only',
+        expectedChildHeadSha: preview.childHeadSha,
+        expectedParentHeadSha: preview.parentHeadSha
+      },
       [mainRef, childRef],
       runner
     )
@@ -759,7 +836,13 @@ test('real Git worktree integration: diverged merge refuses ff-only, succeeds wi
 
     // Succeeds with merge commit (2 parents)
     const mergeRes = await executeReintegrate(
-      { child: childRef, parent: mainRef, mode: 'merge' },
+      {
+        child: childRef,
+        parent: mainRef,
+        mode: 'merge',
+        expectedChildHeadSha: preview.childHeadSha,
+        expectedParentHeadSha: preview.parentHeadSha
+      },
       [mainRef, childRef],
       runner
     )
@@ -818,12 +901,26 @@ test('real Git worktree integration: squash merge creates single commit and trig
       runGit: (cwd, args, timeoutMs) => nodeRunner.runGit(cwd, args, timeoutMs),
       runOrcaJson: async <T>(args: readonly string[]): Promise<T> => {
         orcaCalls.push(args)
+        if (args[0] === 'worktree' && args[1] === 'list') {
+          return {
+            worktrees: [
+              { id: childRef.id, path: childRef.path, isMainWorktree: false, hostId: 'local' }
+            ]
+          } as T
+        }
         if (args[0] === 'worktree' && args[1] === 'ps') {
-          return { worktrees: [] } as T
+          return {
+            worktrees: [
+              { worktreeId: childRef.id, path: childRef.path, status: 'inactive', hostId: 'local', agents: [] }
+            ]
+          } as T
         }
         return { removed: true, branchDeleted: true } as T
       }
     }
+
+    const preview = await previewReintegrate(childRef, [mainRef, childRef], runner)
+    assert.equal(preview.ok, true)
 
     const res = await executeReintegrate(
       {
@@ -832,7 +929,9 @@ test('real Git worktree integration: squash merge creates single commit and trig
         mode: 'squash',
         squashMessage: 'feat: squash reintegrate worktree',
         cleanupChildAfterMerge: true,
-        deleteChildBranch: true
+        deleteChildBranch: true,
+        expectedChildHeadSha: preview.childHeadSha,
+        expectedParentHeadSha: preview.parentHeadSha
       },
       [mainRef, childRef],
       runner
@@ -844,7 +943,8 @@ test('real Git worktree integration: squash merge creates single commit and trig
     assert.equal(res.childCleanedUp, true)
     assert.equal(res.branchDeleted, true)
     assert.deepEqual(orcaCalls, [
-      ['worktree', 'ps', '--since', '30d', '--json', '--environment', 'local'],
+      ['worktree', 'list', '--json', '--environment', 'local'],
+      ['worktree', 'ps', '--limit', '500', '--json', '--environment', 'local'],
       [
         'worktree',
         'rm',
@@ -1086,7 +1186,13 @@ test('real Git worktree integration: child-of-child reintegrates into explicit p
     assert.equal(preview.behindCount, 0)
 
     const execRes = await executeReintegrate(
-      { child: childRef, parent: parentRef, mode: 'ff-only' },
+      {
+        child: childRef,
+        parent: parentRef,
+        mode: 'ff-only',
+        expectedChildHeadSha: preview.childHeadSha,
+        expectedParentHeadSha: preview.parentHeadSha
+      },
       [mainRef, parentRef, childRef],
       runner
     )
@@ -1201,6 +1307,7 @@ test('P1 #3 & #5: conditional checked rollback reports rollback failure explicit
   }
 
   // 1. When merge fails WITHOUT creating MERGE_HEAD, git merge --abort is NOT run unconditionally
+  const sha = '1111111111111111111111111111111111111111'
   const noHeadCalls: string[] = []
   const noHeadRunner: ReintegrateRunner = {
     async runGit(_cwd, args) {
@@ -1210,9 +1317,14 @@ test('P1 #3 & #5: conditional checked rollback reports rollback failure explicit
         return { stdout: '/repo/.git\n', stderr: '', exitCode: 0 }
       }
       if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
-        return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+        return { stdout: `${sha}\n`, stderr: '', exitCode: 0 }
       }
-      if (args[0] === 'rev-parse' && args.includes('MERGE_HEAD')) {
+      if (
+        args[0] === 'rev-parse' &&
+        (args.includes('MERGE_HEAD') ||
+          args.includes('CHERRY_PICK_HEAD') ||
+          args.includes('REBASE_HEAD'))
+      ) {
         return { stdout: '', stderr: '', exitCode: 1 }
       }
       if (args[0] === 'rev-list') return { stdout: '1\t1\n', stderr: '', exitCode: 0 }
@@ -1226,12 +1338,17 @@ test('P1 #3 & #5: conditional checked rollback reports rollback failure explicit
       return {} as T
     }
   }
-  const noHeadRes = await executeReintegrate({ child, parent, mode: 'merge' }, [parent, child], noHeadRunner)
+  const noHeadRes = await executeReintegrate(
+    { child, parent, mode: 'merge', expectedChildHeadSha: sha, expectedParentHeadSha: sha },
+    [parent, child],
+    noHeadRunner
+  )
   assert.equal(noHeadRes.ok, false)
   assert.equal(noHeadCalls.includes('merge --abort'), false)
   assert.match(noHeadRes.detail, /no in-progress MERGE_HEAD/i)
 
-  // 2. When MERGE_HEAD exists and `git merge --abort` FAILS, detail explicitly reports ROLLBACK FAILED (never claims clean abort)
+  // 2. When owned MERGE_HEAD exists and `git merge --abort` FAILS, detail explicitly reports ROLLBACK FAILED (never claims clean abort)
+  let failedAbortMergeStarted = false
   const failedAbortRunner: ReintegrateRunner = {
     async runGit(_cwd, args) {
       if (args[0] === 'status') return { stdout: '', stderr: '', exitCode: 0 }
@@ -1239,14 +1356,20 @@ test('P1 #3 & #5: conditional checked rollback reports rollback failure explicit
         return { stdout: '/repo/.git\n', stderr: '', exitCode: 0 }
       }
       if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
-        return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+        return { stdout: `${sha}\n`, stderr: '', exitCode: 0 }
       }
       if (args[0] === 'rev-parse' && args.includes('MERGE_HEAD')) {
-        return { stdout: '9999999999999999999999999999999999999999\n', stderr: '', exitCode: 0 }
+        return failedAbortMergeStarted
+          ? { stdout: `${sha}\n`, stderr: '', exitCode: 0 }
+          : { stdout: '', stderr: '', exitCode: 1 }
+      }
+      if (args[0] === 'rev-parse' && (args.includes('CHERRY_PICK_HEAD') || args.includes('REBASE_HEAD'))) {
+        return { stdout: '', stderr: '', exitCode: 1 }
       }
       if (args[0] === 'rev-list') return { stdout: '1\t1\n', stderr: '', exitCode: 0 }
       if (args[0] === 'merge-tree') return { stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n', stderr: '', exitCode: 0 }
       if (args[0] === 'merge' && args[1] === '--no-ff') {
+        failedAbortMergeStarted = true
         return { stdout: 'CONFLICT (content): Merge conflict in a.ts', stderr: '', exitCode: 1 }
       }
       if (args[0] === 'merge' && args[1] === '--abort') {
@@ -1259,7 +1382,7 @@ test('P1 #3 & #5: conditional checked rollback reports rollback failure explicit
     }
   }
   const failAbortRes = await executeReintegrate(
-    { child, parent, mode: 'merge' },
+    { child, parent, mode: 'merge', expectedChildHeadSha: sha, expectedParentHeadSha: sha },
     [parent, child],
     failedAbortRunner
   )
@@ -1276,7 +1399,15 @@ test('P1 #3 & #5: conditional checked rollback reports rollback failure explicit
         return { stdout: '/repo/.git\n', stderr: '', exitCode: 0 }
       }
       if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
-        return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+        return { stdout: `${sha}\n`, stderr: '', exitCode: 0 }
+      }
+      if (
+        args[0] === 'rev-parse' &&
+        (args.includes('MERGE_HEAD') ||
+          args.includes('CHERRY_PICK_HEAD') ||
+          args.includes('REBASE_HEAD'))
+      ) {
+        return { stdout: '', stderr: '', exitCode: 1 }
       }
       if (args[0] === 'rev-list') return { stdout: '0\t1\n', stderr: '', exitCode: 0 }
       if (args[0] === 'merge-tree') return { stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n', stderr: '', exitCode: 0 }
@@ -1284,9 +1415,14 @@ test('P1 #3 & #5: conditional checked rollback reports rollback failure explicit
       return { stdout: '', stderr: '', exitCode: 0 }
     },
     async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return {
+          worktrees: [{ id: child.id, path: child.path, isMainWorktree: false, hostId: 'local' }]
+        } as T
+      }
       if (args[0] === 'worktree' && args[1] === 'ps') {
         return {
-          worktrees: [{ worktreeId: child.id, path: child.path, status: 'working', agents: [] }]
+          worktrees: [{ worktreeId: child.id, path: child.path, status: 'working', hostId: 'local', agents: [] }]
         } as T
       }
       rmCalled.push([...args])
@@ -1294,7 +1430,14 @@ test('P1 #3 & #5: conditional checked rollback reports rollback failure explicit
     }
   }
   const activeCleanupRes = await executeReintegrate(
-    { child, parent, mode: 'ff-only', cleanupChildAfterMerge: true },
+    {
+      child,
+      parent,
+      mode: 'ff-only',
+      cleanupChildAfterMerge: true,
+      expectedChildHeadSha: sha,
+      expectedParentHeadSha: sha
+    },
     [parent, child],
     activePostMergeRunner
   )
@@ -1302,4 +1445,408 @@ test('P1 #3 & #5: conditional checked rollback reports rollback failure explicit
   assert.equal(activeCleanupRes.childCleanedUp, false)
   assert.equal(rmCalled.length, 0)
   assert.match(activeCleanupRes.detail, /cleanup refused safely/i)
+})
+
+test('Codex R2 P1 #3: host/case-aware normalizeFsPath & normalizeCommonDir, mandatory non-empty SHAs in preview/execute', async () => {
+  // 1. Host- and case-aware path normalization
+  assert.notEqual(normalizeFsPath('/home/dev/Repo'), normalizeFsPath('/home/dev/repo'))
+  assert.notEqual(
+    normalizeFsPath('\\\\wsl.localhost\\Ubuntu-24.04\\home\\dev\\Repo'),
+    normalizeFsPath('\\\\wsl.localhost\\Ubuntu-24.04\\home\\dev\\repo')
+  )
+  assert.equal(normalizeFsPath('C:\\Dev\\Repo\\'), normalizeFsPath('c:/dev/repo'))
+
+  // 2. Host/distro-namespaced case-sensitive git-common-dir
+  assert.notEqual(
+    normalizeCommonDir('/home/dev/Repo/.git', '/home/dev/Repo/wt'),
+    normalizeCommonDir('/home/dev/repo/.git', '/home/dev/repo/wt')
+  )
+  assert.notEqual(
+    normalizeCommonDir('/home/dev/repo/.git', '/home/dev/repo/wt', 'Ubuntu-22.04'),
+    normalizeCommonDir('/home/dev/repo/.git', '/home/dev/repo/wt', 'Ubuntu-24.04')
+  )
+  assert.notEqual(
+    normalizeCommonDir('/home/dev/Repo/.git', '/home/dev/Repo/wt', 'Ubuntu-24.04'),
+    normalizeCommonDir('/home/dev/repo/.git', '/home/dev/repo/wt', 'Ubuntu-24.04')
+  )
+  assert.equal(
+    normalizeCommonDir('C:\\Repos\\App\\.git', 'C:\\Repos\\App\\wt'),
+    normalizeCommonDir('c:/repos/app/.git', 'c:/repos/app/wt')
+  )
+
+  const parent: ReintegrateWorktreeRef = {
+    id: 'r1::/home/dev/Repo',
+    repoId: 'r1',
+    path: '/home/dev/Repo',
+    branch: 'main',
+    displayName: 'main',
+    isMainWorktree: true
+  }
+  const child: ReintegrateWorktreeRef = {
+    id: 'r1::/home/dev/repo-child',
+    repoId: 'r1',
+    path: '/home/dev/repo-child',
+    branch: 'feat/case',
+    displayName: 'feat-case',
+    isMainWorktree: false,
+    parentWorktreeId: parent.id
+  }
+
+  // 3. Case-distinct POSIX git-common-dir MUST be rejected as cross_repo
+  const caseCrossRunner: ReintegrateRunner = {
+    async runGit(cwd, args) {
+      if (args[0] === 'status') return { stdout: '', stderr: '', exitCode: 0 }
+      if (args[0] === 'rev-parse' && args.includes('--git-common-dir')) {
+        return {
+          stdout: cwd === parent.path ? '/home/dev/Repo/.git\n' : '/home/dev/repo/.git\n',
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+        return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+      }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    },
+    async runOrcaJson<T>(): Promise<T> {
+      return {} as T
+    }
+  }
+  const crossRes = await previewReintegrate(child, [parent, child], caseCrossRunner)
+  assert.equal(crossRes.ok, false)
+  assert.equal(crossRes.blockedReasons[0]?.code, 'cross_repo')
+
+  // 4. Missing/null HEAD SHA MUST block previewReintegrate (ok: false, supportedModes: [])
+  const missingShaRunner: ReintegrateRunner = {
+    async runGit(_cwd, args) {
+      if (args[0] === 'status') return { stdout: '', stderr: '', exitCode: 0 }
+      if (args[0] === 'rev-parse' && args.includes('--git-common-dir')) {
+        return { stdout: '/home/dev/Repo/.git\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+        return { stdout: '', stderr: 'fatal: ambiguous argument HEAD', exitCode: 128 }
+      }
+      if (args[0] === 'rev-list') return { stdout: '0\t1\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'merge-tree') {
+        return { stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n', stderr: '', exitCode: 0 }
+      }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    },
+    async runOrcaJson<T>(): Promise<T> {
+      return {} as T
+    }
+  }
+  const nullShaPreview = await previewReintegrate(child, [parent, child], missingShaRunner)
+  assert.equal(nullShaPreview.ok, false)
+  assert.deepEqual(nullShaPreview.supportedModes, [])
+  assert.equal(nullShaPreview.blockedReasons.some((b) => b.code === 'git_error'), true)
+
+  // 5. executeReintegrate MUST fail closed with stale_preview when expectedChildHeadSha / expectedParentHeadSha are missing or empty
+  const validSha = '2222222222222222222222222222222222222222'
+  let mergeInvoked = false
+  const validRunner: ReintegrateRunner = {
+    async runGit(_cwd, args) {
+      if (args[0] === 'merge') mergeInvoked = true
+      if (args[0] === 'status') return { stdout: '', stderr: '', exitCode: 0 }
+      if (args[0] === 'rev-parse' && args.includes('--git-common-dir')) {
+        return { stdout: '/home/dev/Repo/.git\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+        return { stdout: `${validSha}\n`, stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'rev-list') return { stdout: '0\t1\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'merge-tree') {
+        return { stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n', stderr: '', exitCode: 0 }
+      }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    },
+    async runOrcaJson<T>(): Promise<T> {
+      return {} as T
+    }
+  }
+  const noChildSha = await executeReintegrate(
+    { child, parent, mode: 'ff-only', expectedChildHeadSha: '', expectedParentHeadSha: validSha },
+    [parent, child],
+    validRunner
+  )
+  assert.equal(noChildSha.ok, false)
+  assert.equal(noChildSha.blockedCode, 'stale_preview')
+
+  const noParentSha = await executeReintegrate(
+    { child, parent, mode: 'ff-only', expectedChildHeadSha: validSha, expectedParentHeadSha: null },
+    [parent, child],
+    validRunner
+  )
+  assert.equal(noParentSha.ok, false)
+  assert.equal(noParentSha.blockedCode, 'stale_preview')
+  assert.equal(mergeInvoked, false)
+})
+
+test('Codex R2 P1 #2 & #4: pre-existing MERGE_HEAD/SQUASH_MSG guard, ownership-verified rollback refusal, and strict post-merge list/ps presence', async () => {
+  const parentSha = '1111111111111111111111111111111111111111'
+  const childSha = '2222222222222222222222222222222222222222'
+  const foreignSha = '9999999999999999999999999999999999999999'
+
+  const parent: ReintegrateWorktreeRef = {
+    id: 'r1::/repo/main',
+    repoId: 'r1',
+    path: '/repo/main',
+    branch: 'main',
+    displayName: 'main',
+    isMainWorktree: true
+  }
+  const child: ReintegrateWorktreeRef = {
+    id: 'r1::/repo/feat',
+    repoId: 'r1',
+    path: '/repo/feat',
+    branch: 'feat/guard',
+    displayName: 'feat-guard',
+    isMainWorktree: false
+  }
+
+  // 1. Pre-existing MERGE_HEAD / CHERRY_PICK_HEAD / REBASE_HEAD blocks BEFORE mutating
+  for (const preRef of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REBASE_HEAD'] as const) {
+    let mergeCalled = false
+    const preOpRunner: ReintegrateRunner = {
+      async runGit(cwd, args) {
+        if (args[0] === 'merge') mergeCalled = true
+        if (args[0] === 'status') return { stdout: '', stderr: '', exitCode: 0 }
+        if (args[0] === 'rev-parse' && args.includes('--git-common-dir')) {
+          return { stdout: '/repo/.git\n', stderr: '', exitCode: 0 }
+        }
+        if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+          return { stdout: `${cwd === child.path ? childSha : parentSha}\n`, stderr: '', exitCode: 0 }
+        }
+        if (args[0] === 'rev-parse' && args.includes(preRef)) {
+          return { stdout: `${foreignSha}\n`, stderr: '', exitCode: 0 }
+        }
+        if (args[0] === 'rev-parse' && args[1] === '-q') {
+          return { stdout: '', stderr: '', exitCode: 1 }
+        }
+        if (args[0] === 'rev-list') return { stdout: '1\t1\n', stderr: '', exitCode: 0 }
+        if (args[0] === 'merge-tree') {
+          return { stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n', stderr: '', exitCode: 0 }
+        }
+        return { stdout: '', stderr: '', exitCode: 0 }
+      },
+      async runOrcaJson<T>(): Promise<T> {
+        return {} as T
+      }
+    }
+    const res = await executeReintegrate(
+      {
+        child,
+        parent,
+        mode: 'merge',
+        expectedChildHeadSha: childSha,
+        expectedParentHeadSha: parentSha
+      },
+      [parent, child],
+      preOpRunner
+    )
+    assert.equal(res.ok, false)
+    assert.equal(res.blockedCode, 'git_error')
+    assert.match(res.detail, new RegExp(preRef))
+    assert.equal(mergeCalled, false)
+  }
+
+  // 2. Foreign MERGE_HEAD (!== childHeadSha) on merge failure REFUSES automatic `git merge --abort`
+  let foreignAbortCalled = false
+  let mergeStarted = false
+  const foreignMergeHeadRunner: ReintegrateRunner = {
+    async runGit(cwd, args) {
+      if (args[0] === 'status') return { stdout: '', stderr: '', exitCode: 0 }
+      if (args[0] === 'rev-parse' && args.includes('--git-common-dir')) {
+        return { stdout: '/repo/.git\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+        return { stdout: `${cwd === child.path ? childSha : parentSha}\n`, stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'rev-parse' && args.includes('MERGE_HEAD')) {
+        return mergeStarted
+          ? { stdout: `${foreignSha}\n`, stderr: '', exitCode: 0 }
+          : { stdout: '', stderr: '', exitCode: 1 }
+      }
+      if (args[0] === 'rev-parse' && args[1] === '-q') return { stdout: '', stderr: '', exitCode: 1 }
+      if (args[0] === 'rev-list') return { stdout: '1\t1\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'merge-tree') {
+        return { stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'merge' && args[1] === '--no-ff') {
+        mergeStarted = true
+        return { stdout: 'CONFLICT (content): Merge conflict in x.ts', stderr: '', exitCode: 1 }
+      }
+      if (args[0] === 'merge' && args[1] === '--abort') {
+        foreignAbortCalled = true
+        return { stdout: '', stderr: '', exitCode: 0 }
+      }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    },
+    async runOrcaJson<T>(): Promise<T> {
+      return {} as T
+    }
+  }
+  const foreignRes = await executeReintegrate(
+    {
+      child,
+      parent,
+      mode: 'merge',
+      expectedChildHeadSha: childSha,
+      expectedParentHeadSha: parentSha
+    },
+    [parent, child],
+    foreignMergeHeadRunner
+  )
+  assert.equal(foreignRes.ok, false)
+  assert.equal(foreignAbortCalled, false)
+  assert.match(foreignRes.detail, /AUTOMATIC ROLLBACK REFUSED/i)
+
+  // 3. Changed parent HEAD during squash failure REFUSES automatic `git reset --merge`
+  let foreignResetCalled = false
+  let squashFailedOnce = false
+  const movedHeadSquashRunner: ReintegrateRunner = {
+    async runGit(cwd, args) {
+      if (args[0] === 'status') {
+        return { stdout: squashFailedOnce ? 'M  file.ts\n' : '', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'rev-parse' && args.includes('--git-common-dir')) {
+        return { stdout: '/repo/.git\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+        if (cwd === child.path) return { stdout: `${childSha}\n`, stderr: '', exitCode: 0 }
+        return {
+          stdout: `${squashFailedOnce ? foreignSha : parentSha}\n`,
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'rev-parse' && args[1] === '-q') return { stdout: '', stderr: '', exitCode: 1 }
+      if (args[0] === 'rev-list') return { stdout: '1\t1\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'merge-tree') {
+        return { stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'merge' && args[1] === '--squash') {
+        squashFailedOnce = true
+        return { stdout: '', stderr: 'fatal: squash conflict', exitCode: 1 }
+      }
+      if (args[0] === 'reset' && args[1] === '--merge') {
+        foreignResetCalled = true
+        return { stdout: '', stderr: '', exitCode: 0 }
+      }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    },
+    async runOrcaJson<T>(): Promise<T> {
+      return {} as T
+    }
+  }
+  const movedRes = await executeReintegrate(
+    {
+      child,
+      parent,
+      mode: 'squash',
+      expectedChildHeadSha: childSha,
+      expectedParentHeadSha: parentSha
+    },
+    [parent, child],
+    movedHeadSquashRunner
+  )
+  assert.equal(movedRes.ok, false)
+  assert.equal(foreignResetCalled, false)
+  assert.match(movedRes.detail, /AUTOMATIC ROLLBACK REFUSED/i)
+
+  // 4. Real Git repo: pre-existing SQUASH_MSG blocks executeReintegrate before mutating
+  const { tmpRoot, mainPath, cleanup } = await createTempRepoWithWorktrees()
+  try {
+    const childPath = path.join(tmpRoot, 'wt-pre-squash')
+    await mustGit(mainPath, ['worktree', 'add', '-b', 'feat/pre-squash', childPath, 'main'])
+    await fsp.writeFile(path.join(childPath, 'new.txt'), 'hello\n', 'utf8')
+    await mustGit(childPath, ['add', '.'])
+    await mustGit(childPath, ['commit', '-m', 'child work'])
+
+    const realMainRef: ReintegrateWorktreeRef = {
+      id: `repo::${mainPath}`,
+      repoId: 'repo',
+      path: mainPath,
+      branch: 'main',
+      displayName: 'main',
+      isMainWorktree: true
+    }
+    const realChildRef: ReintegrateWorktreeRef = {
+      id: `repo::${childPath}`,
+      repoId: 'repo',
+      path: childPath,
+      branch: 'feat/pre-squash',
+      displayName: 'wt-pre-squash',
+      isMainWorktree: false
+    }
+    const nodeRunner = new NodeCommandRunner()
+    const realRunner: ReintegrateRunner = {
+      runGit: (cwd, args, timeoutMs) => nodeRunner.runGit(cwd, args, timeoutMs),
+      runOrcaJson: async <T>(): Promise<T> => ({ worktrees: [] }) as T
+    }
+    const pre = await previewReintegrate(realChildRef, [realMainRef, realChildRef], realRunner)
+    assert.equal(pre.ok, true)
+
+    // Create pre-existing SQUASH_MSG in parent git dir
+    const squashMsgRel = await mustGit(mainPath, ['rev-parse', '--git-path', 'SQUASH_MSG'])
+    const squashMsgAbs = path.resolve(mainPath, squashMsgRel)
+    await fsp.writeFile(squashMsgAbs, 'Pre-existing user squash message\n', 'utf8')
+
+    const blockedBySquashMsg = await executeReintegrate(
+      {
+        child: realChildRef,
+        parent: realMainRef,
+        mode: 'squash',
+        expectedChildHeadSha: pre.childHeadSha,
+        expectedParentHeadSha: pre.parentHeadSha
+      },
+      [realMainRef, realChildRef],
+      realRunner
+    )
+    assert.equal(blockedBySquashMsg.ok, false)
+    assert.equal(blockedBySquashMsg.blockedCode, 'git_error')
+    assert.match(blockedBySquashMsg.detail, /SQUASH_MSG/)
+    // Pre-existing SQUASH_MSG was untouched
+    assert.equal(
+      await fsp.readFile(squashMsgAbs, 'utf8'),
+      'Pre-existing user squash message\n'
+    )
+    await fsp.rm(squashMsgAbs, { force: true })
+
+    // 5. Post-merge cleanup MUST refuse when child is omitted from `worktree ps` or missing from `worktree list`
+    const rmOnOmittedPs: string[][] = []
+    const omittedPsRunner: ReintegrateRunner = {
+      runGit: (cwd, args, timeoutMs) => nodeRunner.runGit(cwd, args, timeoutMs),
+      runOrcaJson: async <T>(args: readonly string[]): Promise<T> => {
+        if (args[0] === 'worktree' && args[1] === 'list') {
+          return {
+            worktrees: [{ id: realChildRef.id, path: realChildRef.path, isMainWorktree: false, hostId: 'local' }]
+          } as T
+        }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return { worktrees: [] } as T // Child omitted from ps!
+        }
+        rmOnOmittedPs.push([...args])
+        return {} as T
+      }
+    }
+    const omittedPsRes = await executeReintegrate(
+      {
+        child: realChildRef,
+        parent: realMainRef,
+        mode: 'ff-only',
+        cleanupChildAfterMerge: true,
+        expectedChildHeadSha: pre.childHeadSha,
+        expectedParentHeadSha: pre.parentHeadSha
+      },
+      [realMainRef, realChildRef],
+      omittedPsRunner
+    )
+    assert.equal(omittedPsRes.ok, true)
+    assert.equal(omittedPsRes.childCleanedUp, false)
+    assert.equal(rmOnOmittedPs.length, 0)
+    assert.match(omittedPsRes.detail, /omitted from worktree ps/i)
+  } finally {
+    await cleanup()
+  }
 })

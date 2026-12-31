@@ -10,6 +10,7 @@ export type CommandResult = {
   stdout: string
   stderr: string
   exitCode: number
+  stdoutBuffer?: Uint8Array
 }
 
 export interface CommandRunner {
@@ -18,7 +19,7 @@ export interface CommandRunner {
     cwd: string,
     args: readonly string[],
     timeoutMs?: number,
-    options?: { wslDistro?: string | null; stdin?: string }
+    options?: { wslDistro?: string | null; stdin?: string | Uint8Array; rawStdout?: boolean }
   ): Promise<CommandResult>
   openFolder(targetPath: string): Promise<{ ok: boolean; detail: string }>
 }
@@ -149,7 +150,8 @@ function execFileAsync(
     timeoutMs: number
     maxBuffer?: number
     env?: Record<string, string | undefined>
-    stdin?: string
+    stdin?: string | Uint8Array
+    rawStdout?: boolean
   }
 ): Promise<CommandResult> {
   return new Promise((resolve, reject) => {
@@ -160,26 +162,54 @@ function execFileAsync(
         cwd: options.cwd,
         timeout: options.timeoutMs,
         maxBuffer: options.maxBuffer ?? 8 * 1024 * 1024,
-        encoding: 'utf8',
+        encoding: options.rawStdout ? 'buffer' : 'utf8',
         env: options.env,
         shell: false,
         windowsHide: true
       },
       (error, stdout, stderr) => {
+        const stdoutBuf =
+          typeof stdout === 'string'
+            ? Buffer.from(stdout, 'utf8')
+            : stdout instanceof Uint8Array
+              ? stdout
+              : Buffer.from('', 'utf8')
+        const stdoutStr = typeof stdout === 'string' ? stdout : Buffer.from(stdoutBuf).toString('utf8')
+        const stderrStr =
+          typeof stderr === 'string'
+            ? stderr
+            : stderr instanceof Uint8Array
+              ? Buffer.from(stderr).toString('utf8')
+              : ''
         if (error) {
           const code = typeof error.code === 'number' ? error.code : 1
-          if (stdout && stdout.trim().startsWith('{')) {
-            resolve({ stdout, stderr: stderr ?? '', exitCode: code })
+          if (stdoutStr && stdoutStr.trim().startsWith('{')) {
+            resolve({
+              stdout: stdoutStr,
+              stderr: stderrStr,
+              exitCode: code,
+              ...(options.rawStdout ? { stdoutBuffer: stdoutBuf } : {})
+            })
             return
           }
           const enriched = Object.assign(
-            new Error(stderr?.trim() || error.message || `Command failed: ${bin}`),
-            { stdout: stdout ?? '', stderr: stderr ?? '', exitCode: code }
+            new Error(stderrStr.trim() || error.message || `Command failed: ${bin}`),
+            {
+              stdout: stdoutStr,
+              stderr: stderrStr,
+              exitCode: code,
+              ...(options.rawStdout ? { stdoutBuffer: stdoutBuf } : {})
+            }
           )
           reject(enriched)
           return
         }
-        resolve({ stdout: stdout ?? '', stderr: stderr ?? '', exitCode: 0 })
+        resolve({
+          stdout: stdoutStr,
+          stderr: stderrStr,
+          exitCode: 0,
+          ...(options.rawStdout ? { stdoutBuffer: stdoutBuf } : {})
+        })
       }
     )
     if (child?.stdin) {
@@ -248,21 +278,29 @@ export class NodeCommandRunner implements CommandRunner {
     cwd: string,
     args: readonly string[],
     timeoutMs = 10_000,
-    options?: { wslDistro?: string | null; stdin?: string }
+    options?: { wslDistro?: string | null; stdin?: string | Uint8Array; rawStdout?: boolean }
   ): Promise<CommandResult> {
     const spec = buildGitCommandSpec(cwd, args, { wslDistro: options?.wslDistro })
     try {
       return await execFileAsync(spec.bin, spec.args, {
         cwd: spec.cwd,
         timeoutMs,
-        stdin: options?.stdin
+        stdin: options?.stdin,
+        rawStdout: options?.rawStdout
       })
     } catch (err) {
-      const e = err as { stdout?: string; stderr?: string; exitCode?: number; message?: string }
+      const e = err as {
+        stdout?: string
+        stderr?: string
+        exitCode?: number
+        message?: string
+        stdoutBuffer?: Uint8Array
+      }
       return {
         stdout: e.stdout ?? '',
         stderr: e.stderr ?? e.message ?? '',
-        exitCode: typeof e.exitCode === 'number' ? e.exitCode : 1
+        exitCode: typeof e.exitCode === 'number' ? e.exitCode : 1,
+        ...(e.stdoutBuffer ? { stdoutBuffer: e.stdoutBuffer } : {})
       }
     }
   }

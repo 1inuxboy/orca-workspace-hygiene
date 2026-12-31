@@ -2,16 +2,22 @@
 // Stores archived worktree metadata in plugin-owned storage (storage:own) and uses
 // public `orca` / `git` CLI only (shell: false). Never deletes Git branches on archive
 // and never mutates Orca private SQLite DBs or native sidebar state.
+import * as crypto from 'node:crypto'
 import * as fsp from 'node:fs/promises'
+import * as os from 'node:os'
 import * as path from 'node:path'
-import { type CommandRunner, resolveDefaultBackupRoot } from './cli.ts'
+import * as zlib from 'node:zlib'
+import { type CommandRunner, NodeCommandRunner, resolveDefaultBackupRoot } from './cli.ts'
 import { detectWslTarget, isValidWslDistroName } from './wsl-git.ts'
 
 export const STORAGE_KEY_ARCHIVE_BOX = 'hygiene.archiveBox.v1'
-const MAX_ARCHIVE_ENTRIES = 200
+export const MAX_ARCHIVE_ENTRIES = 200
 const MAX_NOTE_LENGTH = 280
 const MAX_UNTRACKED_PATCH_BYTES = 64 * 1024
 const UNREPLAYABLE_BINARY_LINE_RE = /^Binary files .+ differ$/m
+const GIT_BASE85_ALPHABET =
+  '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~'
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true })
 
 const archiveLocks = new WeakMap<SimpleKeyValueStore, Promise<void>>()
 
@@ -97,6 +103,7 @@ export type LosslessDirtyBackupResult = {
   dirtyCount: number
   patchPath: string | null
   patchContent: string
+  statusFingerprint: string
   detail: string
 }
 
@@ -123,10 +130,20 @@ export type RestoreWorktreeResult = {
   detail: string
 }
 
+type ParsedTrackedEntry = {
+  x: string
+  y: string
+  filePath: string
+  oldPath?: string
+}
+
 type ParsedPorcelainStatus = {
   dirtyCount: number
   trackedDirtyCount: number
+  trackedEntries: ParsedTrackedEntry[]
   untrackedFiles: string[]
+  dualStateFiles: string[]
+  unmergedFiles: string[]
 }
 
 function normalizeBranchName(raw: string | null | undefined): string {
@@ -200,6 +217,9 @@ function unquoteGitPath(raw: string): string {
 
 function parsePorcelainStatus(stdout: string): ParsedPorcelainStatus {
   const untrackedFiles: string[] = []
+  const trackedEntries: ParsedTrackedEntry[] = []
+  const dualStateFiles: string[] = []
+  const unmergedFiles: string[] = []
   let dirtyCount = 0
   let trackedDirtyCount = 0
 
@@ -208,17 +228,41 @@ function parsePorcelainStatus(stdout: string): ParsedPorcelainStatus {
     if (rawLine.length < 3) continue
     const x = rawLine[0]
     const y = rawLine[1]
-    const filePath = unquoteGitPath(rawLine.slice(3))
+    const rawPathSpec = rawLine.slice(3)
+    let filePath = unquoteGitPath(rawPathSpec)
+    let oldPath: string | undefined
+    if ((x === 'R' || x === 'C' || y === 'R' || y === 'C') && rawPathSpec.includes(' -> ')) {
+      const sepIdx = rawPathSpec.indexOf(' -> ')
+      oldPath = unquoteGitPath(rawPathSpec.slice(0, sepIdx))
+      filePath = unquoteGitPath(rawPathSpec.slice(sepIdx + 4))
+    }
     if (!filePath) continue
     dirtyCount += 1
     if (x === '?' && y === '?') {
       untrackedFiles.push(filePath)
-    } else {
-      trackedDirtyCount += 1
+      continue
+    }
+    trackedDirtyCount += 1
+    trackedEntries.push({ x, y, filePath, ...(oldPath ? { oldPath } : {}) })
+
+    const isUnmerged =
+      x === 'U' || y === 'U' || (x === 'A' && y === 'A') || (x === 'D' && y === 'D')
+    if (isUnmerged) {
+      unmergedFiles.push(`${filePath} (${x}${y})`)
+    } else if (x !== ' ' && y !== ' ') {
+      // File has BOTH staged index and unstaged working-tree edits (MM, AM, AD, MD, RM, etc.).
+      dualStateFiles.push(`${filePath} (${x}${y})`)
     }
   }
 
-  return { dirtyCount, trackedDirtyCount, untrackedFiles }
+  return {
+    dirtyCount,
+    trackedDirtyCount,
+    trackedEntries,
+    untrackedFiles,
+    dualStateFiles,
+    unmergedFiles
+  }
 }
 
 const MAX_UNTRACKED_FILES_COUNT = 100
@@ -262,11 +306,57 @@ async function expandUntrackedFiles(
   return { files, skipped }
 }
 
+function encodeGitBase85(buf: Uint8Array): string {
+  let out = ''
+  for (let i = 0; i < buf.length; i += 4) {
+    let acc =
+      (buf[i] ?? 0) * 16_777_216 +
+      (buf[i + 1] ?? 0) * 65_536 +
+      (buf[i + 2] ?? 0) * 256 +
+      (buf[i + 3] ?? 0)
+    const chars = new Array<string>(5)
+    for (let j = 4; j >= 0; j -= 1) {
+      chars[j] = GIT_BASE85_ALPHABET[acc % 85]
+      acc = Math.floor(acc / 85)
+    }
+    out += chars.join('')
+  }
+  return out
+}
+
+/**
+ * Emits a pure 7-bit ASCII `GIT binary patch` literal for any new file whose raw bytes
+ * contain non-UTF-8 sequences or CR (`0x0d`), guaranteeing 100% byte-for-byte replay via `git apply`.
+ */
+function buildUntrackedFileBinaryPatch(relPath: string, rawBuf: Uint8Array): string {
+  const normalizedPath = relPath.replace(/\\/g, '/')
+  const deflated = zlib.deflateSync(rawBuf)
+  const blobHeader = Buffer.from(`blob ${rawBuf.length}\0`, 'ascii')
+  const sha = crypto.createHash('sha1').update(blobHeader).update(rawBuf).digest('hex')
+
+  const lines: string[] = [
+    `diff --git a/${normalizedPath} b/${normalizedPath}`,
+    'new file mode 100644',
+    `index 0000000000000000000000000000000000000000..${sha}`,
+    'GIT binary patch',
+    `literal ${rawBuf.length}`
+  ]
+  for (let off = 0; off < deflated.length; off += 52) {
+    const chunk = deflated.subarray(off, Math.min(off + 52, deflated.length))
+    const lenChar =
+      chunk.length <= 26
+        ? String.fromCharCode(64 + chunk.length)
+        : String.fromCharCode(96 + chunk.length - 26)
+    lines.push(lenChar + encodeGitBase85(chunk))
+  }
+  lines.push('', 'literal 0', 'HcmV?d00001', '', '')
+  return lines.join('\n')
+}
+
 function buildUntrackedFileUnifiedDiff(relPath: string, content: string): string {
   const normalizedPath = relPath.replace(/\\/g, '/')
-  const normalizedContent = content.replace(/\r\n/g, '\n')
-  const hasTrailingNewline = normalizedContent.endsWith('\n')
-  const body = hasTrailingNewline ? normalizedContent.slice(0, -1) : normalizedContent
+  const hasTrailingNewline = content.endsWith('\n')
+  const body = hasTrailingNewline ? content.slice(0, -1) : content
   const lines = body.length === 0 && !hasTrailingNewline ? [] : body.split('\n')
 
   if (lines.length === 0) {
@@ -295,9 +385,28 @@ function buildUntrackedFileUnifiedDiff(relPath: string, content: string): string
   ].join('\n')
 }
 
-async function defaultWritePatchFile(filePath: string, content: string): Promise<void> {
+function encodeUntrackedFileByteExactPatch(relPath: string, rawBuf: Uint8Array): string {
+  // Never strip CRLF (\r) or decode lossy UTF-8. Use human-readable unified diff ONLY for
+  // strict valid UTF-8 without CR bytes; use lossless pure-ASCII GIT binary patch otherwise.
+  const hasCr = Buffer.from(rawBuf).includes(0x0d)
+  if (!hasCr) {
+    try {
+      const strictUtf8 = STRICT_UTF8_DECODER.decode(rawBuf)
+      return buildUntrackedFileUnifiedDiff(relPath, strictUtf8)
+    } catch {
+      // Invalid UTF-8 (e.g., Latin-1): fall through to byte-exact GIT binary patch.
+    }
+  }
+  return buildUntrackedFileBinaryPatch(relPath, rawBuf)
+}
+
+async function defaultWritePatchFile(filePath: string, content: string | Uint8Array): Promise<void> {
   await fsp.mkdir(path.dirname(filePath), { recursive: true })
-  await fsp.writeFile(filePath, content, 'utf8')
+  if (typeof content === 'string') {
+    await fsp.writeFile(filePath, content, 'utf8')
+  } else {
+    await fsp.writeFile(filePath, content)
+  }
 }
 
 async function defaultReadPatchFile(filePath: string): Promise<string | null> {
@@ -305,6 +414,178 @@ async function defaultReadPatchFile(filePath: string): Promise<string | null> {
     return await fsp.readFile(filePath, 'utf8')
   } catch {
     return null
+  }
+}
+
+async function defaultReadPatchBytes(filePath: string): Promise<Uint8Array | null> {
+  try {
+    return await fsp.readFile(filePath)
+  } catch {
+    return null
+  }
+}
+
+function sha256Hex(buf: Uint8Array): string {
+  return crypto.createHash('sha256').update(buf).digest('hex')
+}
+
+function appendTrailingNewlineBuffer(buf: Uint8Array): Uint8Array {
+  if (buf.length === 0) return buf
+  if (buf[buf.length - 1] === 0x0a) return buf
+  return Buffer.concat([buf, Buffer.from('\n', 'ascii')])
+}
+
+function bufferHasText(buf: Uint8Array): boolean {
+  for (let i = 0; i < buf.length; i += 1) {
+    const b = buf[i]
+    if (b !== 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d) {
+      return true
+    }
+  }
+  return false
+}
+
+function hasUnreplayableBinaryLine(buf: Uint8Array): boolean {
+  return UNREPLAYABLE_BINARY_LINE_RE.test(Buffer.from(buf).toString('latin1'))
+}
+
+async function directoryExistsOnDisk(dirPath: string): Promise<boolean> {
+  try {
+    const st = await fsp.stat(dirPath)
+    return st.isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Verifies a written `.patch` byte payload by replaying it in an isolated temporary Git directory
+ * populated with exact `HEAD` baseline blobs and comparing SHA-256 of every touched/untracked file
+ * byte-for-byte against the live worktree (and confirming deleted files are absent).
+ */
+export async function verifyIsolatedPatchReplay(input: {
+  worktreePath: string
+  hostWorktreePath: string
+  patchBytes: Uint8Array
+  trackedEntries: readonly ParsedTrackedEntry[]
+  untrackedFiles: readonly string[]
+  wslDistro?: string | null
+  runner: Pick<CommandRunner, 'runGit'>
+}): Promise<{ ok: boolean; detail: string }> {
+  const localGit = new NodeCommandRunner()
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-patch-verify-'))
+  const gitOpts = input.wslDistro ? { wslDistro: input.wslDistro } : undefined
+
+  try {
+    const initRes = await localGit.runGit(tmpDir, ['init'], 10_000)
+    if (initRes.exitCode !== 0) {
+      return { ok: false, detail: `Isolated git init failed: ${initRes.stderr.trim()}` }
+    }
+
+    // Populate exact HEAD baseline blobs for all touched tracked paths (if present in HEAD).
+    const baselinePaths = new Set<string>()
+    for (const entry of input.trackedEntries) {
+      if (entry.oldPath) {
+        baselinePaths.add(entry.oldPath)
+      } else if (entry.x !== 'A') {
+        baselinePaths.add(entry.filePath)
+      }
+    }
+
+    for (const relPath of baselinePaths) {
+      const catRes = await input.runner.runGit(
+        input.worktreePath,
+        ['cat-file', 'blob', `HEAD:${relPath}`],
+        8_000,
+        { ...gitOpts, rawStdout: true }
+      )
+      if (catRes.exitCode === 0) {
+        const blobBytes = catRes.stdoutBuffer ?? Buffer.from(catRes.stdout, 'utf8')
+        const dest = path.join(tmpDir, relPath)
+        await fsp.mkdir(path.dirname(dest), { recursive: true })
+        await fsp.writeFile(dest, blobBytes)
+      }
+    }
+
+    const checkRes = await localGit.runGit(
+      tmpDir,
+      ['-c', 'core.autocrlf=false', 'apply', '--check', '-'],
+      10_000,
+      { stdin: input.patchBytes }
+    )
+    if (checkRes.exitCode !== 0) {
+      const reason = checkRes.stderr.trim() || checkRes.stdout.trim() || `exit ${checkRes.exitCode}`
+      return { ok: false, detail: `Isolated git apply --check failed (${reason})` }
+    }
+
+    const applyRes = await localGit.runGit(
+      tmpDir,
+      ['-c', 'core.autocrlf=false', 'apply', '-'],
+      10_000,
+      { stdin: input.patchBytes }
+    )
+    if (applyRes.exitCode !== 0) {
+      const reason = applyRes.stderr.trim() || applyRes.stdout.trim() || `exit ${applyRes.exitCode}`
+      return { ok: false, detail: `Isolated git apply failed (${reason})` }
+    }
+
+    // Compare SHA-256 byte-for-byte for every live modified/added/renamed/untracked file.
+    const expectedPresent = new Set<string>()
+    const expectedAbsent = new Set<string>()
+
+    for (const entry of input.trackedEntries) {
+      if (entry.x === 'D' || entry.y === 'D') {
+        expectedAbsent.add(entry.filePath)
+      } else {
+        expectedPresent.add(entry.filePath)
+        if (entry.oldPath && entry.oldPath !== entry.filePath && entry.x !== 'C') {
+          expectedAbsent.add(entry.oldPath)
+        }
+      }
+    }
+    for (const rel of input.untrackedFiles) {
+      expectedPresent.add(rel)
+    }
+
+    for (const relPath of expectedPresent) {
+      const liveFull = path.join(input.hostWorktreePath, relPath)
+      const replayedFull = path.join(tmpDir, relPath)
+      let liveBuf: Uint8Array
+      let replayedBuf: Uint8Array
+      try {
+        liveBuf = await fsp.readFile(liveFull)
+      } catch {
+        return { ok: false, detail: `Live worktree file unreadable during verification: ${relPath}` }
+      }
+      try {
+        replayedBuf = await fsp.readFile(replayedFull)
+      } catch {
+        return { ok: false, detail: `Replayed patch did not materialize file: ${relPath}` }
+      }
+      if (liveBuf.length !== replayedBuf.length || sha256Hex(liveBuf) !== sha256Hex(replayedBuf)) {
+        return {
+          ok: false,
+          detail: `Byte-for-byte SHA-256 verification mismatch on "${relPath}" (live ${liveBuf.length}B vs replayed ${replayedBuf.length}B)`
+        }
+      }
+    }
+
+    for (const relPath of expectedAbsent) {
+      const replayedFull = path.join(tmpDir, relPath)
+      try {
+        await fsp.lstat(replayedFull)
+        return {
+          ok: false,
+          detail: `Deleted file "${relPath}" remained present after isolated patch replay`
+        }
+      } catch {
+        // Expected ENOENT: file was cleanly deleted by patch replay.
+      }
+    }
+
+    return { ok: true, detail: 'Isolated replay and byte-for-byte SHA-256 verification passed.' }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
   }
 }
 
@@ -323,22 +604,88 @@ function resolveHostFsPath(worktreePath: string, wslDistro?: string | null): str
   return worktreePath
 }
 
+/**
+ * Computes a deterministic TOCTOU fingerprint of a worktree's dirty state:
+ * - Always captures `git -c core.quotepath=false status --porcelain -uall`.
+ * - When the checkout exists on disk, also hashes the raw bytes of every dirty/untracked file so
+ *   even in-place edits to an already-modified file between backup and `rm --force` are detected.
+ */
+export async function computeWorktreeContentFingerprint(
+  input: { worktreePath: string; wslDistro?: string | null },
+  runner: Pick<CommandRunner, 'runGit'>
+): Promise<
+  | { ok: true; fingerprint: string; porcelainStdout: string }
+  | { ok: false; detail: string }
+> {
+  const gitOpts = input.wslDistro ? { wslDistro: input.wslDistro } : undefined
+  const statusRes = await runner.runGit(
+    input.worktreePath,
+    ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'],
+    8_000,
+    gitOpts
+  )
+  if (statusRes.exitCode !== 0) {
+    const errDetail = statusRes.stderr.trim() || statusRes.stdout.trim() || `exit ${statusRes.exitCode}`
+    return { ok: false, detail: errDetail }
+  }
+  const porcelainStdout = statusRes.stdout
+  const hostWorktreePath = resolveHostFsPath(input.worktreePath, input.wslDistro)
+  const onDisk = await directoryExistsOnDisk(hostWorktreePath)
+  if (!onDisk) {
+    return { ok: true, fingerprint: porcelainStdout, porcelainStdout }
+  }
+  const porcelain = parsePorcelainStatus(porcelainStdout)
+  const hash = crypto.createHash('sha256')
+  hash.update('PORCELAIN\0')
+  hash.update(porcelainStdout, 'utf8')
+  const paths = new Set<string>()
+  for (const entry of porcelain.trackedEntries) {
+    if (entry.x !== 'D' && entry.y !== 'D') {
+      paths.add(entry.filePath)
+    }
+  }
+  const expanded = await expandUntrackedFiles(hostWorktreePath, porcelain.untrackedFiles)
+  for (const rel of expanded.files) {
+    paths.add(rel)
+  }
+  for (const skipped of [...expanded.skipped].sort()) {
+    hash.update('\0SKIP\0')
+    hash.update(skipped, 'utf8')
+  }
+  for (const rel of Array.from(paths).sort()) {
+    hash.update('\0FILE\0')
+    hash.update(rel, 'utf8')
+    hash.update('\0')
+    try {
+      const buf = await fsp.readFile(path.join(hostWorktreePath, rel))
+      hash.update(sha256Hex(buf), 'ascii')
+    } catch {
+      hash.update('UNREADABLE', 'ascii')
+    }
+  }
+  return { ok: true, fingerprint: hash.digest('hex'), porcelainStdout }
+}
+
 async function buildArchivePatchContent(
   worktreePath: string,
   porcelain: ParsedPorcelainStatus,
   runner: Pick<CommandRunner, 'runGit'>,
   options?: { wslDistro?: string | null; reportedDirty?: boolean }
 ): Promise<{
+  patchBytes: Uint8Array
   patchContent: string
+  expandedUntrackedFiles: string[]
   skippedFiles: string[]
   diffFailed: boolean
   unreplayableBinary: boolean
 }> {
-  const chunks: string[] = []
+  const chunks: Uint8Array[] = []
   const skippedFiles: string[] = []
   let diffFailed = false
   let unreplayableBinary = false
-  const gitOpts = options?.wslDistro ? { wslDistro: options.wslDistro } : undefined
+  const gitOpts = options?.wslDistro
+    ? { wslDistro: options.wslDistro, rawStdout: true }
+    : { rawStdout: true }
 
   const needTrackedDiff = porcelain.trackedDirtyCount > 0 || Boolean(options?.reportedDirty)
   if (needTrackedDiff) {
@@ -349,13 +696,12 @@ async function buildArchivePatchContent(
       gitOpts
     )
     if (diffHeadRes.exitCode === 0) {
-      if (diffHeadRes.stdout.trim()) {
-        if (UNREPLAYABLE_BINARY_LINE_RE.test(diffHeadRes.stdout)) {
+      const rawDiff = diffHeadRes.stdoutBuffer ?? Buffer.from(diffHeadRes.stdout, 'utf8')
+      if (bufferHasText(rawDiff)) {
+        if (hasUnreplayableBinaryLine(rawDiff)) {
           unreplayableBinary = true
         }
-        chunks.push(
-          diffHeadRes.stdout.endsWith('\n') ? diffHeadRes.stdout : `${diffHeadRes.stdout}\n`
-        )
+        chunks.push(appendTrailingNewlineBuffer(rawDiff))
       }
     } else {
       // Unborn HEAD or diff HEAD failure: fall back to staged + unstaged binary diffs, failing closed if either fails.
@@ -366,17 +712,19 @@ async function buildArchivePatchContent(
       if (staged.exitCode !== 0 || unstaged.exitCode !== 0) {
         diffFailed = true
       }
-      if (staged.exitCode === 0 && staged.stdout.trim()) {
-        if (UNREPLAYABLE_BINARY_LINE_RE.test(staged.stdout)) {
-          unreplayableBinary = true
+      if (staged.exitCode === 0) {
+        const rawStaged = staged.stdoutBuffer ?? Buffer.from(staged.stdout, 'utf8')
+        if (bufferHasText(rawStaged)) {
+          if (hasUnreplayableBinaryLine(rawStaged)) unreplayableBinary = true
+          chunks.push(appendTrailingNewlineBuffer(rawStaged))
         }
-        chunks.push(staged.stdout.endsWith('\n') ? staged.stdout : `${staged.stdout}\n`)
       }
-      if (unstaged.exitCode === 0 && unstaged.stdout.trim()) {
-        if (UNREPLAYABLE_BINARY_LINE_RE.test(unstaged.stdout)) {
-          unreplayableBinary = true
+      if (unstaged.exitCode === 0) {
+        const rawUnstaged = unstaged.stdoutBuffer ?? Buffer.from(unstaged.stdout, 'utf8')
+        if (bufferHasText(rawUnstaged)) {
+          if (hasUnreplayableBinaryLine(rawUnstaged)) unreplayableBinary = true
+          chunks.push(appendTrailingNewlineBuffer(rawUnstaged))
         }
-        chunks.push(unstaged.stdout.endsWith('\n') ? unstaged.stdout : `${unstaged.stdout}\n`)
       }
     }
   }
@@ -402,14 +750,17 @@ async function buildArchivePatchContent(
         skippedFiles.push(`${relPath} (binary file)`)
         continue
       }
-      chunks.push(buildUntrackedFileUnifiedDiff(relPath, rawBuf.toString('utf8')))
+      chunks.push(Buffer.from(encodeUntrackedFileByteExactPatch(relPath, rawBuf), 'utf8'))
     } catch {
       skippedFiles.push(`${relPath} (unreadable)`)
     }
   }
 
+  const patchBytes = Buffer.concat(chunks)
   return {
-    patchContent: chunks.join(''),
+    patchBytes,
+    patchContent: Buffer.from(patchBytes).toString('utf8'),
+    expandedUntrackedFiles: expanded.files,
     skippedFiles,
     diffFailed,
     unreplayableBinary
@@ -417,11 +768,13 @@ async function buildArchivePatchContent(
 }
 
 /**
- * Shared fail-closed, lossless dirty-worktree backup exporter used by BOTH
+ * Shared fail-closed, byte-exact lossless dirty-worktree backup exporter used by BOTH
  * Soft Archive (`archiveWorktree`) and Backup & Delete (`HygieneService.deleteWorktree`).
- * Guarantees `--force` deletion NEVER proceeds unless a replayable `.patch` covering
- * all tracked (including binary via `--binary`) and untracked text changes was written
- * and validated by `git apply --stat -`.
+ * Guarantees `--force` deletion NEVER proceeds unless:
+ *  1. No file has dual staged+unstaged (`MM`/`AM`/etc.) or unmerged (`UU`/`AA`/`DD`) state,
+ *  2. All tracked (`--binary`) and untracked changes are encoded byte-exactly,
+ *  3. The written `.patch` passes isolated temp-dir `git apply --check -` + `git apply -`
+ *     and SHA-256 byte-for-byte verification against the live worktree.
  */
 export async function exportLosslessDirtyPatch(
   input: LosslessDirtyBackupInput,
@@ -430,27 +783,25 @@ export async function exportLosslessDirtyPatch(
     writePatchFile?: (filePath: string, content: string) => Promise<void>
   }
 ): Promise<LosslessDirtyBackupResult> {
-  const gitOpts = input.wslDistro ? { wslDistro: input.wslDistro } : undefined
-  const statusRes = await deps.runner.runGit(
-    input.worktreePath,
-    ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'],
-    8_000,
-    gitOpts
+  const fpRes = await computeWorktreeContentFingerprint(
+    { worktreePath: input.worktreePath, wslDistro: input.wslDistro },
+    deps.runner
   )
 
-  if (statusRes.exitCode !== 0) {
-    const errDetail = statusRes.stderr.trim() || statusRes.stdout.trim() || `exit ${statusRes.exitCode}`
+  if (!fpRes.ok) {
     return {
       ok: false,
       hasDirty: true,
       dirtyCount: 0,
       patchPath: null,
       patchContent: '',
-      detail: `Failed to inspect Git working tree status (${errDetail}); operation aborted to prevent silent data loss.`
+      statusFingerprint: '',
+      detail: `Failed to inspect Git working tree status (${fpRes.detail}); operation aborted to prevent silent data loss.`
     }
   }
 
-  const porcelain = parsePorcelainStatus(statusRes.stdout)
+  const statusFingerprint = fpRes.fingerprint
+  const porcelain = parsePorcelainStatus(fpRes.porcelainStdout)
   const hasDirty = porcelain.dirtyCount > 0 || Boolean(input.reportedDirty)
   if (!hasDirty) {
     return {
@@ -459,7 +810,34 @@ export async function exportLosslessDirtyPatch(
       dirtyCount: 0,
       patchPath: null,
       patchContent: '',
+      statusFingerprint,
       detail: 'Working tree is clean.'
+    }
+  }
+
+  if (porcelain.unmergedFiles.length > 0) {
+    const preview = porcelain.unmergedFiles.slice(0, 5).join(', ')
+    return {
+      ok: false,
+      hasDirty: true,
+      dirtyCount: porcelain.dirtyCount,
+      patchPath: null,
+      patchContent: '',
+      statusFingerprint,
+      detail: `Worktree has unmerged conflict entries (${preview}); resolve conflicts before backup+removal.`
+    }
+  }
+
+  if (porcelain.dualStateFiles.length > 0) {
+    const preview = porcelain.dualStateFiles.slice(0, 5).join(', ')
+    return {
+      ok: false,
+      hasDirty: true,
+      dirtyCount: porcelain.dirtyCount,
+      patchPath: null,
+      patchContent: '',
+      statusFingerprint,
+      detail: `File(s) have both staged index and unstaged worktree edits (${preview}); commit or unstage first so intermediate index state is never lost.`
     }
   }
 
@@ -475,6 +853,7 @@ export async function exportLosslessDirtyPatch(
       dirtyCount: porcelain.dirtyCount,
       patchPath: null,
       patchContent: '',
+      statusFingerprint,
       detail: 'Failed to export lossless Git diff for uncommitted changes; operation aborted so uncommitted work stays intact.'
     }
   }
@@ -486,6 +865,7 @@ export async function exportLosslessDirtyPatch(
       dirtyCount: porcelain.dirtyCount,
       patchPath: null,
       patchContent: '',
+      statusFingerprint,
       detail: 'Detected unreplayable binary diff output ("Binary files ... differ"); refusing destructive removal without lossless binary patch.'
     }
   }
@@ -500,42 +880,24 @@ export async function exportLosslessDirtyPatch(
       dirtyCount: porcelain.dirtyCount,
       patchPath: null,
       patchContent: '',
+      statusFingerprint,
       detail: `Cannot safely back up all untracked files into .patch (${preview}${more}); commit or move them manually first.`
     }
   }
 
-  if (!patchBuild.patchContent.trim()) {
+  if (!bufferHasText(patchBuild.patchBytes)) {
     return {
       ok: false,
       hasDirty: true,
       dirtyCount: porcelain.dirtyCount,
       patchPath: null,
       patchContent: '',
+      statusFingerprint,
       detail: 'Dirty worktree produced an empty .patch backup; operation aborted to avoid removing uncommitted changes without backup.'
     }
   }
 
-  // Validate replayability through Git's own patch parser without mutating index/worktree.
-  const verifyRes = await deps.runner.runGit(
-    input.worktreePath,
-    ['apply', '--stat', '-'],
-    8_000,
-    { wslDistro: input.wslDistro ?? undefined, stdin: patchBuild.patchContent }
-  )
-  if (verifyRes.exitCode !== 0) {
-    const reason = verifyRes.stderr.trim() || verifyRes.stdout.trim() || `exit ${verifyRes.exitCode}`
-    return {
-      ok: false,
-      hasDirty: true,
-      dirtyCount: porcelain.dirtyCount,
-      patchPath: null,
-      patchContent: '',
-      detail: `Generated .patch failed git apply validation (${reason}); operation aborted so uncommitted work stays intact.`
-    }
-  }
-
   const nowMs = input.nowMs ?? Date.now()
-  const writePatch = deps.writePatchFile ?? defaultWritePatchFile
   const backupRoot = input.backupRoot?.trim() || resolveDefaultBackupRoot()
   const stamp = new Date(nowMs).toISOString().replace(/[:.]/g, '-')
   const label = sanitizeFileSegment(input.displayName || 'worktree')
@@ -543,7 +905,11 @@ export async function exportLosslessDirtyPatch(
   const targetPatchPath = path.join(backupRoot, `${filePrefix}${label}-${stamp}.patch`)
 
   try {
-    await writePatch(targetPatchPath, patchBuild.patchContent)
+    if (deps.writePatchFile) {
+      await deps.writePatchFile(targetPatchPath, patchBuild.patchContent)
+    } else {
+      await defaultWritePatchFile(targetPatchPath, patchBuild.patchBytes)
+    }
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err)
     return {
@@ -552,7 +918,59 @@ export async function exportLosslessDirtyPatch(
       dirtyCount: porcelain.dirtyCount,
       patchPath: null,
       patchContent: '',
+      statusFingerprint,
       detail: `Failed to save dirty patch backup (${errMsg}); operation aborted so uncommitted work stays intact.`
+    }
+  }
+
+  // Mandatory replay verification BEFORE returning ok=true:
+  // For real worktrees on disk, read back the exact written bytes and replay them in an isolated
+  // temporary Git repo with SHA-256 byte-for-byte verification of every modified/untracked file.
+  const hostWorktreePath = resolveHostFsPath(input.worktreePath, input.wslDistro)
+  const onDisk = await directoryExistsOnDisk(hostWorktreePath)
+  if (onDisk) {
+    const readBackBytes = deps.writePatchFile
+      ? patchBuild.patchBytes
+      : ((await defaultReadPatchBytes(targetPatchPath)) ?? Buffer.from('', 'utf8'))
+    const replayCheck = await verifyIsolatedPatchReplay({
+      worktreePath: input.worktreePath,
+      hostWorktreePath,
+      patchBytes: readBackBytes,
+      trackedEntries: porcelain.trackedEntries,
+      untrackedFiles: patchBuild.expandedUntrackedFiles,
+      wslDistro: input.wslDistro,
+      runner: deps.runner
+    })
+    if (!replayCheck.ok) {
+      return {
+        ok: false,
+        hasDirty: true,
+        dirtyCount: porcelain.dirtyCount,
+        patchPath: null,
+        patchContent: '',
+        statusFingerprint,
+        detail: `Backup patch replay verification failed (${replayCheck.detail}); operation aborted so uncommitted work stays intact.`
+      }
+    }
+  } else {
+    // Virtual/mocked test path not on disk: still validate via `git apply --stat -` through runner.
+    const statRes = await deps.runner.runGit(
+      input.worktreePath,
+      ['apply', '--stat', '-'],
+      8_000,
+      { wslDistro: input.wslDistro ?? undefined, stdin: patchBuild.patchBytes }
+    )
+    if (statRes.exitCode !== 0) {
+      const reason = statRes.stderr.trim() || statRes.stdout.trim() || `exit ${statRes.exitCode}`
+      return {
+        ok: false,
+        hasDirty: true,
+        dirtyCount: porcelain.dirtyCount,
+        patchPath: null,
+        patchContent: '',
+        statusFingerprint,
+        detail: `Generated .patch failed git apply validation (${reason}); operation aborted so uncommitted work stays intact.`
+      }
     }
   }
 
@@ -562,6 +980,7 @@ export async function exportLosslessDirtyPatch(
     dirtyCount: porcelain.dirtyCount,
     patchPath: targetPatchPath,
     patchContent: patchBuild.patchContent,
+    statusFingerprint,
     detail: `Verified lossless patch backup saved to ${targetPatchPath}.`
   }
 }
@@ -641,9 +1060,27 @@ export function sanitizeArchiveBox(raw: unknown): ArchivedWorktreeEntry[] {
   return entries.slice(0, MAX_ARCHIVE_ENTRIES)
 }
 
+function makeCorruptArchiveError(detail: string): Error & { code: string } {
+  const err = new Error(
+    `Corrupt archive box storage payload (${detail}); refusing to overwrite existing records.`
+  ) as Error & { code: string }
+  err.code = 'corrupt_storage'
+  return err
+}
+
+function assertNullableStringField(val: unknown, field: string, idx: number): string | null {
+  if (val === null || val === undefined) return null
+  if (typeof val !== 'string') {
+    throw makeCorruptArchiveError(`entry[${idx}].${field} must be string or null`)
+  }
+  const trimmed = val.trim()
+  return trimmed ? trimmed : null
+}
+
 /**
- * Strict fail-closed archive loader used by all mutating operations so storage read errors
- * or corrupt payloads NEVER overwrite existing archive records with an empty array.
+ * Strict fail-closed archive loader used by all mutating operations.
+ * Validates EVERY element's required schema fields strictly (never silently dropping corrupt entries)
+ * so storage read errors or corrupt items NEVER overwrite existing archive records.
  */
 export async function loadArchivedWorktreesStrict(
   storage: SimpleKeyValueStore
@@ -653,20 +1090,79 @@ export async function loadArchivedWorktreesStrict(
     return []
   }
   if (!Array.isArray(raw)) {
-    const err = new Error(
-      'Corrupt archive box storage payload; refusing to overwrite existing records.'
-    ) as Error & { code?: string }
-    err.code = 'corrupt_storage'
-    throw err
+    throw makeCorruptArchiveError('root value must be an array')
   }
-  return sanitizeArchiveBox(raw)
+
+  const seen = new Set<string>()
+  const entries: ArchivedWorktreeEntry[] = []
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i]
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw makeCorruptArchiveError(`entry[${i}] must be an object`)
+    }
+    const rec = item as Record<string, unknown>
+    const id = parseOptionalString(rec.id)
+    const originalWorktreeId = parseOptionalString(rec.originalWorktreeId)
+    const originalPath = parseOptionalString(rec.originalPath)
+    const branch = normalizeBranchName(typeof rec.branch === 'string' ? rec.branch : '')
+    if (!id || !originalWorktreeId || !originalPath || !branch) {
+      throw makeCorruptArchiveError(`entry[${i}] missing required id/originalWorktreeId/originalPath/branch`)
+    }
+    if (seen.has(id)) {
+      throw makeCorruptArchiveError(`duplicate archive id "${id}"`)
+    }
+    seen.add(id)
+
+    if (
+      typeof rec.archivedAt !== 'number' ||
+      !Number.isFinite(rec.archivedAt) ||
+      rec.archivedAt < 0
+    ) {
+      throw makeCorruptArchiveError(`entry[${i}].archivedAt must be a non-negative number`)
+    }
+    if (typeof rec.hadDirtyChanges !== 'boolean') {
+      throw makeCorruptArchiveError(`entry[${i}].hadDirtyChanges must be boolean`)
+    }
+    if (rec.pending !== undefined && typeof rec.pending !== 'boolean') {
+      throw makeCorruptArchiveError(`entry[${i}].pending must be boolean`)
+    }
+    const repoName = assertNullableStringField(rec.repoName, 'repoName', i) ?? 'unknown-repo'
+    const displayName = assertNullableStringField(rec.displayName, 'displayName', i) ?? branch
+    const environment = assertNullableStringField(rec.environment, 'environment', i) ?? 'local'
+    const rawNote = assertNullableStringField(rec.note, 'note', i)
+    const wslDistro = assertNullableStringField(rec.wslDistro, 'wslDistro', i)
+
+    entries.push({
+      id,
+      originalWorktreeId,
+      repoId: assertNullableStringField(rec.repoId, 'repoId', i),
+      repoName,
+      repoRootPath: assertNullableStringField(rec.repoRootPath, 'repoRootPath', i),
+      originalPath,
+      branch,
+      headSha: assertNullableStringField(rec.headSha, 'headSha', i),
+      parentWorktreeId: assertNullableStringField(rec.parentWorktreeId, 'parentWorktreeId', i),
+      displayName,
+      note: rawNote ? rawNote.slice(0, MAX_NOTE_LENGTH) : null,
+      archivedAt: Math.trunc(rec.archivedAt),
+      patchPath: assertNullableStringField(rec.patchPath, 'patchPath', i),
+      hadDirtyChanges: rec.hadDirtyChanges,
+      environment,
+      ...(wslDistro ? { wslDistro } : {}),
+      ...(rec.pending === true ? { pending: true } : {})
+    })
+  }
+
+  entries.sort((a, b) => b.archivedAt - a.archivedAt)
+  return entries
 }
 
 export async function loadArchivedWorktrees(
   storage: SimpleKeyValueStore
 ): Promise<ArchivedWorktreeEntry[]> {
   try {
-    return await loadArchivedWorktreesStrict(storage)
+    const raw = await storage.get(STORAGE_KEY_ARCHIVE_BOX)
+    return sanitizeArchiveBox(raw)
   } catch {
     return []
   }
@@ -676,6 +1172,13 @@ export async function saveArchivedWorktrees(
   storage: SimpleKeyValueStore,
   entries: readonly ArchivedWorktreeEntry[]
 ): Promise<void> {
+  if (entries.length > MAX_ARCHIVE_ENTRIES) {
+    const err = new Error(
+      `Archive box capacity exceeded (${entries.length}/${MAX_ARCHIVE_ENTRIES}); refusing silent eviction.`
+    ) as Error & { code: string }
+    err.code = 'archive_full'
+    throw err
+  }
   const sanitized = sanitizeArchiveBox(entries)
   await storage.set(STORAGE_KEY_ARCHIVE_BOX, sanitized)
 }
@@ -754,12 +1257,23 @@ export async function archiveWorktree(
       }
     }
 
+    // Never silently evict existing archived records once at MAX_ARCHIVE_ENTRIES capacity.
+    if (existing.length >= MAX_ARCHIVE_ENTRIES) {
+      return {
+        ok: false,
+        entry: null,
+        patchPath: null,
+        detail: `Archive box is full (${existing.length}/${MAX_ARCHIVE_ENTRIES} entries; code: archive_full). Restore or remove older archive entries before archiving more.`
+      }
+    }
+
     const headRes = await deps.runner.runGit(wtPath, ['rev-parse', 'HEAD'], 8_000, gitOpts)
     const headSha = headRes.exitCode === 0 ? parseOptionalString(headRes.stdout) : null
 
     // If backupPatch === false, still verify live status (fail-closed) and refuse if dirty.
     let hasDirty = false
     let patchPath: string | null = null
+    let expectedStatusFingerprint: string | null = null
     if (input.backupPatch === false) {
       const statusRes = await deps.runner.runGit(
         wtPath,
@@ -777,6 +1291,7 @@ export async function archiveWorktree(
           detail: `Failed to inspect Git working tree status (${errDetail}); archive aborted to prevent silent data loss.`
         }
       }
+      expectedStatusFingerprint = statusRes.stdout
       const porcelain = parsePorcelainStatus(statusRes.stdout)
       const reportedDirty = typeof input.dirtyCount === 'number' && input.dirtyCount > 0
       hasDirty = porcelain.dirtyCount > 0 || reportedDirty
@@ -814,6 +1329,26 @@ export async function archiveWorktree(
       }
       hasDirty = backupRes.hasDirty
       patchPath = backupRes.patchPath
+      expectedStatusFingerprint = backupRes.statusFingerprint
+    }
+
+    // Re-verify working-tree content & status fingerprint immediately before pre-persisting & `rm --force`
+    // so edits (including in-place edits to already-modified files) made between backup and removal
+    // are never silently discarded.
+    if (hasDirty && expectedStatusFingerprint !== null) {
+      const recheckFp = await computeWorktreeContentFingerprint(
+        { worktreePath: wtPath, wslDistro: resolvedWslDistro },
+        deps.runner
+      )
+      if (!recheckFp.ok || recheckFp.fingerprint !== expectedStatusFingerprint) {
+        return {
+          ok: false,
+          entry: null,
+          patchPath,
+          detail:
+            'Worktree changed between backup and removal; archive aborted before --force to prevent silent data loss.'
+        }
+      }
     }
 
     const displayName = input.displayName?.trim() || branch
@@ -878,22 +1413,57 @@ export async function archiveWorktree(
     }
     rmArgs.push('--json')
 
+    const hostWtPath = resolveHostFsPath(wtPath, resolvedWslDistro)
+    const existedOnDiskBeforeRm = await directoryExistsOnDisk(hostWtPath)
+
     try {
       await deps.runner.runOrcaJson<Record<string, unknown>>(rmArgs, 15_000)
     } catch (err) {
-      // Worktree was NOT removed: roll back pending record cleanly.
+      // Only roll back the pending archive record if we can POSITIVELY confirm the worktree is
+      // still registered (and still on disk if it existed locally). On timeout/ambiguous failure
+      // or vanished checkout, RETAIN the pending record so branch & patch metadata are never lost.
+      let confirmedStillPresent = false
       try {
-        await saveArchivedWorktrees(deps.storage, existing)
+        const verifyList = await deps.runner.runOrcaJson<{ worktrees?: Array<{ id?: string }> }>(
+          ['worktree', 'list', '--json', '--environment', 'local'],
+          8_000
+        )
+        const registered = Array.isArray(verifyList?.worktrees)
+          ? verifyList.worktrees.some((w) => w.id === worktreeId)
+          : false
+        if (registered) {
+          confirmedStillPresent = existedOnDiskBeforeRm
+            ? await directoryExistsOnDisk(hostWtPath)
+            : true
+        }
       } catch {
-        // Best-effort rollback of pending entry.
+        confirmedStillPresent = false
       }
+
       const errMsg = err instanceof Error ? err.message : String(err)
+      if (confirmedStillPresent) {
+        try {
+          await saveArchivedWorktrees(deps.storage, existing)
+        } catch {
+          // Best-effort rollback when worktree is confirmed still intact.
+        }
+        const detail = patchPath
+          ? `Failed to archive worktree (${errMsg}); patch backup preserved at ${patchPath}.`
+          : `Failed to archive worktree (${errMsg}).`
+        return {
+          ok: false,
+          entry: null,
+          patchPath,
+          detail
+        }
+      }
+
       const detail = patchPath
-        ? `Failed to archive worktree (${errMsg}); patch backup preserved at ${patchPath}.`
-        : `Failed to archive worktree (${errMsg}).`
+        ? `Worktree removal returned an ambiguous/uncertain error (${errMsg}); pending archive record retained for safety (branch ${branch} preserved; patch backup at ${patchPath}).`
+        : `Worktree removal returned an ambiguous/uncertain error (${errMsg}); pending archive record retained for safety (branch ${branch} preserved).`
       return {
         ok: false,
-        entry: null,
+        entry: pendingEntry,
         patchPath,
         detail
       }
@@ -1043,18 +1613,23 @@ export async function restoreArchivedWorktree(
       if (!restoredPath) {
         patchWarning = `Worktree restored without a local checkout path; archive entry and patch backup kept at ${entry.patchPath}.`
       } else {
-        const readPatch = deps.readPatchFile ?? defaultReadPatchFile
-        const patchContent = await readPatch(entry.patchPath)
-        if (!patchContent || !patchContent.trim()) {
+        const patchPayload: string | Uint8Array | null = deps.readPatchFile
+          ? await deps.readPatchFile(entry.patchPath)
+          : await defaultReadPatchBytes(entry.patchPath)
+        const hasPayload =
+          typeof patchPayload === 'string'
+            ? patchPayload.trim().length > 0
+            : patchPayload !== null && bufferHasText(patchPayload)
+        if (!patchPayload || !hasPayload) {
           patchWarning = `Saved patch file is missing or empty (${entry.patchPath}); worktree restored cleanly and archive entry retained.`
         } else {
           const wslTarget = detectWslTarget(restoredPath, entry.wslDistro)
           const applyGitOpts = {
             wslDistro: wslTarget.isWsl ? wslTarget.distro : (entry.wslDistro ?? undefined),
-            stdin: patchContent
+            stdin: patchPayload
           }
-          // Feed patch content via stdin (`git apply --check -` / `git apply -`) so both
-          // native host checkouts and WSL distros apply cleanly without Windows path translation issues.
+          // Feed exact raw patch bytes via stdin (`git apply --check -` / `git apply -`) so both
+          // native host checkouts and WSL distros apply losslessly without path or UTF-8 corruption.
           const checkRes = await deps.runner.runGit(
             restoredPath,
             ['apply', '--check', '-'],

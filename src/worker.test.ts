@@ -2,7 +2,7 @@ import * as fsp from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import type { CommandResult, CommandRunner } from './cli.ts'
+import { type CommandResult, type CommandRunner, NodeCommandRunner } from './cli.ts'
 import {
   type DiskFsAdapter,
   type DiskSizeCacheMap,
@@ -33,6 +33,7 @@ import {
 import { explainWorktree } from './explain.ts'
 import { HygieneService, STORAGE_KEY_OP_LOGS } from './hygiene-service.ts'
 import { getMessages, STORAGE_KEY_HOST_LOCALE } from './i18n.ts'
+import { STORAGE_KEY_TAGS_PINS } from './tags-store.ts'
 import {
   type BatchDeleteProgressEvent,
   COMMAND_OPEN_HYGIENE,
@@ -341,6 +342,7 @@ test('HygieneService: dirty detail, patch backup + delete, guardrails, and AppDa
     await fsp.mkdir(wtWorking, { recursive: true })
     await fsp.mkdir(path.join(appDataDir, 'logs'), { recursive: true })
     await fsp.mkdir(path.join(appDataDir, 'agy-sessions'), { recursive: true })
+    await fsp.writeFile(path.join(wtDirty, 'index.ts'), 'const ok = true\n', 'utf8')
     await fsp.writeFile(path.join(wtDirty, 'untracked.txt'), 'hello untracked', 'utf8')
     await fsp.writeFile(path.join(appDataDir, 'logs', 'app.log'), 'x'.repeat(256), 'utf8')
     await fsp.writeFile(path.join(appDataDir, 'agy-sessions', 'secret.json'), '{}', 'utf8')
@@ -394,6 +396,20 @@ test('HygieneService: dirty detail, patch backup + delete, guardrails, and AppDa
           return {
             worktrees: [
               {
+                worktreeId: 'repo::main',
+                path: wtMain,
+                status: 'inactive',
+                liveTerminalCount: 0,
+                agents: []
+              },
+              {
+                worktreeId: 'repo::zombie',
+                path: wtDirty,
+                status: 'inactive',
+                liveTerminalCount: 0,
+                agents: []
+              },
+              {
                 worktreeId: 'repo::working',
                 path: wtWorking,
                 status: 'working',
@@ -412,11 +428,26 @@ test('HygieneService: dirty detail, patch backup + delete, guardrails, and AppDa
         if (cwd === wtDirty && args.includes('status')) {
           return { stdout: ' M index.ts\n?? untracked.txt\n', stderr: '', exitCode: 0 }
         }
+        if (cwd === wtDirty && args[0] === 'cat-file' && args[2] === 'HEAD:index.ts') {
+          return {
+            stdout: 'const ok = false\n',
+            stdoutBuffer: Buffer.from('const ok = false\n', 'utf8'),
+            stderr: '',
+            exitCode: 0
+          }
+        }
         if (cwd === wtDirty && args[0] === 'diff' && args[1] === '--stat') {
           return { stdout: ' index.ts | 2 +-\n 1 file changed', stderr: '', exitCode: 0 }
         }
         if (cwd === wtDirty && args[0] === 'diff') {
-          return { stdout: 'diff --git a/index.ts b/index.ts\n+const ok = true', stderr: '', exitCode: 0 }
+          const patch =
+            'diff --git a/index.ts b/index.ts\n--- a/index.ts\n+++ b/index.ts\n@@ -1 +1 @@\n-const ok = false\n+const ok = true\n'
+          return {
+            stdout: patch,
+            stdoutBuffer: Buffer.from(patch, 'utf8'),
+            stderr: '',
+            exitCode: 0
+          }
         }
         if (args[0] === 'rev-list') {
           return { stdout: '0\n', stderr: '', exitCode: 0 }
@@ -541,7 +572,16 @@ test('HygieneService remote environment skips local git/fs, avoids false Clean/0
         } as T
       }
       if (args[0] === 'worktree' && args[1] === 'ps') {
-        return { worktrees: [] } as T
+        return {
+          worktrees: [
+            {
+              worktreeId: 'r::feat',
+              path: '/home/dev/orca/workspaces/sample-app/feat-a',
+              status: 'inactive',
+              agents: []
+            }
+          ]
+        } as T
       }
       if (args[0] === 'worktree' && args[1] === 'rm') {
         return { branchDeleted: false } as T
@@ -1152,7 +1192,11 @@ test('worker daily reminder: dismiss persists, cleanup auto-silences, and remote
         } as T
       }
       if (args[0] === 'worktree' && args[1] === 'ps') {
-        return { worktrees: [] } as T
+        return {
+          worktrees: worktreeExists
+            ? [{ worktreeId: 'local::wt1', path: wtDir, status: 'inactive', agents: [] }]
+            : []
+        } as T
       }
       if (args[0] === 'worktree' && args[1] === 'rm') {
         worktreeExists = false
@@ -1626,12 +1670,16 @@ test('HygieneService.batchDeleteWorktrees streams per-item progress, enforces wo
       if (args[0] === 'worktree' && args[1] === 'ps') {
         return {
           worktrees: [
+            { worktreeId: 'wt-safe-1', path: 'C:/ws/repo/alpha', status: 'inactive', agents: [] },
+            { worktreeId: 'wt-main', path: 'E:/repo', status: 'inactive', agents: [] },
             {
               worktreeId: 'wt-working',
               path: 'C:/ws/repo/busy-agent',
               status: 'working',
               agents: [{ name: 'Codex', state: 'running' }]
-            }
+            },
+            { worktreeId: 'wt-now-dirty', path: 'C:/ws/repo/turned-dirty', status: 'inactive', agents: [] },
+            { worktreeId: 'wt-safe-2', path: 'C:/ws/repo/beta', status: 'inactive', agents: [] }
           ]
         } as T
       }
@@ -1745,7 +1793,14 @@ test('worker entrypoint streams hygiene.batchDeleteProgress and pushes hygiene.s
         return { worktrees: remaining } as T
       }
       if (args[0] === 'worktree' && args[1] === 'ps') {
-        return { worktrees: [] } as T
+        return {
+          worktrees: remaining.map((w) => ({
+            worktreeId: w.id,
+            path: w.path,
+            status: 'inactive',
+            agents: []
+          }))
+        } as T
       }
       if (args[0] === 'worktree' && args[1] === 'rm') {
         remaining = []
@@ -1823,7 +1878,14 @@ test('worker linkage: batchDeleteWorktrees clearing all reclaimable items auto-s
         return { worktrees: remaining } as T
       }
       if (args[0] === 'worktree' && args[1] === 'ps') {
-        return { worktrees: [] } as T
+        return {
+          worktrees: remaining.map((w) => ({
+            worktreeId: w.id,
+            path: w.path,
+            status: 'inactive',
+            agents: []
+          }))
+        } as T
       }
       if (args[0] === 'worktree' && args[1] === 'rm') {
         const targetArg = args.find((a) => a.startsWith('id:'))
@@ -2288,7 +2350,16 @@ test('v0.3 Windows file-lock backoff retry succeeds on 2nd attempt and yields ac
     async runOrcaJson<T>(args: readonly string[]): Promise<T> {
       if (args[0] === 'host' && args[1] === 'list') return { hosts: [] } as T
       if (args[0] === 'worktree' && args[1] === 'list') return { worktrees } as T
-      if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [] } as T
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return {
+          worktrees: worktrees.map((w) => ({
+            worktreeId: w.id,
+            path: w.path,
+            status: 'inactive',
+            agents: []
+          }))
+        } as T
+      }
       if (args[0] === 'worktree' && args[1] === 'rm') {
         const idArg = args.find((a) => a.startsWith('id:')) ?? ''
         const id = idArg.slice(3)
@@ -2513,6 +2584,7 @@ test('v0.4 worker integration: tags/pin exclude batch reclaim, soft archive pres
       projectId: 'github.com/acme/web',
       path: '/repos/acme',
       branch: 'refs/heads/main',
+      wslDistro: 'Ubuntu-24.04',
       isMainWorktree: true,
       displayName: 'main',
       lastActivityAt: nowMs - 10 * 86_400_000
@@ -2560,7 +2632,14 @@ test('v0.4 worker integration: tags/pin exclude batch reclaim, soft archive pres
         return { worktrees: worktreesState } as T
       }
       if (args[0] === 'worktree' && args[1] === 'ps') {
-        return { worktrees: [] } as T
+        return {
+          worktrees: worktreesState.map((w) => ({
+            worktreeId: w.id,
+            path: w.path,
+            status: 'inactive',
+            agents: []
+          }))
+        } as T
       }
       if (args[0] === 'workspace' && args[1] === 'cleanup' && args[2] === 'preview') {
         return {
@@ -2788,7 +2867,14 @@ test('v0.4 WSL routing: deleteWorktree patch backup and pruneGhostWorktrees forw
             ]
           } as T
         }
-        if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [] } as T
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return {
+            worktrees: [
+              { worktreeId: 'wsl-repo::/home/dev/acme', path: '/home/dev/acme', status: 'inactive', agents: [] },
+              { worktreeId: 'wsl-repo::/home/dev/acme-dirty', path: '/home/dev/acme-dirty', status: 'inactive', agents: [] }
+            ]
+          } as T
+        }
         if (args[0] === 'worktree' && args[1] === 'rm') {
           rmCalls.push([...args])
           return { ok: true, branchDeleted: false } as T
@@ -3058,7 +3144,19 @@ test('P0 #2 HygieneService.deleteWorktree uses shared lossless backup: refuses o
             ]
           } as T
         }
-        if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [] } as T
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return {
+            worktrees: [
+              {
+                worktreeId: mismatchedId ? 'r1::other-id' : `r1::${wtDir}`,
+                path: wtDir,
+                status: 'inactive',
+                hostId: 'local',
+                agents: []
+              }
+            ]
+          } as T
+        }
         if (args[0] === 'worktree' && args[1] === 'rm') {
           rmCalls.push([...args])
           return { ok: true, branchDeleted: false } as T
@@ -3117,7 +3215,7 @@ test('P0 #2 HygieneService.deleteWorktree uses shared lossless backup: refuses o
     )
     assert.equal(rmCalls.length, 0)
 
-    // 3. Worktree identity mismatch must refuse --force backup delete
+    // 3. Worktree identity mismatch / missing from live list must refuse --force backup delete
     failDiff = false
     mismatchedId = true
     await assert.rejects(
@@ -3127,9 +3225,223 @@ test('P0 #2 HygieneService.deleteWorktree uses shared lossless backup: refuses o
           path: wtDir,
           backupPatchFirst: true
         }),
-      /Worktree identity mismatch/i
+      /not found in live worktree list|Worktree identity mismatch/i
     )
     assert.equal(rmCalls.length, 0)
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('Codex R2 P0 #1 + P1 #2 + P1 #5: missing ps row blocks delete/batch/archive/reintegrate, retry TOCTOU aborts before --force, and corrupt nested tags fail closed', async () => {
+  const realGit = new NodeCommandRunner()
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-r2-svc-'))
+  const wtDir = path.join(tmpDir, 'wt-real')
+  const backupDir = path.join(tmpDir, 'backups')
+
+  const mustGit = async (cwd: string, args: readonly string[]) => {
+    const res = await realGit.runGit(cwd, args, 10_000)
+    assert.equal(res.exitCode, 0, `git ${args.join(' ')} failed: ${res.stderr}`)
+    return res.stdout.trim()
+  }
+
+  try {
+    await fsp.mkdir(wtDir, { recursive: true })
+    await mustGit(wtDir, ['init'])
+    await mustGit(wtDir, ['config', 'user.email', 'test@example.com'])
+    await mustGit(wtDir, ['config', 'user.name', 'Test'])
+    await mustGit(wtDir, ['config', 'core.autocrlf', 'false'])
+    await fsp.writeFile(path.join(wtDir, 'app.txt'), 'v1\n', 'utf8')
+    await mustGit(wtDir, ['add', 'app.txt'])
+    await mustGit(wtDir, ['commit', '-m', 'init'])
+    await mustGit(wtDir, ['branch', '-M', 'feat/r2'])
+
+    // 1. Omitting target from `worktree ps` MUST fail closed across delete, batchDelete, archive, and reintegrate
+    const rmOnOmittedPs: string[][] = []
+    const omittedPsRunner: CommandRunner = {
+      async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+        if (args[0] === 'worktree' && args[1] === 'list') {
+          return {
+            worktrees: [
+              {
+                id: 'r1::main',
+                repoId: 'r1',
+                hostId: 'local',
+                path: path.join(tmpDir, 'main'),
+                branch: 'refs/heads/main',
+                isMainWorktree: true,
+                displayName: 'main'
+              },
+              {
+                id: 'r1::wt-real',
+                repoId: 'r1',
+                hostId: 'local',
+                path: wtDir,
+                branch: 'refs/heads/feat/r2',
+                parentWorktreeId: 'r1::main',
+                isMainWorktree: false,
+                displayName: 'wt-real'
+              }
+            ]
+          } as T
+        }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return { worktrees: [] } as T // Both targets omitted from ps!
+        }
+        if (args[0] === 'worktree' && args[1] === 'rm') {
+          rmOnOmittedPs.push([...args])
+          return { ok: true } as T
+        }
+        return {} as T
+      },
+      runGit: (cwd, args, timeoutMs, options) => realGit.runGit(cwd, args, timeoutMs, options),
+      async openFolder() {
+        return { ok: true, detail: 'ok' }
+      }
+    }
+
+    const omittedSvc = new HygieneService({
+      runner: omittedPsRunner,
+      storage: createMemoryStore(),
+      backupRoot: backupDir,
+      workspacesRoot: tmpDir,
+      appDataRoot: tmpDir,
+      retryDelayMs: 0,
+      getLocale: () => 'en'
+    })
+
+    await assert.rejects(
+      () => omittedSvc.deleteWorktree({ worktreeId: 'r1::wt-real', path: wtDir }),
+      /occupancy unavailable|omitted from worktree ps/i
+    )
+    const batchOmitted = await omittedSvc.batchDeleteWorktrees({
+      environment: 'local',
+      targets: [{ worktreeId: 'r1::wt-real', path: wtDir }]
+    })
+    assert.equal(batchOmitted.succeeded, 0)
+    assert.equal(batchOmitted.failed, 1)
+    assert.match(batchOmitted.results[0].error ?? '', /occupancy unavailable|omitted from worktree ps/i)
+
+    const archOmitted = await omittedSvc.archiveWorktreeById({
+      worktreeId: 'r1::wt-real',
+      backupPatch: false
+    })
+    assert.equal(archOmitted.ok, false)
+    assert.match(archOmitted.detail, /occupancy unavailable|omitted from worktree ps/i)
+
+    const reintPreviewOmitted = await omittedSvc.previewReintegrateWorktree('r1::wt-real')
+    assert.equal(reintPreviewOmitted.ok, false)
+    assert.equal(
+      reintPreviewOmitted.blockedReasons.some((b) => /omitted from worktree ps/i.test(b.message)),
+      true
+    )
+    assert.equal(rmOnOmittedPs.length, 0)
+
+    // 2. Corrupt nested tags entry blocks single & batch delete fail-closed
+    const corruptTagsStore = createMemoryStore()
+    await corruptTagsStore.set(STORAGE_KEY_TAGS_PINS, {
+      'r1::wt-real': { pinned: 'yes', tags: [] }
+    })
+    const corruptSvc = new HygieneService({
+      runner: omittedPsRunner,
+      storage: corruptTagsStore,
+      backupRoot: backupDir,
+      workspacesRoot: tmpDir,
+      appDataRoot: tmpDir,
+      getLocale: () => 'en'
+    })
+    await assert.rejects(
+      () => corruptSvc.deleteWorktree({ worktreeId: 'r1::wt-real', path: wtDir }),
+      (err: unknown) => (err as { code?: string })?.code === 'corrupt_storage'
+    )
+    await assert.rejects(
+      () =>
+        corruptSvc.batchDeleteWorktrees({
+          environment: 'local',
+          targets: [{ worktreeId: 'r1::wt-real', path: wtDir }]
+        }),
+      (err: unknown) => (err as { code?: string })?.code === 'corrupt_storage'
+    )
+
+    // 3. Real Git `deleteWorktree({ backupPatchFirst: true })` aborts before lock retry if worktree
+    //    is mutated between 1st EBUSY attempt and retry attempt!
+    await fsp.writeFile(path.join(wtDir, 'app.txt'), 'v2-backed-up\n', 'utf8')
+    let rmAttempts = 0
+    const retryRaceRunner: CommandRunner = {
+      async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+        if (args[0] === 'worktree' && args[1] === 'list') {
+          return {
+            worktrees: [
+              {
+                id: 'r1::wt-real',
+                repoId: 'r1',
+                hostId: 'local',
+                path: wtDir,
+                branch: 'refs/heads/feat/r2',
+                isMainWorktree: false,
+                displayName: 'wt-real'
+              }
+            ]
+          } as T
+        }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return {
+            worktrees: [
+              { worktreeId: 'r1::wt-real', path: wtDir, status: 'inactive', hostId: 'local', agents: [] }
+            ]
+          } as T
+        }
+        if (args[0] === 'worktree' && args[1] === 'rm') {
+          rmAttempts += 1
+          if (rmAttempts === 1) {
+            // Simulate user editing the already-modified file while Windows file lock retries!
+            await fsp.writeFile(path.join(wtDir, 'app.txt'), 'v3-EDITED-DURING-RETRY\n', 'utf8')
+            throw new Error('EBUSY: resource busy or locked')
+          }
+          return { ok: true, branchDeleted: false } as T
+        }
+        return {} as T
+      },
+      runGit: (cwd, args, timeoutMs, options) => realGit.runGit(cwd, args, timeoutMs, options),
+      async openFolder() {
+        return { ok: true, detail: 'ok' }
+      }
+    }
+    const retryRaceSvc = new HygieneService({
+      runner: retryRaceRunner,
+      storage: createMemoryStore(),
+      backupRoot: backupDir,
+      workspacesRoot: tmpDir,
+      appDataRoot: tmpDir,
+      retryDelayMs: 0,
+      getLocale: () => 'en'
+    })
+    await assert.rejects(
+      () =>
+        retryRaceSvc.deleteWorktree({
+          worktreeId: 'r1::wt-real',
+          path: wtDir,
+          backupPatchFirst: true
+        }),
+      /changed between backup and removal/i
+    )
+    assert.equal(rmAttempts, 1, 'MUST NOT execute 2nd rm --force retry after file mutated')
+
+    // 4. Real Git `MM` (staged + unstaged) tracked file MUST also be refused by deleteWorktree({ backupPatchFirst: true })
+    await fsp.writeFile(path.join(wtDir, 'app.txt'), 'staged-edit\n', 'utf8')
+    await mustGit(wtDir, ['add', 'app.txt'])
+    await fsp.writeFile(path.join(wtDir, 'app.txt'), 'unstaged-edit\n', 'utf8')
+    const rmBeforeDual = rmAttempts
+    await assert.rejects(
+      () =>
+        retryRaceSvc.deleteWorktree({
+          worktreeId: 'r1::wt-real',
+          path: wtDir,
+          backupPatchFirst: true
+        }),
+      /both staged index and unstaged/i
+    )
+    assert.equal(rmAttempts, rmBeforeDual, 'MM dual-state file must fail closed before rm --force')
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true })
   }

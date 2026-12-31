@@ -1,13 +1,16 @@
 declare module 'node:child_process' {
-  export type ExecFileOptions = {
+  export type ExecFileOptionsBase = {
     timeout?: number
     signal?: AbortSignal
     maxBuffer?: number
-    encoding?: 'utf8'
     shell?: boolean
     windowsHide?: boolean
     env?: Record<string, string | undefined>
     cwd?: string
+  }
+
+  export type ExecFileOptions = ExecFileOptionsBase & {
+    encoding?: 'utf8' | 'buffer'
   }
 
   export type ExecFileCallback = (
@@ -15,13 +18,45 @@ declare module 'node:child_process' {
       code?: string | number
       killed?: boolean
       signal?: string
-      stdout?: string
-      stderr?: string
+      stdout?: string | Uint8Array
+      stderr?: string | Uint8Array
     }) | null,
-    stdout: string,
-    stderr: string
+    stdout: string | Uint8Array,
+    stderr: string | Uint8Array
   ) => void
 
+  export function execFile(
+    file: string,
+    args: readonly string[],
+    options: ExecFileOptionsBase & { encoding?: 'utf8' },
+    callback: (
+      error: (Error & {
+        code?: string | number
+        killed?: boolean
+        signal?: string
+        stdout?: string
+        stderr?: string
+      }) | null,
+      stdout: string,
+      stderr: string
+    ) => void
+  ): ChildProcess
+  export function execFile(
+    file: string,
+    args: readonly string[],
+    options: ExecFileOptionsBase & { encoding: 'buffer' },
+    callback: (
+      error: (Error & {
+        code?: string | number
+        killed?: boolean
+        signal?: string
+        stdout?: Uint8Array
+        stderr?: Uint8Array
+      }) | null,
+      stdout: Uint8Array,
+      stderr: Uint8Array
+    ) => void
+  ): ChildProcess
   export function execFile(
     file: string,
     args: readonly string[],
@@ -39,7 +74,7 @@ declare module 'node:child_process' {
   }
 
   export interface ChildProcess {
-    stdin?: { end(data?: string): void } | null
+    stdin?: { end(data?: string | Uint8Array): void } | null
     unref(): void
     on(event: 'error', cb: (err: Error) => void): this
     on(event: 'close', cb: (code: number | null, signal: string | null) => void): this
@@ -133,6 +168,18 @@ declare module 'node:os' {
   export function platform(): string
 }
 
+declare module 'node:crypto' {
+  export interface Hash {
+    update(data: string | Uint8Array, inputEncoding?: 'utf8' | 'ascii' | 'latin1'): Hash
+    digest(encoding: 'hex'): string
+  }
+  export function createHash(algorithm: 'sha1' | 'sha256'): Hash
+}
+
+declare module 'node:zlib' {
+  export function deflateSync(input: Uint8Array): NodeBuffer
+}
+
 declare var process: {
   env: Record<string, string | undefined>
   argv: string[]
@@ -143,12 +190,14 @@ declare var process: {
 }
 
 interface NodeBuffer extends Uint8Array {
-  toString(encoding?: 'utf8' | 'base64' | 'hex'): string
+  toString(encoding?: 'utf8' | 'base64' | 'hex' | 'latin1'): string
   includes(value: number | string | Uint8Array, byteOffset?: number): boolean
+  equals(other: Uint8Array): boolean
+  subarray(start?: number, end?: number): NodeBuffer
 }
 
 declare var Buffer: {
-  from(input: string, encoding?: 'utf8' | 'base64' | 'hex'): NodeBuffer
+  from(input: string, encoding?: 'utf8' | 'base64' | 'hex' | 'ascii' | 'latin1'): NodeBuffer
   from(input: ArrayBuffer | Uint8Array | readonly number[]): NodeBuffer
   concat(list: readonly Uint8Array[], totalLength?: number): NodeBuffer
   isBuffer(value: unknown): value is NodeBuffer

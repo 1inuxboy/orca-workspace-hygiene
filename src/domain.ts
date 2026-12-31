@@ -50,8 +50,31 @@ export const ACTIVE_AGENT_STATES: ReadonlySet<string> = new Set([
   'running'
 ])
 
+/**
+ * Host- and case-aware path normalization:
+ * - Windows drive paths (`C:\...`) and UNC paths (`\\server\...`) are lowercased (case-insensitive FS).
+ * - POSIX / Linux / WSL paths (`/home/dev/Repo` vs `/home/dev/repo`) preserve exact case.
+ */
 export function normalizeFsPath(p: string): string {
-  return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  const normalized = p.replace(/\\/g, '/').replace(/\/+$/, '')
+  if (!normalized) return ''
+  // Windows drive letter path (e.g., C:/foo or C:)
+  if (/^[a-zA-Z]:(?:\/|$)/.test(normalized)) {
+    return normalized.toLowerCase()
+  }
+  // Windows UNC path (e.g., //wsl.localhost/Ubuntu/home/dev/Repo or //server/share)
+  if (normalized.startsWith('//')) {
+    const wslMatch = normalized.match(/^\/\/(wsl\.localhost|wsl\$)\/([^/]+)(\/.*)?$/i)
+    if (wslMatch) {
+      const host = wslMatch[1].toLowerCase()
+      const distro = wslMatch[2]
+      const linuxPart = wslMatch[3] || '/'
+      return `//${host}/${distro}${linuxPart === '/' ? '' : linuxPart}`
+    }
+    return normalized.toLowerCase()
+  }
+  // POSIX / Linux path: preserve case strictly!
+  return normalized
 }
 
 export function stripRefsHeads(branch: string | null | undefined): string {
@@ -301,12 +324,48 @@ export type RawPsAgent = {
 export type RawPsWorktree = {
   worktreeId?: string
   path?: string
+  hostId?: string | null
+  identity?: { executionHostId?: string | null } | null
   status?: string
   isActive?: boolean
   liveTerminalCount?: number
   lastActivityAt?: number
   lastOutputAt?: number
   agents?: RawPsAgent[]
+}
+
+/**
+ * Strictly matches a target worktree's occupancy row in a `worktree ps` payload.
+ * Never aliases across conflicting worktreeIds, and verifies local host identity when `!isRemote`.
+ */
+export function findStrictPsMatch(
+  psWorktrees: readonly RawPsWorktree[] | undefined,
+  targetId: string,
+  targetPath: string,
+  isRemote: boolean
+): RawPsWorktree | undefined {
+  if (!Array.isArray(psWorktrees) || psWorktrees.length === 0) {
+    return undefined
+  }
+  const byId = psWorktrees.find((p) => p.worktreeId === targetId)
+  const normTargetPath = normalizeFsPath(targetPath)
+  const byPath = !byId
+    ? psWorktrees.find(
+        (p) =>
+          (!p.worktreeId || p.worktreeId === targetId) &&
+          Boolean(p.path) &&
+          normalizeFsPath(p.path!) === normTargetPath
+      )
+    : undefined
+  const matched = byId ?? byPath
+  if (matched && !isRemote) {
+    assertLocalWorktreeHost({
+      id: matched.worktreeId ?? targetId,
+      hostId: matched.hostId,
+      identity: matched.identity
+    })
+  }
+  return matched
 }
 
 export function evaluateOccupancy(
@@ -632,6 +691,7 @@ export function evaluateBatchDeleteGuard(
   input: {
     environment: string
     existsInLiveList: boolean
+    existsInLivePs?: boolean
     isMainWorktree: boolean
     isWorking: boolean
     dirtyCount: number | null
@@ -648,8 +708,14 @@ export function evaluateBatchDeleteGuard(
   if (!input.existsInLiveList) {
     return { allowed: false, reason: m.batchWorktreeMissing }
   }
+  if (input.isMainWorktree) {
+    return { allowed: false, reason: m.guardMainRootProtected }
+  }
   if (input.pinned) {
     return { allowed: false, reason: m.batchPinnedBlocked }
+  }
+  if (input.existsInLivePs === false) {
+    return { allowed: false, reason: m.guardOccupancyUnknown }
   }
   const baseGuard = evaluateDeleteGuard(
     {

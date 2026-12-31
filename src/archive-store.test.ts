@@ -5,13 +5,17 @@ import { assert, test } from 'orca/testing'
 import {
   type ArchivedWorktreeEntry,
   archiveWorktree,
+  exportLosslessDirtyPatch,
   loadArchivedWorktrees,
+  loadArchivedWorktreesStrict,
+  MAX_ARCHIVE_ENTRIES,
   removeArchiveEntry,
   restoreArchivedWorktree,
   sanitizeArchiveBox,
   saveArchivedWorktrees,
   type SimpleKeyValueStore,
-  STORAGE_KEY_ARCHIVE_BOX
+  STORAGE_KEY_ARCHIVE_BOX,
+  verifyIsolatedPatchReplay
 } from './archive-store.ts'
 import { type CommandResult, NodeCommandRunner } from './cli.ts'
 
@@ -199,7 +203,12 @@ test('archiveWorktree backs up dirty .patch before rm --force and preserves back
   const runner = {
     async runOrcaJson<T>(args: readonly string[]): Promise<T> {
       orcaCalls.push([...args])
-      if (failRm) {
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return {
+          worktrees: [{ id: 'repo-2::/ws/demo/dirty-wt', path: '/ws/demo/dirty-wt' }]
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'rm' && failRm) {
         throw new Error('EBUSY locked by editor')
       }
       return { ok: true, branchDeleted: false } as T
@@ -242,9 +251,10 @@ test('archiveWorktree backs up dirty .patch before rm --force and preserves back
   assert.equal(failedArchive.entry, null)
   assert.ok(failedArchive.patchPath, 'patch path must still be returned when rm fails')
   assert.equal(writtenPatches.has(failedArchive.patchPath), true)
-  assert.equal(orcaCalls[0].includes('--force'), true)
-  assert.equal(orcaCalls[0].includes('--delete-branch'), false)
-  assert.deepEqual(await loadArchivedWorktrees(storage), [], 'failed rm must not add entry to archive box')
+  const rmCalls = orcaCalls.filter((c) => c[0] === 'worktree' && c[1] === 'rm')
+  assert.equal(rmCalls[0].includes('--force'), true)
+  assert.equal(rmCalls[0].includes('--delete-branch'), false)
+  assert.deepEqual(await loadArchivedWorktrees(storage), [], 'confirmed still-present failed rm must roll back pending entry')
 
   // Retry succeeds
   failRm = false
@@ -268,7 +278,8 @@ test('archiveWorktree backs up dirty .patch before rm --force and preserves back
   assert.ok(okArchive.entry)
   assert.equal(okArchive.entry.hadDirtyChanges, true)
   assert.ok(okArchive.entry.patchPath)
-  assert.equal(orcaCalls[1].includes('--delete-branch'), false)
+  const finalRmCalls = orcaCalls.filter((c) => c[0] === 'worktree' && c[1] === 'rm')
+  assert.equal(finalRmCalls[1].includes('--delete-branch'), false)
 })
 
 test('restoreArchivedWorktree runs git apply --check before apply and never fails restore on patch conflict or missing parent', async () => {
@@ -543,6 +554,11 @@ test('sanitizeArchiveBox and removeArchiveEntry filter invalid entries, dedupe, 
   assert.equal(loaded[1].branch, 'feat/old')
   assert.deepEqual(sanitizeArchiveBox('not-an-array'), [])
 
+  // Corrupt storage MUST cause removeArchiveEntry to fail closed instead of silently dropping entries.
+  await assert.rejects(() => removeArchiveEntry(storage, 'older'), /Corrupt archive box/i)
+
+  // With valid storage entries, removeArchiveEntry deletes cleanly and handles missing IDs.
+  await storage.set(STORAGE_KEY_ARCHIVE_BOX, loaded)
   const removed = await removeArchiveEntry(storage, 'older')
   assert.equal(removed.ok, true)
   assert.equal(removed.removed, true)
@@ -950,4 +966,324 @@ test('P1 #7 & P2 #10 archive pre-persists pending record, fails closed on corrup
   assert.equal(applyCalls[0].stdin, 'diff --git a/x.txt b/x.txt\n')
   assert.deepEqual(applyCalls[1].args, ['apply', '-'])
   assert.equal(applyCalls[1].wslDistro, 'Ubuntu-24.04')
+})
+
+test('Codex R2 P0 #1: byte-exact Latin-1/CRLF round-trip (636166e90d0a), MM dual-state guard, missing-base replay rejection, and pre-rm TOCTOU abort', async () => {
+  const realGit = new NodeCommandRunner()
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-r2-p0-'))
+  const repoDir = path.join(tmpRoot, 'repo')
+  const restoreDir = path.join(tmpRoot, 'restored')
+  const backupRoot = path.join(tmpRoot, 'backups')
+
+  const mustGit = async (cwd: string, args: readonly string[]) => {
+    const res = await realGit.runGit(cwd, args, 10_000)
+    assert.equal(res.exitCode, 0, `git ${args.join(' ')} failed: ${res.stderr}`)
+    return res.stdout.trim()
+  }
+
+  try {
+    await fsp.mkdir(repoDir, { recursive: true })
+    await mustGit(repoDir, ['init'])
+    await mustGit(repoDir, ['config', 'user.email', 'test@example.com'])
+    await mustGit(repoDir, ['config', 'user.name', 'Test'])
+    await mustGit(repoDir, ['config', 'core.autocrlf', 'false'])
+    await fsp.writeFile(path.join(repoDir, 'base.txt'), Buffer.from('hello\r\nworld\r\n', 'ascii'))
+    await mustGit(repoDir, ['add', 'base.txt'])
+    await mustGit(repoDir, ['commit', '-m', 'init'])
+    await mustGit(repoDir, ['branch', '-M', 'feat/latin1'])
+
+    // Clone a clean baseline checkout to simulate `orca worktree create --branch feat/latin1`
+    await mustGit(tmpRoot, ['clone', repoDir, restoreDir])
+    await mustGit(restoreDir, ['config', 'core.autocrlf', 'false'])
+
+    // 1. Exact Codex repro: non-UTF-8 Latin-1 + CRLF untracked bytes (636166e90d0a = "café\r\n")
+    //    MUST round-trip byte-for-byte exact (NEVER corrupted to 636166efbfbd0a).
+    const exactLatin1Crlf = Buffer.from('636166e90d0a', 'hex')
+    await fsp.writeFile(path.join(repoDir, 'latin1-crlf.txt'), exactLatin1Crlf)
+    await fsp.writeFile(path.join(repoDir, 'base.txt'), Buffer.from('hello\r\nupdated\r\n', 'ascii'))
+
+    const storage = createMemoryStore()
+    const runner = {
+      async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+        if (args[0] === 'worktree' && args[1] === 'rm') {
+          return { ok: true, branchDeleted: false } as T
+        }
+        if (args[0] === 'worktree' && args[1] === 'create') {
+          return { worktree: { path: restoreDir, branch: 'feat/latin1' } } as T
+        }
+        return { worktrees: [] } as T
+      },
+      runGit: (
+        cwd: string,
+        args: readonly string[],
+        timeoutMs?: number,
+        options?: { wslDistro?: string | null; stdin?: string | Uint8Array; rawStdout?: boolean }
+      ) => realGit.runGit(cwd, args, timeoutMs, options)
+    }
+
+    const archRes = await archiveWorktree(
+      {
+        worktreeId: `r1::${repoDir}`,
+        repoId: 'r1',
+        repoName: 'demo',
+        path: repoDir,
+        branch: 'feat/latin1',
+        displayName: 'latin1-wt',
+        isMainWorktree: false,
+        isWorking: false,
+        dirtyCount: 2,
+        backupRoot
+      },
+      { storage, runner, now: () => 1_700_000_000_000 }
+    )
+    assert.equal(archRes.ok, true, archRes.detail)
+    assert.ok(archRes.entry?.patchPath)
+
+    const restoreRes = await restoreArchivedWorktree(
+      { archiveId: archRes.entry!.id, reapplyPatch: true },
+      { storage, runner }
+    )
+    assert.equal(restoreRes.ok, true, restoreRes.detail)
+    assert.equal(restoreRes.patchReapplied, true, restoreRes.patchWarning ?? '')
+
+    const restoredLatin1 = await fsp.readFile(path.join(restoreDir, 'latin1-crlf.txt'))
+    assert.equal(
+      restoredLatin1.equals(exactLatin1Crlf),
+      true,
+      `Expected exact hex 636166e90d0a, got ${restoredLatin1.toString('hex')}`
+    )
+    const restoredBase = await fsp.readFile(path.join(restoreDir, 'base.txt'))
+    assert.equal(restoredBase.equals(Buffer.from('hello\r\nupdated\r\n', 'ascii')), true)
+
+    // 2. Staged + unstaged (`MM`) tracked file MUST fail closed before `orca worktree rm --force`
+    await fsp.rm(path.join(repoDir, 'latin1-crlf.txt'), { force: true })
+    await fsp.writeFile(path.join(repoDir, 'base.txt'), 'staged-v1\n', 'utf8')
+    await mustGit(repoDir, ['add', 'base.txt'])
+    await fsp.writeFile(path.join(repoDir, 'base.txt'), 'unstaged-v2\n', 'utf8')
+
+    const rmCallsOnDual: string[][] = []
+    const dualRes = await archiveWorktree(
+      {
+        worktreeId: `r1::${repoDir}`,
+        repoId: 'r1',
+        repoName: 'demo',
+        path: repoDir,
+        branch: 'feat/latin1',
+        displayName: 'dual-wt',
+        isMainWorktree: false,
+        isWorking: false,
+        dirtyCount: 1,
+        backupRoot
+      },
+      {
+        storage: createMemoryStore(),
+        runner: {
+          async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+            rmCallsOnDual.push([...args])
+            return {} as T
+          },
+          runGit: runner.runGit
+        },
+        now: () => 1_700_000_001_000
+      }
+    )
+    assert.equal(dualRes.ok, false)
+    assert.match(dualRes.detail, /both staged index and unstaged/i)
+    assert.equal(rmCallsOnDual.length, 0)
+
+    // Reset repo to clean unstaged-only modification for checks #3 and #4
+    await mustGit(repoDir, ['reset', '--hard', 'HEAD'])
+    await fsp.writeFile(path.join(repoDir, 'base.txt'), Buffer.from('hello\r\nmutated\r\n', 'ascii'))
+
+    // 3. Patch targeting a missing base file MUST fail `verifyIsolatedPatchReplay` (never pass via `--stat` alone)
+    const missingBasePatch = Buffer.from(
+      'diff --git a/nonexistent.txt b/nonexistent.txt\n--- a/nonexistent.txt\n+++ b/nonexistent.txt\n@@ -1 +1 @@\n-old\n+new\n',
+      'utf8'
+    )
+    const badReplay = await verifyIsolatedPatchReplay({
+      worktreePath: repoDir,
+      hostWorktreePath: repoDir,
+      patchBytes: missingBasePatch,
+      trackedEntries: [{ x: ' ', y: 'M', filePath: 'nonexistent.txt' }],
+      untrackedFiles: [],
+      runner: realGit
+    })
+    assert.equal(badReplay.ok, false)
+    assert.match(badReplay.detail, /apply --check failed/i)
+
+    // 4. In-place edit to an already-modified file between backup and `rm --force` MUST abort before `--force`
+    const rmCallsOnTrueRace: string[][] = []
+    let statusCalls = 0
+    const trueRaceRes = await archiveWorktree(
+      {
+        worktreeId: `r1::${repoDir}`,
+        repoId: 'r1',
+        repoName: 'demo',
+        path: repoDir,
+        branch: 'feat/latin1',
+        displayName: 'true-race-wt',
+        isMainWorktree: false,
+        isWorking: false,
+        dirtyCount: 1,
+        backupRoot
+      },
+      {
+        storage: createMemoryStore(),
+        runner: {
+          async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+            rmCallsOnTrueRace.push([...args])
+            return {} as T
+          },
+          async runGit(cwd, args, timeoutMs, options) {
+            if (args.includes('status')) {
+              statusCalls += 1
+              if (statusCalls === 2) {
+                // Concurrent user edit to the SAME modified file before pre-rm recheck!
+                await fsp.writeFile(
+                  path.join(repoDir, 'base.txt'),
+                  Buffer.from('hello\r\nCONCURRENT_EDIT\r\n', 'ascii')
+                )
+              }
+            }
+            return realGit.runGit(cwd, args, timeoutMs, options)
+          }
+        },
+        now: () => 1_700_000_003_000
+      }
+    )
+    assert.equal(trueRaceRes.ok, false)
+    assert.match(trueRaceRes.detail, /changed between backup and removal/i)
+    assert.equal(rmCallsOnTrueRace.length, 0)
+  } finally {
+    await fsp.rm(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('Codex R2 P1 #5: strict archive element validation, 200-entry archive_full refusal without eviction, and ambiguous rm failure retains pending entry', async () => {
+  // 1. Strict validation rejects array containing any malformed element (never silently drops)
+  const corruptStorage = createMemoryStore()
+  await corruptStorage.set(STORAGE_KEY_ARCHIVE_BOX, [
+    {
+      id: 'ok-1',
+      originalWorktreeId: 'r::/a',
+      repoId: 'r',
+      repoName: 'r',
+      repoRootPath: '/r',
+      originalPath: '/a',
+      branch: 'feat/ok',
+      headSha: 'abc1234',
+      parentWorktreeId: null,
+      displayName: 'ok',
+      note: null,
+      archivedAt: 100,
+      patchPath: null,
+      hadDirtyChanges: false,
+      environment: 'local'
+    },
+    { id: 'bad-2', originalWorktreeId: 'r::/b', originalPath: '/b', branch: '' }
+  ])
+  await assert.rejects(() => loadArchivedWorktreesStrict(corruptStorage), /Corrupt archive box/i)
+
+  // 2. Archive box at MAX_ARCHIVE_ENTRIES (200) refuses archiving with archive_full (zero eviction)
+  const fullStorage = createMemoryStore()
+  const seedEntries: ArchivedWorktreeEntry[] = Array.from({ length: MAX_ARCHIVE_ENTRIES }, (_, i) => ({
+    id: `arch-seed-${i}`,
+    originalWorktreeId: `r::/ws/${i}`,
+    repoId: 'r',
+    repoName: 'r',
+    repoRootPath: '/r',
+    originalPath: `/ws/${i}`,
+    branch: `feat/b-${i}`,
+    headSha: '1234567',
+    parentWorktreeId: null,
+    displayName: `wt-${i}`,
+    note: null,
+    archivedAt: 1_700_000_000_000 + i,
+    patchPath: null,
+    hadDirtyChanges: false,
+    environment: 'local'
+  }))
+  await saveArchivedWorktrees(fullStorage, seedEntries)
+
+  // Direct saveArchivedWorktrees > MAX_ARCHIVE_ENTRIES also throws archive_full
+  await assert.rejects(
+    () => saveArchivedWorktrees(fullStorage, [...seedEntries, { ...seedEntries[0], id: 'overflow' }]),
+    (err: unknown) => (err as { code?: string })?.code === 'archive_full'
+  )
+
+  const fullRmCalls: string[][] = []
+  const fullRes = await archiveWorktree(
+    {
+      worktreeId: 'r::/ws/new-one',
+      repoId: 'r',
+      repoName: 'r',
+      path: '/ws/new-one',
+      branch: 'feat/new-one',
+      displayName: 'new-one',
+      isMainWorktree: false,
+      isWorking: false,
+      backupPatch: false
+    },
+    {
+      storage: fullStorage,
+      runner: {
+        async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+          fullRmCalls.push([...args])
+          return {} as T
+        },
+        async runGit(): Promise<CommandResult> {
+          return { stdout: '', stderr: '', exitCode: 0 }
+        }
+      }
+    }
+  )
+  assert.equal(fullRes.ok, false)
+  assert.match(fullRes.detail, /archive_full/i)
+  assert.equal(fullRmCalls.length, 0)
+  assert.equal((await loadArchivedWorktreesStrict(fullStorage)).length, MAX_ARCHIVE_ENTRIES)
+
+  // 3. Ambiguous `orca worktree rm` timeout/failure when `worktree list` fails OR omits the worktree
+  //    MUST retain the pending archive record so branch & patch recovery metadata is never lost.
+  const ambigStorage = createMemoryStore()
+  const ambigRes = await archiveWorktree(
+    {
+      worktreeId: 'r::/ws/ambig',
+      repoId: 'r',
+      repoName: 'r',
+      path: '/ws/ambig',
+      branch: 'feat/ambig',
+      displayName: 'ambig',
+      isMainWorktree: false,
+      isWorking: false,
+      backupPatch: false
+    },
+    {
+      storage: ambigStorage,
+      runner: {
+        async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+          if (args[0] === 'worktree' && args[1] === 'rm') {
+            throw new Error('ETIMEDOUT: daemon closed pipe after removal')
+          }
+          if (args[0] === 'worktree' && args[1] === 'list') {
+            // Worktree already disappeared before daemon responded!
+            return { worktrees: [] } as T
+          }
+          return {} as T
+        },
+        async runGit(_cwd, args): Promise<CommandResult> {
+          if (args[0] === 'rev-parse') return { stdout: 'abcdef1\n', stderr: '', exitCode: 0 }
+          return { stdout: '', stderr: '', exitCode: 0 }
+        }
+      },
+      now: () => 1_700_000_010_000
+    }
+  )
+  assert.equal(ambigRes.ok, false)
+  assert.ok(ambigRes.entry)
+  assert.equal(ambigRes.entry.pending, true)
+  assert.match(ambigRes.detail, /pending archive record retained/i)
+  const storedAfterAmbig = await loadArchivedWorktreesStrict(ambigStorage)
+  assert.equal(storedAfterAmbig.length, 1)
+  assert.equal(storedAfterAmbig[0].branch, 'feat/ambig')
+  assert.equal(storedAfterAmbig[0].pending, true)
 })

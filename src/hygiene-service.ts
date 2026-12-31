@@ -5,6 +5,7 @@ import {
   type ArchiveWorktreeResult,
   type RestoreWorktreeResult,
   archiveWorktree,
+  computeWorktreeContentFingerprint,
   exportLosslessDirtyPatch,
   loadArchivedWorktrees,
   removeArchiveEntry,
@@ -68,6 +69,7 @@ import {
   evaluateBatchDeleteGuard,
   evaluateDeleteGuard,
   evaluateOccupancy,
+  findStrictPsMatch,
   formatFreedSpaceSummary,
   isOrcaDatabaseFileName,
   isTransientFileLockError,
@@ -438,7 +440,7 @@ export class HygieneService {
         }),
       this.runner
         .runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
-          ['worktree', 'ps', '--since', '30d', '--json', ...envArgs],
+          ['worktree', 'ps', '--limit', '500', '--json', ...envArgs],
           isRemote ? 15_000 : 12_000
         )
         .catch((err) => {
@@ -900,7 +902,8 @@ export class HygieneService {
 
   private async removeWorktreeWithLockRetry(
     rmArgs: readonly string[],
-    isRemote: boolean
+    isRemote: boolean,
+    options?: { beforeRetry?: () => Promise<void> }
   ): Promise<{ branchDeleted: boolean | null; retried: boolean }> {
     const parseBranchDeleted = (res: { branchDeleted?: boolean } | undefined): boolean | null =>
       typeof res?.branchDeleted === 'boolean' ? res.branchDeleted : null
@@ -914,6 +917,9 @@ export class HygieneService {
       }
       if (this.retryDelayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, this.retryDelayMs))
+      }
+      if (options?.beforeRetry) {
+        await options.beforeRetry()
       }
       try {
         const retryRes = await this.runner.runOrcaJson<{ branchDeleted?: boolean }>(rmArgs, 20_000)
@@ -1262,11 +1268,11 @@ export class HygieneService {
     }
   }
 
-  async exportPatchBackup(
+  private async exportPatchBackupWithFingerprint(
     wtPath: string,
     label: string,
     options?: { wslDistro?: string | null }
-  ): Promise<string> {
+  ): Promise<{ patchPath: string; statusFingerprint: string }> {
     const res = await exportLosslessDirtyPatch(
       {
         worktreePath: wtPath,
@@ -1283,6 +1289,15 @@ export class HygieneService {
       err.code = 'backup_failed'
       throw err
     }
+    return { patchPath: res.patchPath, statusFingerprint: res.statusFingerprint }
+  }
+
+  async exportPatchBackup(
+    wtPath: string,
+    label: string,
+    options?: { wslDistro?: string | null }
+  ): Promise<string> {
+    const res = await this.exportPatchBackupWithFingerprint(wtPath, label, options)
     return res.patchPath
   }
 
@@ -1312,77 +1327,114 @@ export class HygieneService {
       await loadTagsStateStrict(this.storage)
     }
 
-    // Re-verify against live Orca state so main root or working worktrees can NEVER be deleted.
-    // Neither list nor ps errors are swallowed: occupancy unknown fails closed.
-    const [listRes, psRes] = await Promise.all([
-      this.runner.runOrcaJson<{ worktrees?: RawListWorktree[] }>(
-        ['worktree', 'list', '--json', ...envArgs],
-        12_000
-      ),
-      this.runner.runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
-        ['worktree', 'ps', '--since', '30d', '--json', ...envArgs],
-        12_000
+    // Re-verify against live Orca state: target MUST exist in `worktree list` (matching id + path
+    // + local host) AND have an explicitly confirmed non-working row in `worktree ps`.
+    const verifyLiveTarget = async (): Promise<RawListWorktree> => {
+      const [listRes, psRes] = await Promise.all([
+        this.runner.runOrcaJson<{ worktrees?: RawListWorktree[] }>(
+          ['worktree', 'list', '--json', ...envArgs],
+          12_000
+        ),
+        this.runner.runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
+          ['worktree', 'ps', '--limit', '500', '--json', ...envArgs],
+          12_000
+        )
+      ])
+
+      const rawList = Array.isArray(listRes.worktrees) ? listRes.worktrees : []
+      const targetList = rawList.find((w) => w.id === input.worktreeId)
+      if (!targetList) {
+        const err = new Error(
+          `Worktree ${input.worktreeId} was not found in live worktree list; refusing deletion.`
+        ) as Error & { code?: string }
+        err.code = 'not_permitted'
+        throw err
+      }
+      if (normalizeFsPath(targetList.path) !== normalizeFsPath(input.path)) {
+        const err = new Error(
+          `Worktree identity mismatch for ${input.worktreeId} (${input.path} vs ${targetList.path}); refusing deletion.`
+        ) as Error & { code?: string }
+        err.code = 'not_permitted'
+        throw err
+      }
+      if (!isRemote) {
+        assertLocalWorktreeHost(targetList)
+      }
+
+      const isMainWorktree =
+        Boolean(targetList.isMainWorktree) ||
+        this.lastWorktrees.some(
+          (w) =>
+            w.environment === environment &&
+            (w.id === input.worktreeId ||
+              normalizeFsPath(w.path) === normalizeFsPath(targetList.path)) &&
+            w.isMainWorktree
+        )
+      if (isMainWorktree) {
+        assertWorktreeDeleteAllowed(
+          { isMainWorktree: true, isWorking: false, path: targetList.path },
+          locale
+        )
+      }
+
+      const targetPs = findStrictPsMatch(psRes.worktrees, targetList.id, targetList.path, isRemote)
+      if (!targetPs) {
+        const err = new Error(m.guardOccupancyUnknown) as Error & { code?: string }
+        err.code = 'not_permitted'
+        throw err
+      }
+
+      const occupancy = evaluateOccupancy(targetPs, isRemote ? null : 0, locale)
+      assertWorktreeDeleteAllowed(
+        {
+          isMainWorktree,
+          isWorking: occupancy.isWorking,
+          path: targetList.path
+        },
+        locale
       )
-    ])
-
-    const rawList = listRes.worktrees ?? []
-    const targetList = rawList.find((w) => w.id === input.worktreeId)
-    const pathMatch = !targetList
-      ? rawList.find((w) => normalizeFsPath(w.path) === normalizeFsPath(input.path))
-      : undefined
-    const effectiveTarget = targetList ?? pathMatch
-    if (!isRemote && effectiveTarget) {
-      assertLocalWorktreeHost(effectiveTarget)
-    }
-    if (
-      !isRemote &&
-      input.backupPatchFirst &&
-      effectiveTarget &&
-      effectiveTarget.id !== input.worktreeId
-    ) {
-      const err = new Error(
-        `Worktree identity mismatch for ${input.path}; refusing --force backup delete.`
-      ) as Error & { code?: string }
-      err.code = 'not_permitted'
-      throw err
+      return targetList
     }
 
-    const targetPs = (psRes.worktrees ?? []).find(
-      (p) =>
-        p.worktreeId === input.worktreeId ||
-        (p.path ? normalizeFsPath(p.path) === normalizeFsPath(input.path) : false)
-    )
-
-    const isMainWorktree =
-      Boolean(effectiveTarget?.isMainWorktree) ||
-      this.lastWorktrees.some(
-        (w) =>
-          w.environment === environment &&
-          (w.id === input.worktreeId || normalizeFsPath(w.path) === normalizeFsPath(input.path)) &&
-          w.isMainWorktree
-      )
-    const occupancy = evaluateOccupancy(targetPs, isRemote ? null : 0, locale)
-    assertWorktreeDeleteAllowed(
-      {
-        isMainWorktree,
-        isWorking: occupancy.isWorking,
-        path: input.path
-      },
-      locale
-    )
+    const effectiveTarget = await verifyLiveTarget()
 
     let patchPath: string | null = null
+    let backupStatusFingerprint: string | null = null
+    const cachedMatch = this.lastWorktrees.find(
+      (w) =>
+        w.environment === environment &&
+        (w.id === input.worktreeId || normalizeFsPath(w.path) === normalizeFsPath(input.path))
+    )
+    const wslDistro = effectiveTarget.wslDistro ?? cachedMatch?.wslDistro ?? null
+
     if (!isRemote && input.backupPatchFirst) {
-      const label = effectiveTarget?.displayName || path.basename(input.path)
-      const cachedMatch = this.lastWorktrees.find(
-        (w) =>
-          w.environment === environment &&
-          (w.id === input.worktreeId || normalizeFsPath(w.path) === normalizeFsPath(input.path))
-      )
-      const wslDistro = effectiveTarget?.wslDistro ?? cachedMatch?.wslDistro ?? null
-      patchPath = await this.exportPatchBackup(effectiveTarget?.path ?? input.path, label, {
+      const label = effectiveTarget.displayName || path.basename(effectiveTarget.path)
+      const backupRes = await this.exportPatchBackupWithFingerprint(effectiveTarget.path, label, {
         wslDistro
       })
+      patchPath = backupRes.patchPath
+      backupStatusFingerprint = backupRes.statusFingerprint
+    }
+
+    const verifyFingerprintIfBackedUp = async (): Promise<void> => {
+      if (isRemote || !input.backupPatchFirst || backupStatusFingerprint === null) return
+      const fpRes = await computeWorktreeContentFingerprint(
+        { worktreePath: effectiveTarget.path, wslDistro },
+        this.runner
+      )
+      if (!fpRes.ok || fpRes.fingerprint !== backupStatusFingerprint) {
+        const err = new Error(
+          'Worktree changed between backup and removal; aborting before --force to prevent silent data loss.'
+        ) as Error & { code?: string }
+        err.code = 'not_permitted'
+        throw err
+      }
+    }
+
+    // Re-verify worktree identity + dirty fingerprint right before invoking `rm --force`.
+    if (!isRemote && input.backupPatchFirst) {
+      await verifyLiveTarget()
+      await verifyFingerprintIfBackedUp()
     }
 
     const rmArgs = ['worktree', 'rm', '--worktree', `id:${input.worktreeId}`, ...envArgs, '--json']
@@ -1396,7 +1448,14 @@ export class HygieneService {
     let branchDeleted: boolean | null = null
     let retried = false
     try {
-      const rmRes = await this.removeWorktreeWithLockRetry(rmArgs, isRemote)
+      const rmRes = await this.removeWorktreeWithLockRetry(rmArgs, isRemote, {
+        beforeRetry: isRemote
+          ? undefined
+          : async () => {
+              await verifyLiveTarget()
+              await verifyFingerprintIfBackedUp()
+            }
+      })
       branchDeleted = rmRes.branchDeleted
       retried = rmRes.retried
     } catch (err) {
@@ -1522,7 +1581,7 @@ export class HygieneService {
         12_000
       ),
       this.runner.runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
-        ['worktree', 'ps', '--since', '30d', '--json', ...localEnvArgs],
+        ['worktree', 'ps', '--limit', '500', '--json', ...localEnvArgs],
         12_000
       ),
       loadTagsStateStrict(this.storage)
@@ -1536,13 +1595,11 @@ export class HygieneService {
     for (const target of targets) {
       const targetList = (listRes.worktrees ?? []).find(
         (w) =>
-          w.id === target.worktreeId || normalizeFsPath(w.path) === normalizeFsPath(target.path)
+          w.id === target.worktreeId && normalizeFsPath(w.path) === normalizeFsPath(target.path)
       )
-      const targetPs = (psRes.worktrees ?? []).find(
-        (p) =>
-          p.worktreeId === target.worktreeId ||
-          (p.path ? normalizeFsPath(p.path) === normalizeFsPath(target.path) : false)
-      )
+      const targetPs = targetList
+        ? findStrictPsMatch(psRes.worktrees, targetList.id, targetList.path, false)
+        : undefined
       const cachedWt = this.lastWorktrees.find(
         (w) =>
           w.environment === 'local' &&
@@ -1570,7 +1627,7 @@ export class HygieneService {
       let aheadCount: number | null = null
       let isSquashMerged = false
       const pinned = isWorktreePinned(tagsState, target.worktreeId)
-      if (targetList && !isMainWorktree && !preliminaryOccupancy.isWorking && !pinned) {
+      if (targetList && targetPs && !isMainWorktree && !preliminaryOccupancy.isWorking && !pinned) {
         const branch = stripRefsHeads(targetList.branch)
         const gitInfo = await this.inspectGitWorktree(livePath, branch, {
           wslDistro: targetList.wslDistro ?? cachedWt?.wslDistro ?? null,
@@ -1585,6 +1642,7 @@ export class HygieneService {
         {
           environment,
           existsInLiveList: Boolean(targetList),
+          existsInLivePs: Boolean(targetPs),
           isMainWorktree,
           isWorking: preliminaryOccupancy.isWorking,
           dirtyCount,
@@ -1634,7 +1692,40 @@ export class HygieneService {
       }
 
       try {
-        const rmRes = await this.removeWorktreeWithLockRetry(rmArgs, false)
+        const rmRes = await this.removeWorktreeWithLockRetry(rmArgs, false, {
+          beforeRetry: async () => {
+            const [retryListRes, retryPsRes] = await Promise.all([
+              this.runner.runOrcaJson<{ worktrees?: RawListWorktree[] }>(
+                ['worktree', 'list', '--json', ...localEnvArgs],
+                12_000
+              ),
+              this.runner.runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
+                ['worktree', 'ps', '--limit', '500', '--json', ...localEnvArgs],
+                12_000
+              )
+            ])
+            const liveRetryTarget = (retryListRes.worktrees ?? []).find(
+              (w) => w.id === target.worktreeId && normalizeFsPath(w.path) === normalizeFsPath(livePath)
+            )
+            if (!liveRetryTarget || liveRetryTarget.isMainWorktree) {
+              throw new Error(m.batchWorktreeMissing)
+            }
+            assertLocalWorktreeHost(liveRetryTarget)
+            const liveRetryPs = findStrictPsMatch(
+              retryPsRes.worktrees,
+              liveRetryTarget.id,
+              liveRetryTarget.path,
+              false
+            )
+            if (!liveRetryPs) {
+              throw new Error(m.guardOccupancyUnknown)
+            }
+            const liveRetryOcc = evaluateOccupancy(liveRetryPs, 0, locale)
+            if (liveRetryOcc.isWorking) {
+              throw new Error(m.guardActiveWorking)
+            }
+          }
+        })
         const branchDeleted = rmRes.branchDeleted
         const retried = rmRes.retried
 
@@ -1813,26 +1904,21 @@ export class HygieneService {
   private async loadLiveLocalWorktreeRefs(): Promise<ReintegrateWorktreeRef[]> {
     const locale = this.getLocale()
     const localEnvArgs = buildEnvironmentArgs('local')
-    // Fail closed: never swallow `worktree ps` errors as idle (`isWorking: false`).
+    // Fail closed: never swallow `worktree ps` errors or omitted rows as idle (`isWorking: false`).
     const [listRes, psRes] = await Promise.all([
       this.runner.runOrcaJson<{ worktrees?: RawListWorktree[] }>(
         ['worktree', 'list', '--json', ...localEnvArgs],
         12_000
       ),
       this.runner.runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
-        ['worktree', 'ps', '--since', '30d', '--json', ...localEnvArgs],
+        ['worktree', 'ps', '--limit', '500', '--json', ...localEnvArgs],
         12_000
       )
     ])
-    const psById = new Map<string, RawPsWorktree>()
-    const psByPath = new Map<string, RawPsWorktree>()
-    for (const p of psRes.worktrees ?? []) {
-      if (p.worktreeId) psById.set(p.worktreeId, p)
-      if (p.path) psByPath.set(normalizeFsPath(p.path), p)
-    }
+    const psList = Array.isArray(psRes.worktrees) ? psRes.worktrees : []
     return (listRes.worktrees ?? []).map((raw) => {
       assertLocalWorktreeHost(raw)
-      const ps = psById.get(raw.id) ?? psByPath.get(normalizeFsPath(raw.path))
+      const ps = findStrictPsMatch(psList, raw.id, raw.path, false)
       const occupancy = evaluateOccupancy(ps, 0, locale)
       const wslTarget = detectWslTarget(raw.path, raw.wslDistro)
       return {
@@ -1846,6 +1932,7 @@ export class HygieneService {
         parentWorktreeId: raw.parentWorktreeId ?? null,
         baseRef: raw.baseRef ?? null,
         isWorking: occupancy.isWorking,
+        occupancyVerified: Boolean(ps),
         wslDistro: wslTarget.isWsl ? wslTarget.distro : (raw.wslDistro ?? null)
       }
     })
@@ -1866,10 +1953,10 @@ export class HygieneService {
       runGit: (cwd, args, timeoutMs, options) => {
         const wslDistro = options?.wslDistro ?? distroByPath.get(normalizeFsPath(cwd)) ?? null
         const merged =
-          wslDistro || options?.stdin !== undefined
+          wslDistro || options
             ? {
-                ...(wslDistro ? { wslDistro } : {}),
-                ...(options?.stdin !== undefined ? { stdin: options.stdin } : {})
+                ...(options ?? {}),
+                ...(wslDistro ? { wslDistro } : {})
               }
             : undefined
         return this.runner.runGit(cwd, args, timeoutMs, merged)
@@ -2043,6 +2130,7 @@ export class HygieneService {
     backupPatch?: boolean
   }): Promise<ArchiveWorktreeResult> {
     const locale = this.getLocale()
+    const m = getMessages(locale)
     const localEnvArgs = buildEnvironmentArgs('local')
     let listRes: { worktrees?: RawListWorktree[] }
     let psRes: { worktrees?: RawPsWorktree[] }
@@ -2053,7 +2141,7 @@ export class HygieneService {
           12_000
         ),
         this.runner.runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
-          ['worktree', 'ps', '--since', '30d', '--json', ...localEnvArgs],
+          ['worktree', 'ps', '--limit', '500', '--json', ...localEnvArgs],
           12_000
         )
       ])
@@ -2077,11 +2165,15 @@ export class HygieneService {
       }
     }
     assertLocalWorktreeHost(target)
-    const ps = (psRes.worktrees ?? []).find(
-      (p) =>
-        p.worktreeId === target.id ||
-        (p.path ? normalizeFsPath(p.path) === normalizeFsPath(target.path) : false)
-    )
+    const ps = findStrictPsMatch(psRes.worktrees, target.id, target.path, false)
+    if (!ps) {
+      return {
+        ok: false,
+        entry: null,
+        patchPath: null,
+        detail: m.guardOccupancyUnknown
+      }
+    }
     const occupancy = evaluateOccupancy(ps, 0, locale)
     const repoName = deriveRepoName(target.projectId, target.path)
     const mainWt = allRaw.find(
