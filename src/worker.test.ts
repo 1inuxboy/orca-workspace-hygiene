@@ -2694,7 +2694,11 @@ test('v0.4 worker integration: tags/pin exclude batch reclaim, soft archive pres
         return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
       }
       if (args[0] === 'symbolic-ref') {
-        return { stdout: 'refs/heads/main\n', stderr: '', exitCode: 0 }
+        return {
+          stdout: cwd === '/repos/acme' ? 'refs/heads/main\n' : 'refs/heads/feat/squash\n',
+          stderr: '',
+          exitCode: 0
+        }
       }
       if (args[0] === 'rev-parse' && args.includes('--git-common-dir')) {
         return { stdout: '/repos/acme/.git\n', stderr: '', exitCode: 0 }
@@ -2797,7 +2801,18 @@ test('v0.4 worker integration: tags/pin exclude batch reclaim, soft archive pres
       assert.equal(preview.canFastForward, true)
       assert.equal(preview.hasConflicts, false)
 
-      // 4. Soft Archive preserves Git branch (NEVER --delete-branch) and restores cleanly
+      // 4. Pinned worktree is also protected from soft archive until explicitly unpinned; then archive preserves branch (NEVER --delete-branch)
+      const pinnedArchiveBlocked = await worker.request('hygiene.archiveWorktree', {
+        worktreeId: child.id,
+        note: 'Blocked while pinned',
+        backupPatch: false
+      })
+      assert.equal(pinnedArchiveBlocked.ok, false)
+      assert.match(pinnedArchiveBlocked.detail, /Pinned|Unpin/i)
+      assert.equal(rmCalls.length, 0)
+
+      await worker.request('hygiene.setPinned', { worktreeId: child.id, pinned: false })
+
       const archiveRes = await worker.request('hygiene.archiveWorktree', {
         worktreeId: child.id,
         note: 'Paused for QA',
@@ -3584,6 +3599,9 @@ test('Codex R3 P1 #2: per-item batchDelete re-checks live ps/pin mid-batch, and 
       if (args[0] === 'rev-parse') {
         return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
       }
+      if (args[0] === 'symbolic-ref') {
+        return { stdout: 'refs/heads/feat/arch\n', stderr: '', exitCode: 0 }
+      }
       return { stdout: '', stderr: '', exitCode: 0 }
     },
     async openFolder() {
@@ -3603,4 +3621,81 @@ test('Codex R3 P1 #2: per-item batchDelete re-checks live ps/pin mid-batch, and 
   assert.match(archRaceRes.detail, /became active \(working\)/i)
   assert.equal(archRmCalls.length, 0, 'MUST NOT call orca worktree rm when target turned working after pending save')
   assert.deepEqual(await archStore.get('hygiene.archiveBox.v1'), [])
+
+  // 3. Codex R4 P1 #2: `worktree list` returning branch `old -> new -> new` inside archiveWorktreeById
+  //    MUST fail closed before `orca worktree rm` (never archive `new` under `old`)!
+  let listBranchPoll = 0
+  const branchDriftRmCalls: string[][] = []
+  const branchDriftRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        listBranchPoll += 1
+        return {
+          worktrees: [
+            {
+              id: 'r1::wt-drift',
+              repoId: 'r1',
+              hostId: 'local',
+              path: 'C:/ws/r1/wt-drift',
+              branch: listBranchPoll === 1 ? 'refs/heads/feat/old' : 'refs/heads/feat/new',
+              isMainWorktree: false,
+              displayName: 'wt-drift'
+            }
+          ]
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return {
+          worktrees: [
+            { worktreeId: 'r1::wt-drift', path: 'C:/ws/r1/wt-drift', status: 'inactive', hostId: 'local', agents: [] }
+          ]
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'rm') {
+        branchDriftRmCalls.push([...args])
+        return { ok: true } as T
+      }
+      return {} as T
+    },
+    async runGit(_cwd, args): Promise<CommandResult> {
+      if (args[0] === 'rev-parse') {
+        return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'symbolic-ref') {
+        return { stdout: 'refs/heads/feat/new\n', stderr: '', exitCode: 0 }
+      }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+  const branchDriftSvc = new HygieneService({
+    runner: branchDriftRunner,
+    storage: createMemoryStore(),
+    getLocale: () => 'en'
+  })
+  const driftRes = await branchDriftSvc.archiveWorktreeById({
+    worktreeId: 'r1::wt-drift',
+    backupPatch: false
+  })
+  assert.equal(driftRes.ok, false)
+  assert.match(driftRes.detail, /branch changed before archiving/i)
+  assert.equal(branchDriftRmCalls.length, 0)
+
+  // 4. Codex R4 P2: pinned worktree is also protected from single deleteWorktree until unpinned
+  const pinStore = createMemoryStore()
+  await pinStore.set(STORAGE_KEY_TAGS_PINS, {
+    'r1::wt-drift': { tags: ['keep'], pinned: true, updatedAt: 100 }
+  })
+  const pinDelSvc = new HygieneService({
+    runner: branchDriftRunner,
+    storage: pinStore,
+    getLocale: () => 'en'
+  })
+  await assert.rejects(
+    () => pinDelSvc.deleteWorktree({ worktreeId: 'r1::wt-drift', path: 'C:/ws/r1/wt-drift' }),
+    /Pinned/i
+  )
+  assert.equal(branchDriftRmCalls.length, 0)
 })

@@ -1322,15 +1322,20 @@ export class HygieneService {
       throw err
     }
 
-    // Fail closed if local pin/tag store is unreadable or corrupt before any deletion.
+    // Fail closed if local pin/tag store is unreadable/corrupt OR if the target worktree is pinned.
     if (!isRemote) {
-      await loadTagsStateStrict(this.storage)
+      const tagsState = await loadTagsStateStrict(this.storage)
+      if (isWorktreePinned(tagsState, input.worktreeId)) {
+        const err = new Error(m.batchPinnedBlocked) as Error & { code?: string }
+        err.code = 'not_permitted'
+        throw err
+      }
     }
 
     // Re-verify against live Orca state: target MUST exist in `worktree list` (matching id + path
-    // + local host) AND have an explicitly confirmed non-working row in `worktree ps`.
+    // + local host), not be pinned, AND have an explicitly confirmed non-working row in `worktree ps`.
     const verifyLiveTarget = async (): Promise<RawListWorktree> => {
-      const [listRes, psRes] = await Promise.all([
+      const [listRes, psRes, liveTagsState] = await Promise.all([
         this.runner.runOrcaJson<{ worktrees?: RawListWorktree[] }>(
           ['worktree', 'list', '--json', ...envArgs],
           12_000
@@ -1338,8 +1343,14 @@ export class HygieneService {
         this.runner.runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
           ['worktree', 'ps', '--limit', '500', '--json', ...envArgs],
           12_000
-        )
+        ),
+        isRemote ? Promise.resolve({} as WorktreeTagsState) : loadTagsStateStrict(this.storage)
       ])
+      if (!isRemote && isWorktreePinned(liveTagsState, input.worktreeId)) {
+        const err = new Error(m.batchPinnedBlocked) as Error & { code?: string }
+        err.code = 'not_permitted'
+        throw err
+      }
 
       const rawList = Array.isArray(listRes.worktrees) ? listRes.worktrees : []
       const targetList = rawList.find((w) => w.id === input.worktreeId)
@@ -2197,7 +2208,28 @@ export class HygieneService {
         detail: m.guardOccupancyUnknown
       }
     }
+    let preTagsState: WorktreeTagsState
+    try {
+      preTagsState = await loadTagsStateStrict(this.storage)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return {
+        ok: false,
+        entry: null,
+        patchPath: null,
+        detail: `Failed to verify pin/tag protection store (${msg}); archive aborted for safety.`
+      }
+    }
+    if (isWorktreePinned(preTagsState, target.id)) {
+      return {
+        ok: false,
+        entry: null,
+        patchPath: null,
+        detail: `${m.batchPinnedBlocked} Unpin this worktree before archiving.`
+      }
+    }
     const occupancy = evaluateOccupancy(ps, 0, locale)
+    const expectedBranch = stripRefsHeads(target.branch)
     const repoName = deriveRepoName(target.projectId, target.path)
     const mainWt = allRaw.find(
       (w) =>
@@ -2217,8 +2249,8 @@ export class HygieneService {
         repoName,
         repoRootPath: mainWt?.path ?? null,
         path: target.path,
-        branch: stripRefsHeads(target.branch),
-        displayName: target.displayName || path.basename(target.path) || stripRefsHeads(target.branch),
+        branch: expectedBranch,
+        displayName: target.displayName || path.basename(target.path) || expectedBranch,
         parentWorktreeId: target.parentWorktreeId ?? null,
         wslDistro: target.wslDistro ?? cachedWt?.wslDistro ?? null,
         isMainWorktree: Boolean(target.isMainWorktree),
@@ -2234,7 +2266,7 @@ export class HygieneService {
         runner: wslRunner,
         now: this.now,
         verifyLiveBeforeRm: async () => {
-          const [liveListRes, livePsRes] = await Promise.all([
+          const [liveListRes, livePsRes, liveTagsState] = await Promise.all([
             this.runner.runOrcaJson<{ worktrees?: RawListWorktree[] }>(
               ['worktree', 'list', '--json', ...localEnvArgs],
               12_000
@@ -2245,6 +2277,12 @@ export class HygieneService {
             ),
             loadTagsStateStrict(this.storage)
           ])
+          if (isWorktreePinned(liveTagsState, target.id)) {
+            return {
+              ok: false,
+              detail: `${m.batchPinnedBlocked} Unpin this worktree before archiving.`
+            }
+          }
           const liveTarget = (liveListRes.worktrees ?? []).find(
             (w) => w.id === target.id && normalizeFsPath(w.path) === normalizeFsPath(target.path)
           )
@@ -2258,6 +2296,13 @@ export class HygieneService {
             return { ok: false, detail: m.guardMainRootProtected }
           }
           assertLocalWorktreeHost(liveTarget)
+          const liveBranch = stripRefsHeads(liveTarget.branch)
+          if (liveBranch !== expectedBranch) {
+            return {
+              ok: false,
+              detail: `Worktree branch changed before archiving (expected '${expectedBranch}', got '${liveBranch}'); archive aborted safely.`
+            }
+          }
           const livePs = findStrictPsMatch(livePsRes.worktrees, liveTarget.id, liveTarget.path, false)
           if (!livePs) {
             return { ok: false, detail: m.guardOccupancyUnknown }

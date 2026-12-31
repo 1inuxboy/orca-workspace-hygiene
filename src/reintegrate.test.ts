@@ -456,8 +456,10 @@ test('previewReintegrate falls back safely to legacy 3-way merge-tree on older G
 test('executeReintegrate re-verifies fresh state, aborts cleanly on runtime failure, and handles cleanup error gracefully', async () => {
   const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-reint-mock-'))
   const parentDir = path.join(tmpRoot, 'main')
+  const childDir = path.join(tmpRoot, 'feat')
   const parentGitDir = path.join(parentDir, '.git')
   await fsp.mkdir(parentGitDir, { recursive: true })
+  await fsp.mkdir(childDir, { recursive: true })
   const squashMsgPath = path.join(parentGitDir, 'SQUASH_MSG')
 
   try {
@@ -470,9 +472,9 @@ test('executeReintegrate re-verifies fresh state, aborts cleanly on runtime fail
     isMainWorktree: true
   }
   const child: ReintegrateWorktreeRef = {
-    id: 'r1::/repo/feat',
+    id: `r1::${childDir}`,
     repoId: 'r1',
-    path: '/repo/feat',
+    path: childDir,
     branch: 'feat/a',
     displayName: 'feat-a',
     isMainWorktree: false
@@ -1334,8 +1336,10 @@ test('P1 #4 real Git integration: cross-repo explicit parentWorktreeId rejected 
 test('P1 #3 & #5: conditional checked rollback reports rollback failure explicitly, and post-merge cleanup refuses active/unknown child', async () => {
   const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-reint-p135-'))
   const parentDir = path.join(tmpRoot, 'main')
+  const childDir = path.join(tmpRoot, 'feat')
   const parentGitDir = path.join(parentDir, '.git')
   await fsp.mkdir(parentGitDir, { recursive: true })
+  await fsp.mkdir(childDir, { recursive: true })
   const squashMsgPath = path.join(parentGitDir, 'SQUASH_MSG')
 
   try {
@@ -1348,9 +1352,9 @@ test('P1 #3 & #5: conditional checked rollback reports rollback failure explicit
     isMainWorktree: true
   }
   const child: ReintegrateWorktreeRef = {
-    id: 'r1::/repo/feat',
+    id: `r1::${childDir}`,
     repoId: 'r1',
-    path: '/repo/feat',
+    path: childDir,
     branch: 'feat/x',
     displayName: 'feat-x',
     isMainWorktree: false
@@ -1653,8 +1657,10 @@ test('Codex R2 P1 #3: host/case-aware normalizeFsPath & normalizeCommonDir, mand
 test('Codex R2 P1 #2 & #4: pre-existing MERGE_HEAD/SQUASH_MSG guard, ownership-verified rollback refusal, and strict post-merge list/ps presence', async () => {
   const mockRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-reint-r2p14-'))
   const mockParentDir = path.join(mockRoot, 'main')
+  const mockChildDir = path.join(mockRoot, 'feat')
   const mockParentGitDir = path.join(mockParentDir, '.git')
   await fsp.mkdir(mockParentGitDir, { recursive: true })
+  await fsp.mkdir(mockChildDir, { recursive: true })
   const mockSquashMsg = path.join(mockParentGitDir, 'SQUASH_MSG')
 
   try {
@@ -1671,9 +1677,9 @@ test('Codex R2 P1 #2 & #4: pre-existing MERGE_HEAD/SQUASH_MSG guard, ownership-v
     isMainWorktree: true
   }
   const child: ReintegrateWorktreeRef = {
-    id: 'r1::/repo/feat',
+    id: `r1::${mockChildDir}`,
     repoId: 'r1',
-    path: '/repo/feat',
+    path: mockChildDir,
     branch: 'feat/guard',
     displayName: 'feat-guard',
     isMainWorktree: false
@@ -1954,8 +1960,10 @@ test('Codex R3 P1 #3 & #4: unreadable .git refuses reset --merge, tag collision 
   // 1. Unreadable .git metadata during squash rollback MUST REFUSE `git reset --merge` (ZERO fallback to dirty status)
   const unreadableRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-reint-r3-unreadable-'))
   const unreadableParent = path.join(unreadableRoot, 'main')
+  const unreadableChild = path.join(unreadableRoot, 'feat')
   const unreadableGitDir = path.join(unreadableParent, '.git')
   await fsp.mkdir(unreadableGitDir, { recursive: true })
+  await fsp.mkdir(unreadableChild, { recursive: true })
   const squashMsgFile = path.join(unreadableGitDir, 'SQUASH_MSG')
 
   try {
@@ -1970,9 +1978,9 @@ test('Codex R3 P1 #3 & #4: unreadable .git refuses reset --merge, tag collision 
       isMainWorktree: true
     }
     const cRef: ReintegrateWorktreeRef = {
-      id: 'r::/repo/feat',
+      id: `r::${unreadableChild}`,
       repoId: 'r',
-      path: '/repo/feat',
+      path: unreadableChild,
       branch: 'feat/unreadable',
       displayName: 'feat-unreadable',
       isMainWorktree: false
@@ -2100,6 +2108,44 @@ test('Codex R3 P1 #3 & #4: unreadable .git refuses reset --merge, tag collision 
     assert.deepEqual(mergeCmds[0], ['merge', '--no-ff', '--no-edit', realChildSha])
     assert.equal(await fsp.readFile(path.join(mainPath, 'real-feature.txt'), 'utf8'), 'REAL_BRANCH_COMMIT\n')
     await assert.rejects(() => fsp.stat(path.join(mainPath, 'decoy.txt')))
+
+    // 3. Codex R4 P2 symmetry: pre-existing SQUASH_MSG on CHILD worktree blocks BOTH preview AND execute!
+    const child2Path = path.join(tmpRoot, 'wt-child-inprog')
+    await mustGit(mainPath, ['worktree', 'add', '-b', 'feat/child-inprog', child2Path, 'main'])
+    await fsp.writeFile(path.join(child2Path, 'c2.txt'), 'c2\n', 'utf8')
+    await mustGit(child2Path, ['add', '.'])
+    await mustGit(child2Path, ['commit', '-m', 'c2'])
+    const child2Ref: ReintegrateWorktreeRef = {
+      id: `repo::${child2Path}`,
+      repoId: 'repo',
+      path: child2Path,
+      branch: 'feat/child-inprog',
+      displayName: 'wt-child-inprog',
+      isMainWorktree: false
+    }
+    const childSquashRel = await mustGit(child2Path, ['rev-parse', '--git-path', 'SQUASH_MSG'])
+    const childSquashAbs = path.resolve(child2Path, childSquashRel)
+    await fsp.writeFile(childSquashAbs, 'child in-progress squash\n', 'utf8')
+
+    const childInProgPreview = await previewReintegrate(child2Ref, [mainRef, child2Ref], spyRunner)
+    assert.equal(childInProgPreview.ok, false)
+    assert.equal(
+      childInProgPreview.blockedReasons.some((b) => /Child worktree already has an in-progress Git operation.*SQUASH_MSG/i.test(b.message)),
+      true
+    )
+    const childInProgExec = await executeReintegrate(
+      {
+        child: child2Ref,
+        parent: mainRef,
+        mode: 'ff-only',
+        expectedChildHeadSha: childInProgPreview.childHeadSha,
+        expectedParentHeadSha: childInProgPreview.parentHeadSha
+      },
+      [mainRef, child2Ref],
+      spyRunner
+    )
+    assert.equal(childInProgExec.ok, false)
+    assert.match(childInProgExec.detail, /Child worktree already has an in-progress Git operation.*SQUASH_MSG/i)
   } finally {
     await cleanup()
   }

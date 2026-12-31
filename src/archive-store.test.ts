@@ -43,7 +43,8 @@ test('archiveWorktree refuses main root, working, remote, detached HEAD, and dir
       return {} as T
     },
     async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
-      if (args[0] === 'rev-parse') return { stdout: 'abc1234\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'rev-parse') return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'symbolic-ref') return { stdout: 'refs/heads/feat/a\n', stderr: '', exitCode: 0 }
       if (args.includes('status')) return { stdout: ' M src/index.ts\n', stderr: '', exitCode: 0 }
       return { stdout: '', stderr: '', exitCode: 0 }
     }
@@ -112,7 +113,12 @@ test('archiveWorktree preserves branch (NEVER --delete-branch), persists metadat
       return {} as T
     },
     async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
-      if (args[0] === 'rev-parse') return { stdout: 'deadbeef1234567890\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'rev-parse') {
+        return { stdout: 'deadbeef1234567890deadbeef1234567890dead\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'symbolic-ref') {
+        return { stdout: 'refs/heads/feat/archive-me\n', stderr: '', exitCode: 0 }
+      }
       if (args.includes('status')) return { stdout: '', stderr: '', exitCode: 0 }
       return { stdout: '', stderr: '', exitCode: 0 }
     }
@@ -138,7 +144,7 @@ test('archiveWorktree preserves branch (NEVER --delete-branch), persists metadat
   assert.ok(archived.entry)
   assert.equal(archived.entry.repoId, 'repo-1')
   assert.equal(archived.entry.branch, 'feat/archive-me')
-  assert.equal(archived.entry.headSha, 'deadbeef1234567890')
+  assert.equal(archived.entry.headSha, 'deadbeef1234567890deadbeef1234567890dead')
   assert.equal(archived.entry.parentWorktreeId, 'repo-1::/repos/demo')
   assert.equal(archived.entry.note, 'Paused while reviewing PR')
   assert.equal(archived.entry.patchPath, null)
@@ -471,7 +477,8 @@ test('archiveWorktree aborts cleanly if writePatchFile fails, and restoreArchive
     },
     async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
       gitCalls.push([...args])
-      if (args[0] === 'rev-parse') return { stdout: '9999aaaa\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'rev-parse') return { stdout: '9999aaaa9999aaaa9999aaaa9999aaaa9999aaaa\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'symbolic-ref') return { stdout: 'refs/heads/feat/p\n', stderr: '', exitCode: 0 }
       if (args.includes('status')) return { stdout: ' M file.ts\n', stderr: '', exitCode: 0 }
       if (args[0] === 'diff') return { stdout: 'diff --git a/file.ts b/file.ts\n', stderr: '', exitCode: 0 }
       return { stdout: '', stderr: '', exitCode: 0 }
@@ -597,7 +604,8 @@ test('archiveWorktree fails closed on git status error, empty dirty patch, and b
       return {} as T
     },
     async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
-      if (args[0] === 'rev-parse') return { stdout: 'abc1234\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'rev-parse') return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'symbolic-ref') return { stdout: 'refs/heads/feat/broken\n', stderr: '', exitCode: 0 }
       if (args.includes('status')) return { stdout: '', stderr: 'fatal: not a git repository', exitCode: 128 }
       return { stdout: '', stderr: '', exitCode: 0 }
     }
@@ -625,7 +633,8 @@ test('archiveWorktree fails closed on git status error, empty dirty patch, and b
       return {} as T
     },
     async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
-      if (args[0] === 'rev-parse') return { stdout: 'abc1234\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'rev-parse') return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'symbolic-ref') return { stdout: 'refs/heads/feat/empty-diff\n', stderr: '', exitCode: 0 }
       if (args.includes('status')) return { stdout: ' M src/a.ts\n', stderr: '', exitCode: 0 }
       return { stdout: '', stderr: '', exitCode: 0 }
     }
@@ -658,7 +667,14 @@ test('archiveWorktree fails closed on git status error, empty dirty patch, and b
         return {} as T
       },
       async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
-        if (args[0] === 'rev-parse') return { stdout: 'abc1234\n', stderr: '', exitCode: 0 }
+        if (args[0] === 'rev-parse') return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+        if (args[0] === 'symbolic-ref') {
+          return {
+            stdout: fileName === 'blob.bin' ? 'refs/heads/feat/bin\n' : 'refs/heads/feat/large\n',
+            stderr: '',
+            exitCode: 0
+          }
+        }
         if (args.includes('status')) {
           return { stdout: ` M tracked.ts\n?? ${fileName}\n`, stderr: '', exitCode: 0 }
         }
@@ -802,7 +818,8 @@ test('P0 #1 real temp git repo: tracked binary file lossless --binary patch roun
         return {} as T
       },
       async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
-        if (args[0] === 'rev-parse') return { stdout: 'abc1234\n', stderr: '', exitCode: 0 }
+        if (args[0] === 'rev-parse') return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+        if (args[0] === 'symbolic-ref') return { stdout: 'refs/heads/feat/unreplayable\n', stderr: '', exitCode: 0 }
         if (args.includes('status')) return { stdout: ' M logo.bin\n', stderr: '', exitCode: 0 }
         if (args[0] === 'diff') {
           return { stdout: 'Binary files a/logo.bin and b/logo.bin differ\n', stderr: '', exitCode: 0 }
@@ -843,8 +860,14 @@ test('P1 #7 & P2 #10 archive pre-persists pending record, fails closed on corrup
       }
       return {} as T
     },
-    async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
-      if (args[0] === 'rev-parse') return { stdout: 'deadbeef\n', stderr: '', exitCode: 0 }
+    async runGit(cwd: string, args: readonly string[]): Promise<CommandResult> {
+      if (args[0] === 'rev-parse') {
+        return { stdout: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'symbolic-ref') {
+        const suffix = cwd.split('/').pop() || 'a'
+        return { stdout: `refs/heads/feat/${suffix}\n`, stderr: '', exitCode: 0 }
+      }
       if (args.includes('status')) return { stdout: '', stderr: '', exitCode: 0 }
       return { stdout: '', stderr: '', exitCode: 0 }
     }
@@ -1202,6 +1225,7 @@ test('Codex R3 P0 #1 + P1 #2 + P1 #5: no production stat/replay fallback on unre
         },
         async runGit(_cwd, args): Promise<CommandResult> {
           if (args[0] === 'rev-parse') return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+          if (args[0] === 'symbolic-ref') return { stdout: 'refs/heads/feat/unreadable\n', stderr: '', exitCode: 0 }
           if (args.includes('status')) return { stdout: ' M a.txt\n', stderr: '', exitCode: 0 }
           if (args[0] === 'diff') {
             return {
@@ -1249,6 +1273,7 @@ test('Codex R3 P0 #1 + P1 #2 + P1 #5: no production stat/replay fallback on unre
         },
         async runGit(_cwd, args): Promise<CommandResult> {
           if (args[0] === 'rev-parse') return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+          if (args[0] === 'symbolic-ref') return { stdout: 'refs/heads/feat/vanished-dir\n', stderr: '', exitCode: 0 }
           return { stdout: '', stderr: '', exitCode: 0 }
         }
       },
@@ -1286,6 +1311,7 @@ test('Codex R3 P0 #1 + P1 #2 + P1 #5: no production stat/replay fallback on unre
           return {} as T
         },
         async runGit(_cwd, args): Promise<CommandResult> {
+          if (args[0] === 'symbolic-ref') return { stdout: 'refs/heads/feat/head-race\n', stderr: '', exitCode: 0 }
           if (args[0] === 'rev-parse') {
             revParseCount += 1
             return {
@@ -1420,7 +1446,8 @@ test('Codex R2 P1 #5: strict archive element validation, 200-entry archive_full 
           return {} as T
         },
         async runGit(_cwd, args): Promise<CommandResult> {
-          if (args[0] === 'rev-parse') return { stdout: 'abcdef1\n', stderr: '', exitCode: 0 }
+          if (args[0] === 'rev-parse') return { stdout: 'abcdef1234567890abcdef1234567890abcdef12\n', stderr: '', exitCode: 0 }
+          if (args[0] === 'symbolic-ref') return { stdout: 'refs/heads/feat/ambig\n', stderr: '', exitCode: 0 }
           return { stdout: '', stderr: '', exitCode: 0 }
         }
       },
@@ -1435,4 +1462,154 @@ test('Codex R2 P1 #5: strict archive element validation, 200-entry archive_full 
   assert.equal(storedAfterAmbig.length, 1)
   assert.equal(storedAfterAmbig[0].branch, 'feat/ambig')
   assert.equal(storedAfterAmbig[0].pending, true)
+})
+
+test('Codex R4 P0 #1 + P1 #2: status sequence [A, A+B, A+B] aborts before --force, and unresolved HEAD (rev-parse 128 x2) or symbolic-ref drift refuses removal', async () => {
+  // 1. Exact Codex R4 P0 #1 repro: status sequence ['A', 'A+B', 'A+B'] where worktree mutates between
+  //    pre-build status #1 and post-build invariance check #2 MUST fail closed and NEVER call `rm --force`!
+  const realGit = new NodeCommandRunner()
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-r4-seq-'))
+  const repoDir = path.join(tmpRoot, 'repo')
+  const backupRoot = path.join(tmpRoot, 'backups')
+  const mustGit = async (cwd: string, args: readonly string[]) => {
+    const res = await realGit.runGit(cwd, args, 10_000)
+    assert.equal(res.exitCode, 0, `git ${args.join(' ')} failed: ${res.stderr}`)
+    return res.stdout.trim()
+  }
+
+  try {
+    await fsp.mkdir(repoDir, { recursive: true })
+    await mustGit(repoDir, ['init'])
+    await mustGit(repoDir, ['config', 'user.email', 'test@example.com'])
+    await mustGit(repoDir, ['config', 'user.name', 'Test'])
+    await mustGit(repoDir, ['config', 'core.autocrlf', 'false'])
+    await fsp.writeFile(path.join(repoDir, 'a.txt'), 'orig-a\n', 'utf8')
+    await mustGit(repoDir, ['add', 'a.txt'])
+    await mustGit(repoDir, ['commit', '-m', 'init'])
+    await mustGit(repoDir, ['branch', '-M', 'feat/seq'])
+    await fsp.writeFile(path.join(repoDir, 'a.txt'), 'mod-a\n', 'utf8')
+
+    // Inject sequence ['A', 'A+B', 'A+B']:
+    // On status #1 -> ' M a.txt\n' (A); right after status #1, write b.txt on disk so status #2 and #3 see A+B!
+    let statusIdx = 0
+    const rmCallsOnSeq: string[][] = []
+    const seqRunner = {
+      async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+        rmCallsOnSeq.push([...args])
+        return { ok: true } as T
+      },
+      async runGit(
+        cwd: string,
+        args: readonly string[],
+        timeoutMs?: number,
+        options?: { wslDistro?: string | null; stdin?: string | Uint8Array; rawStdout?: boolean }
+      ): Promise<CommandResult> {
+        if (args.includes('status')) {
+          statusIdx += 1
+          if (statusIdx === 1) {
+            const res = await realGit.runGit(cwd, args, timeoutMs, options)
+            // Mutate worktree right after pre-build status #1 (creates B so calls #2 & #3 see A+B!)
+            await fsp.writeFile(path.join(repoDir, 'b.txt'), 'unbacked-B\n', 'utf8')
+            return res
+          }
+        }
+        return realGit.runGit(cwd, args, timeoutMs, options)
+      }
+    }
+
+    const seqArchiveRes = await archiveWorktree(
+      {
+        worktreeId: `r1::${repoDir}`,
+        repoId: 'r1',
+        repoName: 'demo',
+        path: repoDir,
+        branch: 'feat/seq',
+        displayName: 'seq-wt',
+        isMainWorktree: false,
+        isWorking: false,
+        dirtyCount: 1,
+        backupRoot
+      },
+      { storage: createMemoryStore(), runner: seqRunner, now: () => 1_700_000_090_000 }
+    )
+    assert.equal(seqArchiveRes.ok, false)
+    assert.match(seqArchiveRes.detail, /invariance verification failed|changed while building/i)
+    assert.equal(rmCallsOnSeq.length, 0, 'MUST NOT call rm --force on [A, A+B, A+B] status sequence')
+  } finally {
+    await fsp.rm(tmpRoot, { recursive: true, force: true })
+  }
+
+  // 2. Both `rev-parse --verify HEAD` calls exiting 128 (null === null) MUST fail closed before `rm`!
+  const rmOnNullHead: string[][] = []
+  const nullHeadRes = await archiveWorktree(
+    {
+      worktreeId: 'r1::/ws/unborn',
+      repoId: 'r1',
+      repoName: 'demo',
+      path: '/ws/unborn',
+      branch: 'feat/unborn',
+      displayName: 'unborn',
+      isMainWorktree: false,
+      isWorking: false,
+      backupPatch: false
+    },
+    {
+      storage: createMemoryStore(),
+      runner: {
+        async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+          rmOnNullHead.push([...args])
+          return {} as T
+        },
+        async runGit(_cwd, args): Promise<CommandResult> {
+          if (args[0] === 'rev-parse') {
+            return { stdout: '', stderr: 'fatal: Needed a single revision', exitCode: 128 }
+          }
+          if (args[0] === 'symbolic-ref') {
+            return { stdout: 'refs/heads/feat/unborn\n', stderr: '', exitCode: 0 }
+          }
+          return { stdout: '', stderr: '', exitCode: 0 }
+        }
+      }
+    }
+  )
+  assert.equal(nullHeadRes.ok, false)
+  assert.match(nullHeadRes.detail, /Failed to resolve full HEAD commit SHA/i)
+  assert.equal(rmOnNullHead.length, 0)
+
+  // 3. `git symbolic-ref -q HEAD` mismatch (branch drifted to `feat/other`) MUST fail closed before `rm`!
+  const rmOnSymMismatch: string[][] = []
+  const symMismatchRes = await archiveWorktree(
+    {
+      worktreeId: 'r1::/ws/drifted',
+      repoId: 'r1',
+      repoName: 'demo',
+      path: '/ws/drifted',
+      branch: 'feat/old',
+      displayName: 'drifted',
+      isMainWorktree: false,
+      isWorking: false,
+      backupPatch: false
+    },
+    {
+      storage: createMemoryStore(),
+      runner: {
+        async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+          rmOnSymMismatch.push([...args])
+          return {} as T
+        },
+        async runGit(_cwd, args): Promise<CommandResult> {
+          if (args[0] === 'rev-parse') {
+            return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+          }
+          if (args[0] === 'symbolic-ref') {
+            return { stdout: 'refs/heads/feat/new\n', stderr: '', exitCode: 0 }
+          }
+          return { stdout: '', stderr: '', exitCode: 0 }
+        }
+      }
+    }
+  )
+  assert.equal(symMismatchRes.ok, false)
+  assert.match(symMismatchRes.detail, /branch HEAD ref mismatch/i)
+  assert.equal(rmOnSymMismatch.length, 0)
 })

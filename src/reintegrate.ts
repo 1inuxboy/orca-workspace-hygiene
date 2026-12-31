@@ -932,18 +932,35 @@ export async function previewReintegrate(
     childCommonRes,
     parentCommonRes,
     childHeadRes,
-    parentHeadRes
+    parentHeadRes,
+    childInProgressOps,
+    parentInProgressOps
   ] = await Promise.all([
     runner.runGit(child.path, ['status', '--porcelain'], 10_000),
     runner.runGit(parentPath, ['status', '--porcelain'], 10_000),
     resolveCanonicalGitCommonDir(child.path, runner, child.wslDistro),
     resolveCanonicalGitCommonDir(parentPath, runner, parentRef?.wslDistro),
     runner.runGit(child.path, ['rev-parse', 'HEAD'], 8_000),
-    runner.runGit(parentPath, ['rev-parse', 'HEAD'], 8_000)
+    runner.runGit(parentPath, ['rev-parse', 'HEAD'], 8_000),
+    detectPreExistingInProgressGitOps(child.path, child.wslDistro, runner),
+    detectPreExistingInProgressGitOps(parentPath, parentRef?.wslDistro, runner)
   ])
 
   const childHeadSha = childHeadRes.exitCode === 0 ? parseHeadSha(childHeadRes.stdout) : null
   const parentHeadSha = parentHeadRes.exitCode === 0 ? parseHeadSha(parentHeadRes.stdout) : null
+
+  if (childInProgressOps.ops.length > 0) {
+    addBlock(
+      'git_error',
+      `Child worktree already has an in-progress Git operation (${childInProgressOps.ops.join(', ')}); finish or abort it before reintegrating.`
+    )
+  }
+  if (parentInProgressOps.ops.length > 0) {
+    addBlock(
+      'git_error',
+      `Parent worktree already has an in-progress Git operation (${parentInProgressOps.ops.join(', ')}); finish or abort it before reintegrating.`
+    )
+  }
 
   if (!childHeadSha) {
     addBlock(
@@ -1378,27 +1395,46 @@ export async function executeReintegrate(
     )
   }
 
-  // Pre-mutation guard #2: refuse to start merge/squash if parent already has an in-progress
-  // Git operation (MERGE_HEAD, SQUASH_MSG, CHERRY_PICK_HEAD, or REBASE_HEAD) OR if `.git` metadata is unreadable.
-  const preExisting = await detectPreExistingInProgressGitOps(
-    parentPath,
-    effectiveParent.wslDistro,
-    runner
-  )
-  if (preExisting.ops.length > 0) {
+  // Pre-mutation guard #2: refuse to start merge/squash if EITHER child or parent already has an
+  // in-progress Git operation (MERGE_HEAD, SQUASH_MSG, CHERRY_PICK_HEAD, or REBASE_HEAD) OR if `.git` metadata is unreadable.
+  const [preExistingChild, preExistingParent] = await Promise.all([
+    detectPreExistingInProgressGitOps(effectiveChild.path, effectiveChild.wslDistro, runner),
+    detectPreExistingInProgressGitOps(parentPath, effectiveParent.wslDistro, runner)
+  ])
+  if (preExistingChild.ops.length > 0) {
     return fail(
       'git_error',
-      `Parent worktree already has an in-progress Git operation (${preExisting.ops.join(', ')}); refusing to merge or modify existing Git state.`,
+      `Child worktree already has an in-progress Git operation (${preExistingChild.ops.join(', ')}); refusing to merge or modify existing Git state.`,
       {
         childBranch: resolvedChildBranch,
         parentBranch: resolvedParentBranch
       }
     )
   }
-  if (preExisting.unreadableReason) {
+  if (preExistingParent.ops.length > 0) {
     return fail(
       'git_error',
-      `Unable to verify parent .git state before merge (${preExisting.unreadableReason}); refusing to mutate parent worktree.`,
+      `Parent worktree already has an in-progress Git operation (${preExistingParent.ops.join(', ')}); refusing to merge or modify existing Git state.`,
+      {
+        childBranch: resolvedChildBranch,
+        parentBranch: resolvedParentBranch
+      }
+    )
+  }
+  if (preExistingParent.unreadableReason) {
+    return fail(
+      'git_error',
+      `Unable to verify parent .git state before merge (${preExistingParent.unreadableReason}); refusing to mutate parent worktree.`,
+      {
+        childBranch: resolvedChildBranch,
+        parentBranch: resolvedParentBranch
+      }
+    )
+  }
+  if (preExistingChild.unreadableReason) {
+    return fail(
+      'git_error',
+      `Unable to verify child .git state before merge (${preExistingChild.unreadableReason}); refusing to mutate parent worktree.`,
       {
         childBranch: resolvedChildBranch,
         parentBranch: resolvedParentBranch

@@ -604,38 +604,57 @@ function resolveHostFsPath(worktreePath: string, wslDistro?: string | null): str
   return worktreePath
 }
 
-/**
- * Computes a deterministic TOCTOU fingerprint of a worktree's state:
- * - Always captures `git -c core.quotepath=false status --porcelain -uall`.
- * - For dirty worktrees (or when `requireOnDisk` is true), requires host filesystem readability
- *   and hashes the exact raw bytes of every dirty/untracked file — failing closed on ANY disk or
- *   file read error (zero status-text-only production fallback).
- */
-export async function computeWorktreeContentFingerprint(
-  input: { worktreePath: string; wslDistro?: string | null; requireOnDisk?: boolean },
+const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i
+
+function parseFullCommitSha(stdout: string): string | null {
+  const firstLine = stdout.trim().split(/\r?\n/)[0]?.trim() ?? ''
+  return FULL_COMMIT_SHA_RE.test(firstLine) ? firstLine : null
+}
+
+async function verifyLiveGitHeadAndBranch(
+  worktreePath: string,
+  expectedBranch: string,
+  gitOpts: { wslDistro?: string } | undefined,
   runner: Pick<CommandRunner, 'runGit'>
-): Promise<
-  | { ok: true; fingerprint: string; porcelainStdout: string }
-  | { ok: false; detail: string }
-> {
-  const gitOpts = input.wslDistro ? { wslDistro: input.wslDistro } : undefined
-  const statusRes = await runner.runGit(
-    input.worktreePath,
-    ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'],
-    8_000,
-    gitOpts
-  )
-  if (statusRes.exitCode !== 0) {
-    const errDetail = statusRes.stderr.trim() || statusRes.stdout.trim() || `exit ${statusRes.exitCode}`
-    return { ok: false, detail: errDetail }
+): Promise<{ ok: true; headSha: string } | { ok: false; detail: string }> {
+  const [headRes, symRes] = await Promise.all([
+    runner.runGit(worktreePath, ['rev-parse', '--verify', 'HEAD'], 8_000, gitOpts),
+    runner.runGit(worktreePath, ['symbolic-ref', '-q', 'HEAD'], 8_000, gitOpts)
+  ])
+  const headSha = headRes.exitCode === 0 ? parseFullCommitSha(headRes.stdout) : null
+  if (!headSha) {
+    const errDetail = headRes.stderr.trim() || headRes.stdout.trim() || `exit ${headRes.exitCode}`
+    return {
+      ok: false,
+      detail: `Failed to resolve full HEAD commit SHA (${errDetail}); refusing to remove worktree without verified commit identity.`
+    }
   }
-  const porcelainStdout = statusRes.stdout
-  const porcelain = parsePorcelainStatus(porcelainStdout)
-  const hostWorktreePath = resolveHostFsPath(input.worktreePath, input.wslDistro)
+  const liveSym = symRes.exitCode === 0 ? symRes.stdout.trim().split(/\r?\n/)[0]?.trim() ?? '' : ''
+  const expectedSym = `refs/heads/${expectedBranch}`
+  if (liveSym !== expectedSym) {
+    return {
+      ok: false,
+      detail: `Worktree branch HEAD ref mismatch (expected '${expectedSym}', got '${liveSym || 'detached/unknown'}'); refusing to archive under mismatched branch.`
+    }
+  }
+  return { ok: true, headSha }
+}
+
+/**
+ * Computes a deterministic TOCTOU fingerprint of a worktree's state from an already-fetched
+ * `status --porcelain -uall` output (so pre-build patch generation and baseline fingerprinting
+ * share the exact same porcelain snapshot with zero gap).
+ */
+async function hashWorktreeStateFromPorcelain(
+  hostWorktreePath: string,
+  porcelainStdout: string,
+  porcelain: ParsedPorcelainStatus,
+  requireOnDisk: boolean
+): Promise<{ ok: true; fingerprint: string } | { ok: false; detail: string }> {
+  if (porcelain.dirtyCount === 0 && !requireOnDisk) {
+    return { ok: true, fingerprint: porcelainStdout }
+  }
   const onDisk = await directoryExistsOnDisk(hostWorktreePath)
-  if (porcelain.dirtyCount === 0 && !input.requireOnDisk) {
-    return { ok: true, fingerprint: porcelainStdout, porcelainStdout }
-  }
   if (!onDisk) {
     return {
       ok: false,
@@ -676,7 +695,47 @@ export async function computeWorktreeContentFingerprint(
       }
     }
   }
-  return { ok: true, fingerprint: hash.digest('hex'), porcelainStdout }
+  return { ok: true, fingerprint: hash.digest('hex') }
+}
+
+/**
+ * Computes a deterministic TOCTOU fingerprint of a worktree's state:
+ * - Always captures `git -c core.quotepath=false status --porcelain -uall`.
+ * - For dirty worktrees (or when `requireOnDisk` is true), requires host filesystem readability
+ *   and hashes the exact raw bytes of every dirty/untracked file — failing closed on ANY disk or
+ *   file read error (zero status-text-only production fallback).
+ */
+export async function computeWorktreeContentFingerprint(
+  input: { worktreePath: string; wslDistro?: string | null; requireOnDisk?: boolean },
+  runner: Pick<CommandRunner, 'runGit'>
+): Promise<
+  | { ok: true; fingerprint: string; porcelainStdout: string }
+  | { ok: false; detail: string }
+> {
+  const gitOpts = input.wslDistro ? { wslDistro: input.wslDistro } : undefined
+  const statusRes = await runner.runGit(
+    input.worktreePath,
+    ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'],
+    8_000,
+    gitOpts
+  )
+  if (statusRes.exitCode !== 0) {
+    const errDetail = statusRes.stderr.trim() || statusRes.stdout.trim() || `exit ${statusRes.exitCode}`
+    return { ok: false, detail: errDetail }
+  }
+  const porcelainStdout = statusRes.stdout
+  const porcelain = parsePorcelainStatus(porcelainStdout)
+  const hostWorktreePath = resolveHostFsPath(input.worktreePath, input.wslDistro)
+  const hashed = await hashWorktreeStateFromPorcelain(
+    hostWorktreePath,
+    porcelainStdout,
+    porcelain,
+    Boolean(input.requireOnDisk)
+  )
+  if (!hashed.ok) {
+    return hashed
+  }
+  return { ok: true, fingerprint: hashed.fingerprint, porcelainStdout }
 }
 
 async function buildArchivePatchContent(
@@ -859,6 +918,16 @@ export async function exportLosslessDirtyPatch(
     }
   }
 
+  // Capture SINGLE pre-build canonical fingerprint strictly from this initial porcelain snapshot
+  // BEFORE building the patch (and verify post-build fingerprint matches it verbatim after replay!).
+  const hostWorktreePath = resolveHostFsPath(input.worktreePath, input.wslDistro)
+  const preBuildFpRes = await hashWorktreeStateFromPorcelain(
+    hostWorktreePath,
+    statusRes.stdout,
+    porcelain,
+    true
+  )
+
   const patchBuild = await buildArchivePatchContent(input.worktreePath, porcelain, deps.runner, {
     wslDistro: input.wslDistro,
     reportedDirty: input.reportedDirty
@@ -915,14 +984,8 @@ export async function exportLosslessDirtyPatch(
     }
   }
 
-  // Strictly verify host filesystem readability and capture exact file-byte fingerprint BEFORE writing/replaying.
-  // ZERO production fallback: if disk read or isolated replay cannot run, fail closed and refuse `--force`.
-  const hostWorktreePath = resolveHostFsPath(input.worktreePath, input.wslDistro)
-  const fpRes = await computeWorktreeContentFingerprint(
-    { worktreePath: input.worktreePath, wslDistro: input.wslDistro, requireOnDisk: true },
-    deps.runner
-  )
-  if (!fpRes.ok) {
+  // Fail closed if pre-build on-disk fingerprint failed (ZERO production fallback).
+  if (!preBuildFpRes.ok) {
     return {
       ok: false,
       hasDirty: true,
@@ -930,10 +993,10 @@ export async function exportLosslessDirtyPatch(
       patchPath: null,
       patchContent: '',
       statusFingerprint: '',
-      detail: `Failed to verify dirty worktree files on disk (${fpRes.detail}); operation aborted so uncommitted work stays intact.`
+      detail: `Failed to verify dirty worktree files on disk (${preBuildFpRes.detail}); operation aborted so uncommitted work stays intact.`
     }
   }
-  const statusFingerprint = fpRes.fingerprint
+  const preBuildFingerprint = preBuildFpRes.fingerprint
 
   const nowMs = input.nowMs ?? Date.now()
   const backupRoot = input.backupRoot?.trim() || resolveDefaultBackupRoot()
@@ -956,7 +1019,7 @@ export async function exportLosslessDirtyPatch(
       dirtyCount: porcelain.dirtyCount,
       patchPath: null,
       patchContent: '',
-      statusFingerprint,
+      statusFingerprint: preBuildFingerprint,
       detail: `Failed to save dirty patch backup (${errMsg}); operation aborted so uncommitted work stays intact.`
     }
   }
@@ -973,7 +1036,7 @@ export async function exportLosslessDirtyPatch(
       dirtyCount: porcelain.dirtyCount,
       patchPath: null,
       patchContent: '',
-      statusFingerprint,
+      statusFingerprint: preBuildFingerprint,
       detail: `Failed to read back written .patch backup (${targetPatchPath}) for replay verification; operation aborted so uncommitted work stays intact.`
     }
   }
@@ -995,8 +1058,29 @@ export async function exportLosslessDirtyPatch(
       dirtyCount: porcelain.dirtyCount,
       patchPath: null,
       patchContent: '',
-      statusFingerprint,
+      statusFingerprint: preBuildFingerprint,
       detail: `Backup patch replay verification failed (${replayCheck.detail}); operation aborted so uncommitted work stays intact.`
+    }
+  }
+
+  // Post-build & post-replay invariance check: assert NOTHING changed between pre-build baseline
+  // and post-replay completion (catches status sequences like ['A', 'A+B', 'A+B']!).
+  const postBuildFpRes = await computeWorktreeContentFingerprint(
+    { worktreePath: input.worktreePath, wslDistro: input.wslDistro, requireOnDisk: true },
+    deps.runner
+  )
+  if (!postBuildFpRes.ok || postBuildFpRes.fingerprint !== preBuildFingerprint) {
+    const reason = postBuildFpRes.ok
+      ? 'worktree changed while building/verifying patch backup'
+      : postBuildFpRes.detail
+    return {
+      ok: false,
+      hasDirty: true,
+      dirtyCount: porcelain.dirtyCount,
+      patchPath: null,
+      patchContent: '',
+      statusFingerprint: preBuildFingerprint,
+      detail: `Backup invariance verification failed (${reason}); operation aborted so uncommitted work stays intact.`
     }
   }
 
@@ -1006,7 +1090,7 @@ export async function exportLosslessDirtyPatch(
     dirtyCount: porcelain.dirtyCount,
     patchPath: targetPatchPath,
     patchContent: patchBuild.patchContent,
-    statusFingerprint,
+    statusFingerprint: preBuildFingerprint,
     detail: `Verified lossless patch backup saved to ${targetPatchPath}.`
   }
 }
@@ -1319,8 +1403,18 @@ export async function archiveWorktree(
       }
     }
 
-    const headRes = await deps.runner.runGit(wtPath, ['rev-parse', 'HEAD'], 8_000, gitOpts)
-    const headSha = headRes.exitCode === 0 ? parseOptionalString(headRes.stdout) : null
+    // Mandatory full commit SHA + symbolic-ref HEAD verification BEFORE backup/persist
+    // (never accept null === null or detached/mismatched branch).
+    const preHeadCheck = await verifyLiveGitHeadAndBranch(wtPath, branch, gitOpts, deps.runner)
+    if (!preHeadCheck.ok) {
+      return {
+        ok: false,
+        entry: null,
+        patchPath: null,
+        detail: preHeadCheck.detail
+      }
+    }
+    const headSha = preHeadCheck.headSha
 
     // If backupPatch === false, still verify live status (fail-closed) and refuse if dirty.
     let hasDirty = false
@@ -1469,16 +1563,28 @@ export async function archiveWorktree(
       }
     }
 
-    const postPendingHeadRes = await deps.runner.runGit(wtPath, ['rev-parse', 'HEAD'], 8_000, gitOpts)
-    const postPendingHeadSha =
-      postPendingHeadRes.exitCode === 0 ? parseOptionalString(postPendingHeadRes.stdout) : null
-    if (postPendingHeadSha !== headSha) {
+    const postPendingHeadCheck = await verifyLiveGitHeadAndBranch(
+      wtPath,
+      branch,
+      gitOpts,
+      deps.runner
+    )
+    if (!postPendingHeadCheck.ok) {
       await rollbackPendingBeforeRm()
       return {
         ok: false,
         entry: null,
         patchPath,
-        detail: `Worktree HEAD changed after backup (${headSha?.slice(0, 8) ?? 'unknown'} -> ${postPendingHeadSha?.slice(0, 8) ?? 'unknown'}); archive aborted before removal.`
+        detail: `${postPendingHeadCheck.detail} Archive aborted before removal.`
+      }
+    }
+    if (postPendingHeadCheck.headSha.toLowerCase() !== headSha.toLowerCase()) {
+      await rollbackPendingBeforeRm()
+      return {
+        ok: false,
+        entry: null,
+        patchPath,
+        detail: `Worktree HEAD changed after backup (${headSha.slice(0, 8)} -> ${postPendingHeadCheck.headSha.slice(0, 8)}); archive aborted before removal.`
       }
     }
 

@@ -25,7 +25,7 @@ Zero new plugin capabilities (`storage:own` and `settings:own` unchanged — zer
   - Added `src/wsl-git.ts` detecting WSL worktrees via Orca `wslDistro` metadata or Windows UNC paths (`\\wsl.localhost\<distro>\...`, `\\wsl$\<distro>\...`), validating distro names strictly, and routing Git reads through `wsl.exe -d <distro> -- git -C <linuxPath> ...` (`shell: false`).
 - **Cross-Repo Workspace Tags & Pin/Protect (`stablyai/orca#22803`)**:
   - Added `src/tags-store.ts` persisted in `storage:own` for custom per-worktree tags (filter chips, search matching, inline add/remove) and explicit **Pin / Protect** toggles.
-  - Pinned worktrees are automatically excluded from smart batch reclaim preselection, blocked at the Worker batch-delete guard, and display a clear 1-line Explain reason.
+  - Pinned worktrees are automatically excluded from smart batch reclaim preselection, blocked at the Worker guard for batch reclaim, single delete, and soft archive until unpinned, and display a clear 1-line Explain reason.
 - **Configurable Low-Disk Guard (`stablyai/orca#86003`)**:
   - Added `src/disk-guard.ts` with structured severity evaluation (`disabled | unknown | ok | warning | critical`) reusing existing `lowDiskWarningGB` (`0` disables) across the top warning banner, Storage tab, and non-blocking pre-restore / pre-reintegrate warnings with zero new hook permissions.
 - **Governance & Release Docs**:
