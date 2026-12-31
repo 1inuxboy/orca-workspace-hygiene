@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process'
 import { statSync } from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { sanitizeLocalOrcaEnv } from './domain.ts'
 import { getMessages, type SupportedLocale } from './i18n.ts'
 import { buildGitCommandSpec } from './wsl-git.ts'
 
@@ -17,7 +18,7 @@ export interface CommandRunner {
     cwd: string,
     args: readonly string[],
     timeoutMs?: number,
-    options?: { wslDistro?: string | null }
+    options?: { wslDistro?: string | null; stdin?: string }
   ): Promise<CommandResult>
   openFolder(targetPath: string): Promise<{ ok: boolean; detail: string }>
 }
@@ -143,10 +144,16 @@ export function resolveDefaultBackupRoot(homeDir: string = os.homedir()): string
 function execFileAsync(
   bin: string,
   args: readonly string[],
-  options: { cwd?: string; timeoutMs: number; maxBuffer?: number }
+  options: {
+    cwd?: string
+    timeoutMs: number
+    maxBuffer?: number
+    env?: Record<string, string | undefined>
+    stdin?: string
+  }
 ): Promise<CommandResult> {
   return new Promise((resolve, reject) => {
-    execFile(
+    const child = execFile(
       bin,
       args,
       {
@@ -154,6 +161,7 @@ function execFileAsync(
         timeout: options.timeoutMs,
         maxBuffer: options.maxBuffer ?? 8 * 1024 * 1024,
         encoding: 'utf8',
+        env: options.env,
         shell: false,
         windowsHide: true
       },
@@ -174,7 +182,26 @@ function execFileAsync(
         resolve({ stdout: stdout ?? '', stderr: stderr ?? '', exitCode: 0 })
       }
     )
+    if (child?.stdin) {
+      if (options.stdin !== undefined) {
+        child.stdin.end(options.stdin)
+      } else {
+        child.stdin.end()
+      }
+    }
   })
+}
+
+function isLocalOrcaCommand(args: readonly string[]): boolean {
+  const envIdx = args.indexOf('--environment')
+  if (envIdx >= 0) {
+    const val = (args[envIdx + 1] ?? '').trim().toLowerCase()
+    return val === 'local'
+  }
+  if (args.includes('--pairing-code')) {
+    return false
+  }
+  return true
 }
 
 export class NodeCommandRunner implements CommandRunner {
@@ -188,7 +215,8 @@ export class NodeCommandRunner implements CommandRunner {
 
   async runOrcaJson<T>(args: readonly string[], timeoutMs = 15_000): Promise<T> {
     const m = getMessages(this.getLocale())
-    const res = await execFileAsync(this.orcaBin, args, { timeoutMs })
+    const env = isLocalOrcaCommand(args) ? sanitizeLocalOrcaEnv(process.env) : undefined
+    const res = await execFileAsync(this.orcaBin, args, { timeoutMs, env })
     const trimmed = res.stdout.trim()
     if (!trimmed) {
       throw new Error(m.cliEmptyOutput(args.join(' ')))
@@ -220,11 +248,15 @@ export class NodeCommandRunner implements CommandRunner {
     cwd: string,
     args: readonly string[],
     timeoutMs = 10_000,
-    options?: { wslDistro?: string | null }
+    options?: { wslDistro?: string | null; stdin?: string }
   ): Promise<CommandResult> {
     const spec = buildGitCommandSpec(cwd, args, { wslDistro: options?.wslDistro })
     try {
-      return await execFileAsync(spec.bin, spec.args, { cwd: spec.cwd, timeoutMs })
+      return await execFileAsync(spec.bin, spec.args, {
+        cwd: spec.cwd,
+        timeoutMs,
+        stdin: options?.stdin
+      })
     } catch (err) {
       const e = err as { stdout?: string; stderr?: string; exitCode?: number; message?: string }
       return {

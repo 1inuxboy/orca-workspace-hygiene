@@ -405,6 +405,9 @@ declare module 'orca' {
         squashMessage?: string
         cleanupChildAfterMerge?: boolean
         deleteChildBranch?: boolean
+        expectedParentId?: string | null
+        expectedChildHeadSha?: string | null
+        expectedParentHeadSha?: string | null
       }
       output: ReintegrateExecuteResult
     }

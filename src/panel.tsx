@@ -602,12 +602,16 @@ async function confirmExecuteReintegrate(worktreeId: string): Promise<void> {
     const squashMessage = read(reintegrateSquashMsg).trim()
     const cleanupChildAfterMerge = read(reintegrateCleanupAfter)
     const deleteChildBranch = cleanupChildAfterMerge && read(reintegrateDeleteBranchAfter)
+    const preview = read(reintegratePreview)
     const payload: {
       worktreeId: string
       mode: ReintegrateMode
       squashMessage?: string
       cleanupChildAfterMerge: boolean
       deleteChildBranch: boolean
+      expectedParentId?: string
+      expectedChildHeadSha?: string
+      expectedParentHeadSha?: string
     } = {
       worktreeId,
       mode,
@@ -616,6 +620,15 @@ async function confirmExecuteReintegrate(worktreeId: string): Promise<void> {
     }
     if (mode === 'squash' && squashMessage) {
       payload.squashMessage = squashMessage
+    }
+    if (preview?.parentWorktreeId) {
+      payload.expectedParentId = preview.parentWorktreeId
+    }
+    if (preview?.childHeadSha) {
+      payload.expectedChildHeadSha = preview.childHeadSha
+    }
+    if (preview?.parentHeadSha) {
+      payload.expectedParentHeadSha = preview.parentHeadSha
     }
     const res = await plugin.request('hygiene.executeReintegrate', payload)
     if (res.ok) {
@@ -1431,7 +1444,7 @@ function WorktreeCard(props: {
 
               {currentReintegratePreview.blockedReasons.map((reason, idx) => (
                 <Text key={`${reason.code}-${idx}`} size="xs" tone="warning">
-                  {reason.message}
+                  {m.reintegrateBlockedReason(reason.code, reason.message)}
                 </Text>
               ))}
 

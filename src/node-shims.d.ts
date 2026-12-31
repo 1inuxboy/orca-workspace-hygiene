@@ -27,7 +27,7 @@ declare module 'node:child_process' {
     args: readonly string[],
     options: ExecFileOptions,
     callback: ExecFileCallback
-  ): void
+  ): ChildProcess
 
   export type SpawnOptions = {
     shell?: boolean
@@ -39,6 +39,7 @@ declare module 'node:child_process' {
   }
 
   export interface ChildProcess {
+    stdin?: { end(data?: string): void } | null
     unref(): void
     on(event: 'error', cb: (err: Error) => void): this
     on(event: 'close', cb: (code: number | null, signal: string | null) => void): this
@@ -92,7 +93,12 @@ declare module 'node:fs/promises' {
   export function lstat(path: string): Promise<FileStats>
   export function statfs(path: string): Promise<StatFsResult>
   export function readFile(path: string, encoding: 'utf8'): Promise<string>
-  export function writeFile(path: string, data: string, encoding?: 'utf8'): Promise<void>
+  export function readFile(path: string): Promise<NodeBuffer>
+  export function writeFile(
+    path: string,
+    data: string | Uint8Array,
+    encoding?: 'utf8'
+  ): Promise<void>
   export function mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>
   export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
   export function mkdtemp(prefix: string): Promise<string>
@@ -138,6 +144,7 @@ declare var process: {
 
 interface NodeBuffer extends Uint8Array {
   toString(encoding?: 'utf8' | 'base64' | 'hex'): string
+  includes(value: number | string | Uint8Array, byteOffset?: number): boolean
 }
 
 declare var Buffer: {

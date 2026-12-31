@@ -177,7 +177,45 @@ export function normalizeEnvironment(env?: string | null): string {
 
 export function buildEnvironmentArgs(env?: string | null): string[] {
   const normalized = normalizeEnvironment(env)
-  return normalized === 'local' ? [] : ['--environment', normalized]
+  return ['--environment', normalized]
+}
+
+/**
+ * Strips remote-target env overrides (`ORCA_ENVIRONMENT`, `ORCA_PAIRING_CODE`) so local
+ * `orca` CLI commands never silently redirect to a remote paired host.
+ */
+export function sanitizeLocalOrcaEnv(
+  baseEnv: Record<string, string | undefined> = process.env
+): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {}
+  for (const [k, v] of Object.entries(baseEnv)) {
+    const upper = k.toUpperCase()
+    if (upper === 'ORCA_ENVIRONMENT' || upper === 'ORCA_PAIRING_CODE') {
+      continue
+    }
+    out[k] = v
+  }
+  return out
+}
+
+/**
+ * Verifies a worktree record returned by a local `orca` query actually belongs to `local`.
+ */
+export function assertLocalWorktreeHost(wt: {
+  id?: string
+  hostId?: string | null
+  identity?: { executionHostId?: string | null } | null
+}): void {
+  const candidates = [wt.hostId, wt.identity?.executionHostId]
+  for (const raw of candidates) {
+    if (typeof raw === 'string' && raw.trim() && raw.trim().toLowerCase() !== 'local') {
+      const err = new Error(
+        `Host identity mismatch: expected local worktree, got host "${raw.trim()}" for ${wt.id ?? 'unknown'}.`
+      ) as Error & { code?: string }
+      err.code = 'host_mismatch'
+      throw err
+    }
+  }
 }
 
 export function parseHostListEnvironments(

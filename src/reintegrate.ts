@@ -1,5 +1,13 @@
+import * as path from 'node:path'
 import type { CommandRunner } from './cli.ts'
-import { deriveRepoName, normalizeFsPath, parseGitPorcelain, stripRefsHeads } from './domain.ts'
+import {
+  type RawPsWorktree,
+  deriveRepoName,
+  evaluateOccupancy,
+  normalizeFsPath,
+  parseGitPorcelain,
+  stripRefsHeads
+} from './domain.ts'
 
 export type ReintegrateMode = 'ff-only' | 'merge' | 'squash'
 
@@ -13,6 +21,8 @@ export type ReintegrateBlockReasonCode =
   | 'parent_active'
   | 'parent_missing'
   | 'remote_unsupported'
+  | 'cross_repo'
+  | 'stale_preview'
   | 'merge_conflict'
   | 'not_ff_possible'
   | 'nothing_to_merge'
@@ -47,10 +57,12 @@ export type ReintegratePreview = {
   childId: string
   childPath: string
   childBranch: string
+  childHeadSha?: string | null
   parentWorktreeId: string | null
   parentPath: string | null
   parentBranch: string | null
   parentDisplayName: string | null
+  parentHeadSha?: string | null
   aheadCount: number
   behindCount: number
   childDirtyCount: number
@@ -72,6 +84,9 @@ export type ReintegrateExecuteInput = {
   squashMessage?: string
   cleanupChildAfterMerge?: boolean
   deleteChildBranch?: boolean
+  expectedParentId?: string | null
+  expectedChildHeadSha?: string | null
+  expectedParentHeadSha?: string | null
 }
 
 export type ReintegrateExecuteResult = {
@@ -578,6 +593,53 @@ export function parseMergeTreeConflicts(
   }
 }
 
+function parseHeadSha(stdout: string): string | null {
+  const raw = stdout.trim().split(/\r?\n/)[0]?.trim() ?? ''
+  return /^[0-9a-f]{7,64}$/i.test(raw) ? raw : null
+}
+
+function normalizeCommonDir(rawOut: string, worktreePath: string): string {
+  const firstLine = rawOut.trim().split(/\r?\n/)[0]?.trim() ?? ''
+  if (!firstLine) return ''
+  // Resolve relative git-common-dir (Git < 2.31 fallback) cleanly for both POSIX and Windows paths.
+  const isPosixAbs = firstLine.startsWith('/')
+  const isWinAbs = /^[a-zA-Z]:[\\/]/.test(firstLine) || firstLine.startsWith('\\\\')
+  if (isPosixAbs || isWinAbs) {
+    return normalizeFsPath(firstLine)
+  }
+  const usePosix = worktreePath.startsWith('/') && !worktreePath.startsWith('//')
+  const resolved = usePosix
+    ? path.posix.resolve(worktreePath, firstLine)
+    : path.resolve(worktreePath, firstLine)
+  return normalizeFsPath(resolved)
+}
+
+async function resolveCanonicalGitCommonDir(
+  worktreePath: string,
+  runner: Pick<CommandRunner, 'runGit'>
+): Promise<{ ok: true; commonDir: string } | { ok: false; error: string }> {
+  const absRes = await runner.runGit(
+    worktreePath,
+    ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+    8_000
+  )
+  if (absRes.exitCode === 0 && absRes.stdout.trim()) {
+    return { ok: true, commonDir: normalizeCommonDir(absRes.stdout, worktreePath) }
+  }
+  // Fallback for Git < 2.31 where --path-format=absolute is unsupported.
+  const relRes = await runner.runGit(worktreePath, ['rev-parse', '--git-common-dir'], 8_000)
+  if (relRes.exitCode === 0 && relRes.stdout.trim()) {
+    return { ok: true, commonDir: normalizeCommonDir(relRes.stdout, worktreePath) }
+  }
+  return {
+    ok: false,
+    error: formatErrorSnippet(
+      relRes.stderr || absRes.stderr,
+      relRes.stdout || absRes.stdout
+    )
+  }
+}
+
 export async function previewReintegrate(
   child: ReintegrateWorktreeRef,
   allWorktrees: readonly ReintegrateWorktreeRef[],
@@ -601,10 +663,12 @@ export async function previewReintegrate(
     childId: child.id,
     childPath: child.path,
     childBranch,
+    childHeadSha: null,
     parentWorktreeId: resolution.parentWorktreeId,
     parentPath: resolution.parentPath,
     parentBranch: resolution.parentBranch,
     parentDisplayName: resolution.parentDisplayName,
+    parentHeadSha: null,
     aheadCount: 0,
     behindCount: 0,
     childDirtyCount: 0,
@@ -685,10 +749,24 @@ export async function previewReintegrate(
     )
   }
 
-  const [childStatusRes, parentStatusRes] = await Promise.all([
+  const [
+    childStatusRes,
+    parentStatusRes,
+    childCommonRes,
+    parentCommonRes,
+    childHeadRes,
+    parentHeadRes
+  ] = await Promise.all([
     runner.runGit(child.path, ['status', '--porcelain'], 10_000),
-    runner.runGit(parentPath, ['status', '--porcelain'], 10_000)
+    runner.runGit(parentPath, ['status', '--porcelain'], 10_000),
+    resolveCanonicalGitCommonDir(child.path, runner),
+    resolveCanonicalGitCommonDir(parentPath, runner),
+    runner.runGit(child.path, ['rev-parse', 'HEAD'], 8_000),
+    runner.runGit(parentPath, ['rev-parse', 'HEAD'], 8_000)
   ])
+
+  const childHeadSha = childHeadRes.exitCode === 0 ? parseHeadSha(childHeadRes.stdout) : null
+  const parentHeadSha = parentHeadRes.exitCode === 0 ? parseHeadSha(parentHeadRes.stdout) : null
 
   let childDirtyCount = 0
   let parentDirtyCount = 0
@@ -705,7 +783,7 @@ export async function previewReintegrate(
         `Failed to inspect parent worktree status: ${formatErrorSnippet(parentStatusRes.stderr, parentStatusRes.stdout)}`
       )
     }
-    return baseResult({ childDirtyCount, parentDirtyCount })
+    return baseResult({ childDirtyCount, parentDirtyCount, childHeadSha, parentHeadSha })
   }
 
   parentDirtyCount = parseGitPorcelain(parentStatusRes.stdout).dirtyCount
@@ -731,6 +809,20 @@ export async function previewReintegrate(
     }
   }
 
+  // Verify child and parent share the exact same canonical Git common-dir (blocks cross-repo explicit parentWorktreeId).
+  if (!childCommonRes.ok || !parentCommonRes.ok) {
+    const errMsg = !childCommonRes.ok ? childCommonRes.error : (!parentCommonRes.ok ? parentCommonRes.error : 'unknown')
+    addBlock('git_error', `Failed to verify shared Git repository (git-common-dir): ${errMsg}`)
+    return baseResult({ childDirtyCount, parentDirtyCount, childHeadSha, parentHeadSha })
+  }
+  if (childCommonRes.commonDir !== parentCommonRes.commonDir) {
+    addBlock(
+      'cross_repo',
+      'Child and parent worktrees belong to different Git repositories (git-common-dir mismatch); refusing cross-repo merge.'
+    )
+    return baseResult({ childDirtyCount, parentDirtyCount, childHeadSha, parentHeadSha })
+  }
+
   const revListRes = await runner.runGit(
     parentPath,
     ['rev-list', '--left-right', '--count', `${parentBranch}...${childBranch}`],
@@ -742,7 +834,7 @@ export async function previewReintegrate(
       'git_error',
       `Failed to compute ahead/behind counts: ${formatErrorSnippet(revListRes.stderr, revListRes.stdout)}`
     )
-    return baseResult({ childDirtyCount, parentDirtyCount })
+    return baseResult({ childDirtyCount, parentDirtyCount, childHeadSha, parentHeadSha })
   }
 
   const countMatch = revListRes.stdout.trim().match(/^(\d+)\s+(\d+)$/)
@@ -751,7 +843,7 @@ export async function previewReintegrate(
       'git_error',
       `Unexpected rev-list output: ${formatErrorSnippet(revListRes.stderr, revListRes.stdout)}`
     )
-    return baseResult({ childDirtyCount, parentDirtyCount })
+    return baseResult({ childDirtyCount, parentDirtyCount, childHeadSha, parentHeadSha })
   }
 
   const behindCount = Number.parseInt(countMatch[1], 10)
@@ -766,7 +858,9 @@ export async function previewReintegrate(
       aheadCount,
       behindCount,
       childDirtyCount,
-      parentDirtyCount
+      parentDirtyCount,
+      childHeadSha,
+      parentHeadSha
     })
   }
 
@@ -849,6 +943,8 @@ export async function previewReintegrate(
     behindCount,
     childDirtyCount,
     parentDirtyCount,
+    childHeadSha,
+    parentHeadSha,
     canFastForward,
     hasConflicts,
     conflictFiles,
@@ -942,6 +1038,17 @@ export async function executeReintegrate(
     return w
   })
 
+  if (
+    input.expectedParentId &&
+    input.expectedParentId.trim() &&
+    input.expectedParentId.trim() !== effectiveParent.id
+  ) {
+    return fail(
+      'stale_preview',
+      `Parent worktree changed since preview (expected '${input.expectedParentId}', got '${effectiveParent.id}'). Re-run preview before merging.`
+    )
+  }
+
   // Always re-verify against fresh read-only preview before any mutation.
   const preview = await previewReintegrate(effectiveChild, effectiveWorktrees, runner)
   const resolvedChildBranch = preview.childBranch
@@ -957,6 +1064,28 @@ export async function executeReintegrate(
         parentBranch: resolvedParentBranch,
         conflictFiles: preview.conflictFiles
       }
+    )
+  }
+
+  if (
+    input.expectedChildHeadSha &&
+    preview.childHeadSha !== input.expectedChildHeadSha
+  ) {
+    return fail(
+      'stale_preview',
+      `Child worktree HEAD changed since preview (expected ${input.expectedChildHeadSha.slice(0, 8)}, got ${preview.childHeadSha?.slice(0, 8) ?? 'unknown'}). Re-run preview before merging.`,
+      { childBranch: resolvedChildBranch, parentBranch: resolvedParentBranch }
+    )
+  }
+
+  if (
+    input.expectedParentHeadSha &&
+    preview.parentHeadSha !== input.expectedParentHeadSha
+  ) {
+    return fail(
+      'stale_preview',
+      `Parent worktree HEAD changed since preview (expected ${input.expectedParentHeadSha.slice(0, 8)}, got ${preview.parentHeadSha?.slice(0, 8) ?? 'unknown'}). Re-run preview before merging.`,
+      { childBranch: resolvedChildBranch, parentBranch: resolvedParentBranch }
     )
   }
 
@@ -996,16 +1125,35 @@ export async function executeReintegrate(
       30_000
     )
     if (mergeRes.exitCode !== 0) {
-      await runner.runGit(parentPath, ['merge', '--abort'], 15_000)
       const combined = `${mergeRes.stdout}\n${mergeRes.stderr}`
       const files = extractConflictPathsFromMessages(combined)
       const isConflict =
         files.length > 0 || /CONFLICT\s*\(|Automatic merge failed/i.test(combined)
+      const errSnippet = formatErrorSnippet(mergeRes.stderr, mergeRes.stdout)
+
+      // Only run `git merge --abort` if our merge actually left an in-progress MERGE_HEAD,
+      // and strictly verify rollback exit status before claiming recovery.
+      const mergeHeadCheck = await runner.runGit(
+        parentPath,
+        ['rev-parse', '-q', '--verify', 'MERGE_HEAD'],
+        8_000
+      )
+      let recoveryText = 'no in-progress MERGE_HEAD was left.'
+      if (mergeHeadCheck.exitCode === 0) {
+        const abortRes = await runner.runGit(parentPath, ['merge', '--abort'], 15_000)
+        if (abortRes.exitCode === 0) {
+          recoveryText = 'merge was cleanly aborted.'
+        } else {
+          const abortErr = formatErrorSnippet(abortRes.stderr, abortRes.stdout)
+          recoveryText = `ROLLBACK FAILED (git merge --abort failed: ${abortErr}). Inspect and run 'git merge --abort' manually in ${parentPath}.`
+        }
+      }
+
       return fail(
         isConflict ? 'merge_conflict' : 'git_error',
         isConflict
-          ? `Unexpected merge conflict occurred and was cleanly aborted: ${formatErrorSnippet(mergeRes.stderr, mergeRes.stdout)}`
-          : `Merge failed and was cleanly aborted: ${formatErrorSnippet(mergeRes.stderr, mergeRes.stdout)}`,
+          ? `Unexpected merge conflict occurred (${errSnippet}); ${recoveryText}`
+          : `Merge failed (${errSnippet}); ${recoveryText}`,
         {
           childBranch: resolvedChildBranch,
           parentBranch: resolvedParentBranch,
@@ -1015,10 +1163,28 @@ export async function executeReintegrate(
     }
   } else {
     // mode === 'squash'
+    const rollbackSquashIfDirty = async (): Promise<string> => {
+      const postStatus = await runner.runGit(parentPath, ['status', '--porcelain'], 8_000)
+      if (postStatus.exitCode !== 0) {
+        return `ROLLBACK STATUS UNKNOWN (git status failed: ${formatErrorSnippet(postStatus.stderr, postStatus.stdout)}). Inspect ${parentPath} and run 'git reset --merge' if needed.`
+      }
+      if (!postStatus.stdout.trim()) {
+        return 'parent worktree remained clean (no reset needed).'
+      }
+      const resetRes = await runner.runGit(parentPath, ['reset', '--merge'], 15_000)
+      if (resetRes.exitCode !== 0) {
+        return `ROLLBACK FAILED (git reset --merge failed: ${formatErrorSnippet(resetRes.stderr, resetRes.stdout)}). Inspect and run 'git reset --merge' manually in ${parentPath}.`
+      }
+      const verifyClean = await runner.runGit(parentPath, ['status', '--porcelain'], 8_000)
+      if (verifyClean.exitCode !== 0 || verifyClean.stdout.trim()) {
+        return `ROLLBACK INCOMPLETE (parent worktree is still dirty after reset). Inspect ${parentPath} manually.`
+      }
+      return 'parent worktree was cleanly restored.'
+    }
+
     const squashRes = await runner.runGit(parentPath, ['merge', '--squash', resolvedChildBranch], 30_000)
     if (squashRes.exitCode !== 0) {
-      // `git merge --squash` does not create MERGE_HEAD; `git reset --merge` cleanly restores working tree & index.
-      await runner.runGit(parentPath, ['reset', '--merge'], 15_000)
+      const recoveryText = await rollbackSquashIfDirty()
       const combined = `${squashRes.stdout}\n${squashRes.stderr}`
       const files = extractConflictPathsFromMessages(combined)
       const isConflict =
@@ -1026,8 +1192,8 @@ export async function executeReintegrate(
       return fail(
         isConflict ? 'merge_conflict' : 'git_error',
         isConflict
-          ? `Unexpected squash conflict occurred and parent worktree was cleanly restored: ${formatErrorSnippet(squashRes.stderr, squashRes.stdout)}`
-          : `Squash merge failed and parent worktree was cleanly restored: ${formatErrorSnippet(squashRes.stderr, squashRes.stdout)}`,
+          ? `Unexpected squash conflict occurred (${formatErrorSnippet(squashRes.stderr, squashRes.stdout)}); ${recoveryText}`
+          : `Squash merge failed (${formatErrorSnippet(squashRes.stderr, squashRes.stdout)}); ${recoveryText}`,
         {
           childBranch: resolvedChildBranch,
           parentBranch: resolvedParentBranch,
@@ -1041,10 +1207,10 @@ export async function executeReintegrate(
       `Squash merge '${resolvedChildBranch}' into '${resolvedParentBranch}'`
     const commitRes = await runner.runGit(parentPath, ['commit', '-m', commitMessage], 30_000)
     if (commitRes.exitCode !== 0) {
-      await runner.runGit(parentPath, ['reset', '--merge'], 15_000)
+      const recoveryText = await rollbackSquashIfDirty()
       return fail(
         'git_error',
-        `Squash commit failed and parent worktree was cleanly restored: ${formatErrorSnippet(commitRes.stderr, commitRes.stdout)}`,
+        `Squash commit failed (${formatErrorSnippet(commitRes.stderr, commitRes.stdout)}); ${recoveryText}`,
         {
           childBranch: resolvedChildBranch,
           parentBranch: resolvedParentBranch
@@ -1054,31 +1220,69 @@ export async function executeReintegrate(
   }
 
   const headRes = await runner.runGit(parentPath, ['rev-parse', 'HEAD'], 10_000)
-  const rawSha = headRes.exitCode === 0 ? headRes.stdout.trim() : ''
-  const mergedCommitSha = /^[0-9a-f]{7,64}$/i.test(rawSha) ? rawSha : null
+  const mergedCommitSha = headRes.exitCode === 0 ? parseHeadSha(headRes.stdout) : null
 
   let childCleanedUp = false
   let branchDeleted: boolean | null = null
   let cleanupNote = ''
 
   if (input.cleanupChildAfterMerge === true && !effectiveChild.isMainWorktree) {
-    const rmArgs = ['worktree', 'rm', '--worktree', `id:${effectiveChild.id}`]
-    if (input.deleteChildBranch) {
-      rmArgs.push('--delete-branch')
-    }
-    rmArgs.push('--json')
-
+    // Re-verify live child occupancy AND clean working tree immediately before calling `orca worktree rm`.
+    let cleanupBlockedReason: string | null = null
     try {
-      const rmRes = await runner.runOrcaJson<{ branchDeleted?: boolean | null }>(rmArgs, 20_000)
-      childCleanedUp = true
-      branchDeleted = typeof rmRes?.branchDeleted === 'boolean' ? rmRes.branchDeleted : null
-      cleanupNote =
-        branchDeleted === true
-          ? ' Child worktree removed and branch deleted.'
-          : ' Child worktree removed.'
+      const [livePsRes, liveChildStatus] = await Promise.all([
+        runner.runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
+          ['worktree', 'ps', '--since', '30d', '--json', '--environment', 'local'],
+          10_000
+        ),
+        runner.runGit(effectiveChild.path, ['status', '--porcelain'], 8_000)
+      ])
+      const childPs = (livePsRes?.worktrees ?? []).find(
+        (p) =>
+          p.worktreeId === effectiveChild.id ||
+          (p.path ? normalizeFsPath(p.path) === normalizeFsPath(effectiveChild.path) : false)
+      )
+      const liveOccupancy = evaluateOccupancy(childPs, 0, 'en')
+      if (liveOccupancy.isWorking) {
+        cleanupBlockedReason = 'child worktree became active during merge'
+      } else if (liveChildStatus.exitCode !== 0) {
+        cleanupBlockedReason = `could not verify child git status (${formatErrorSnippet(liveChildStatus.stderr, liveChildStatus.stdout)})`
+      } else if (parseGitPorcelain(liveChildStatus.stdout).dirtyCount > 0) {
+        cleanupBlockedReason = 'child worktree has uncommitted changes'
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      cleanupNote = ` Child worktree cleanup failed (retry manually): ${msg}`
+      cleanupBlockedReason = `could not verify live session occupancy (${msg})`
+    }
+
+    if (cleanupBlockedReason) {
+      cleanupNote = ` Child worktree cleanup refused safely (${cleanupBlockedReason}).`
+    } else {
+      const rmArgs = [
+        'worktree',
+        'rm',
+        '--worktree',
+        `id:${effectiveChild.id}`,
+        '--environment',
+        'local'
+      ]
+      if (input.deleteChildBranch) {
+        rmArgs.push('--delete-branch')
+      }
+      rmArgs.push('--json')
+
+      try {
+        const rmRes = await runner.runOrcaJson<{ branchDeleted?: boolean | null }>(rmArgs, 20_000)
+        childCleanedUp = true
+        branchDeleted = typeof rmRes?.branchDeleted === 'boolean' ? rmRes.branchDeleted : null
+        cleanupNote =
+          branchDeleted === true
+            ? ' Child worktree removed and branch deleted.'
+            : ' Child worktree removed.'
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        cleanupNote = ` Child worktree cleanup failed (retry manually): ${msg}`
+      }
     }
   }
 

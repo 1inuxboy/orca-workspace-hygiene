@@ -315,7 +315,9 @@ export interface Messages {
   orcaDbAgeToday: string
 
   // v0.4: Explain extensions, Tags/Pin, Squash-Merged, WSL, Remote Cleanup, Reintegrate, Soft Archive, Low-Disk Guard
+  guardOccupancyUnknown: string
   batchPinnedBlocked: string
+  reintegrateBlockedReason: (code: string, fallbackDetail?: string) => string
   explainPinned: string
   explainSquashMerged: (baseRef: string, idleDays: number) => string
   explainRemoteCandidate: (reason: string) => string
@@ -697,7 +699,42 @@ const EN_MESSAGES: Messages = {
   orcaDbAgeToday: 'Updated today',
 
   // v0.4
+  guardOccupancyUnknown: 'Live session occupancy unavailable — destructive actions blocked',
   batchPinnedBlocked: 'Pinned / protected by user — excluded from batch reclaim',
+  reintegrateBlockedReason: (code, fallbackDetail) => {
+    switch (code) {
+      case 'no_parent':
+        return 'No parent worktree could be resolved for this worktree.'
+      case 'same_branch':
+        return 'Child and parent worktrees are on the same branch.'
+      case 'detached_head':
+        return 'Child or parent worktree is in detached HEAD state.'
+      case 'child_dirty':
+        return 'Child worktree has uncommitted changes. Commit or stash them before merging.'
+      case 'parent_dirty':
+        return 'Parent worktree has uncommitted changes. Commit or stash them before merging.'
+      case 'child_active':
+        return 'Child worktree has an active session running.'
+      case 'parent_active':
+        return 'Parent worktree has an active session running.'
+      case 'parent_missing':
+        return 'Parent worktree path is missing or no longer registered.'
+      case 'remote_unsupported':
+        return 'Local Git reintegration is unavailable for remote Orca environments.'
+      case 'cross_repo':
+        return 'Child and parent belong to different Git repositories; cross-repo merge refused.'
+      case 'stale_preview':
+        return 'Worktree state changed since preview; re-run preview before merging.'
+      case 'merge_conflict':
+        return 'Merge dry-run detected conflicts. Resolve manually in Git before merging.'
+      case 'not_ff_possible':
+        return 'Fast-forward is not possible; choose Merge or Squash mode.'
+      case 'nothing_to_merge':
+        return 'Child branch has no commits ahead of parent branch.'
+      default:
+        return fallbackDetail || 'Git reintegration pre-check failed.'
+    }
+  },
   explainPinned: 'Pinned / protected — excluded from batch reclaim preselection',
   explainSquashMerged: (baseRef, idleDays) =>
     `squash-merged (local patch match) into ${baseRef} · idle ${idleDays}d`,
@@ -1088,7 +1125,44 @@ const ZH_MESSAGES: Messages = {
   orcaDbAgeToday: '今日更新',
 
   // v0.4
+  guardOccupancyUnknown: '无法获取实时会话占用状态 — 已安全拦截破坏性操作',
   batchPinnedBlocked: '已被用户置顶保护 — 已排除在批量回收之外',
+  reintegrateBlockedReason: (code, fallbackDetail) => {
+    switch (code) {
+      case 'no_parent':
+        return '未能解析出该工作区对应的父工作区。'
+      case 'same_branch':
+        return '子工作区与父工作区位于同一分支，无需合入。'
+      case 'detached_head':
+        return '子工作区或父工作区处于游离 HEAD 状态，请先切换到命名分支。'
+      case 'child_dirty':
+        return '子工作区存在未提交改动，请先提交或暂存后再合入。'
+      case 'parent_dirty':
+        return '父工作区存在未提交改动，请先提交或暂存后再合入。'
+      case 'child_active':
+        return '子工作区存在运行中的活跃会话，请等待结束后再合入。'
+      case 'parent_active':
+        return '父工作区存在运行中的活跃会话，请等待结束后再合入。'
+      case 'parent_missing':
+        return '父工作区目录缺失或已从 Orca 移除。'
+      case 'remote_unsupported':
+        return '远端 Orca 环境不支持本机 Git 直接合入。'
+      case 'cross_repo':
+        return '子工作区与父工作区不属于同一 Git 仓库（common-dir 不一致），已拦截跨仓合入。'
+      case 'stale_preview':
+        return '工作区状态自上次预检后已发生变化，请重新预检后再合入。'
+      case 'merge_conflict':
+        return '无副作用预检检测到合并冲突，请在 Git 终端或编辑器中手动解决。'
+      case 'not_ff_possible':
+        return '当前无法快进合并（ff-only），请改选合并提交或压缩合并模式。'
+      case 'nothing_to_merge':
+        return '子分支没有领先父分支的新提交。'
+      default:
+        return fallbackDetail
+          ? `Git 合入预检失败：${fallbackDetail}`
+          : 'Git 合入预检失败，请检查仓库状态后重试。'
+    }
+  },
   explainPinned: '已置顶保护 — 自动排除在批量回收预选之外',
   explainSquashMerged: (baseRef, idleDays) =>
     `本地补丁已 squash 合并至 ${baseRef}（零联网判定）· 闲置 ${idleDays} 天`,

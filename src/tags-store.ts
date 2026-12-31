@@ -79,10 +79,29 @@ export function sanitizeTagsState(raw: unknown): WorktreeTagsState {
   return out
 }
 
+/**
+ * Strict fail-closed loader used by destructive paths (batch/single delete & mutations).
+ * Throws on storage read failure or corrupt non-null/non-object payloads so callers never
+ * assume an unpinned state or overwrite existing tags/pins.
+ */
+export async function loadTagsStateStrict(storage: SimpleKeyValueStore): Promise<WorktreeTagsState> {
+  const raw = await storage.get(STORAGE_KEY_TAGS_PINS)
+  if (raw === null || raw === undefined) {
+    return {}
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    const err = new Error(
+      'Corrupt tags/pins store payload; refusing to assume unpinned state.'
+    ) as Error & { code?: string }
+    err.code = 'corrupt_storage'
+    throw err
+  }
+  return sanitizeTagsState(raw)
+}
+
 export async function loadTagsState(storage: SimpleKeyValueStore): Promise<WorktreeTagsState> {
   try {
-    const raw = await storage.get(STORAGE_KEY_TAGS_PINS)
-    return sanitizeTagsState(raw)
+    return await loadTagsStateStrict(storage)
   } catch {
     return {}
   }

@@ -11,6 +11,7 @@ import {
 } from './disk-cache.ts'
 import {
   assertAppDataCleanAllowed,
+  assertLocalWorktreeHost,
   assertWorktreeDeleteAllowed,
   buildEnvironmentArgs,
   classifyOrcaDatabase,
@@ -25,6 +26,7 @@ import {
   parseGitPorcelain,
   parseGitWorktreeListPorcelain,
   parseHostListEnvironments,
+  sanitizeLocalOrcaEnv,
   sortWorktrees,
   summarizeBatchSelection
 } from './domain.ts'
@@ -244,9 +246,21 @@ test('parseHostListEnvironments and buildEnvironmentArgs parse paired remote Orc
       { id: 'remote-mac', isRemote: true }
     ]
   )
-  assert.deepEqual(buildEnvironmentArgs('local'), [])
-  assert.deepEqual(buildEnvironmentArgs(''), [])
+  assert.deepEqual(buildEnvironmentArgs('local'), ['--environment', 'local'])
+  assert.deepEqual(buildEnvironmentArgs(''), ['--environment', 'local'])
   assert.deepEqual(buildEnvironmentArgs('remote-linux'), ['--environment', 'remote-linux'])
+  const sanitizedEnv = sanitizeLocalOrcaEnv({
+    PATH: '/usr/bin',
+    ORCA_ENVIRONMENT: 'remote-prod',
+    orca_pairing_code: 'orca://pair?secret'
+  })
+  assert.equal(sanitizedEnv.PATH, '/usr/bin')
+  assert.equal('ORCA_ENVIRONMENT' in sanitizedEnv, false)
+  assert.equal('orca_pairing_code' in sanitizedEnv, false)
+  assert.throws(
+    () => assertLocalWorktreeHost({ id: 'x', hostId: 'remote-box' }),
+    /Host identity mismatch/i
+  )
 })
 
 test('safety guardrails block main root, working worktree, and protected AppData dirs', () => {
@@ -2529,7 +2543,7 @@ test('v0.4 worker integration: tags/pin exclude batch reclaim, soft archive pres
         } as T
       }
       if (args[0] === 'worktree' && args[1] === 'list') {
-        if (args.includes('--environment')) {
+        if (args.includes('remote-box')) {
           return {
             worktrees: [
               {
@@ -2599,6 +2613,9 @@ test('v0.4 worker integration: tags/pin exclude batch reclaim, soft archive pres
       }
       if (args[0] === 'merge-base') {
         return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'rev-parse' && args.includes('--git-common-dir')) {
+        return { stdout: '/repos/acme/.git\n', stderr: '', exitCode: 0 }
       }
       if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
         return { stdout: '2222222222222222222222222222222222222222\n', stderr: '', exitCode: 0 }
@@ -2786,7 +2803,7 @@ test('v0.4 WSL routing: deleteWorktree patch backup and pruneGhostWorktrees forw
           }
           return { stdout: ' M src/index.ts\n', stderr: '', exitCode: 0 }
         }
-        if (args[0] === 'diff' && args[1] === 'HEAD') {
+        if (args[0] === 'diff' && args.includes('HEAD')) {
           return {
             stdout: 'diff --git a/src/index.ts b/src/index.ts\n--- a/src/index.ts\n+++ b/src/index.ts\n@@ -1 +1 @@\n-old\n+new\n',
             stderr: '',
@@ -2857,10 +2874,263 @@ test('v0.4 WSL routing: deleteWorktree patch backup and pruneGhostWorktrees forw
           path: '/home/dev/acme-dirty',
           backupPatchFirst: true
         }),
-      /Failed to inspect Git status before \.patch backup/i
+      /Failed to inspect Git working tree status/i
     )
     assert.equal(rmCalls.length, 0, 'failed backup must NEVER proceed to orca worktree rm --force')
   } finally {
     await fsp.rm(tmpBackup, { recursive: true, force: true })
+  }
+})
+
+test('P0 #2 & P1 #3/#6/#8 fail-closed guardrails: occupancy failure, tags-store failure, git status failure, and local host mismatch block destructive ops', async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-fail-closed-'))
+  try {
+    const rmCalls: string[][] = []
+    let failPs = true
+    let failGitStatus = false
+    let remoteHostLeak = false
+
+    const runner: CommandRunner = {
+      async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+        if (args[0] === 'host' && args[1] === 'list') return { hosts: [] } as T
+        if (args[0] === 'worktree' && args[1] === 'list') {
+          return {
+            worktrees: [
+              {
+                id: 'r1::/ws/demo/wt-1',
+                repoId: 'r1',
+                projectId: 'github.com/acme/demo',
+                hostId: remoteHostLeak ? 'remote-server' : 'local',
+                path: '/ws/demo/wt-1',
+                branch: 'refs/heads/feat/one',
+                isMainWorktree: false,
+                displayName: 'wt-1',
+                lastActivityAt: Date.now() - 5 * 86_400_000
+              }
+            ]
+          } as T
+        }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          if (failPs) throw new Error('orca ps daemon timeout')
+          return { worktrees: [] } as T
+        }
+        if (args[0] === 'worktree' && args[1] === 'rm') {
+          rmCalls.push([...args])
+          return { ok: true, branchDeleted: false } as T
+        }
+        throw new Error(`Unexpected orca args: ${args.join(' ')}`)
+      },
+      async runGit(_cwd, args): Promise<CommandResult> {
+        if (args.includes('status')) {
+          if (failGitStatus) return { stdout: '', stderr: 'fatal: index.lock', exitCode: 128 }
+          return { stdout: '## feat/one\n', stderr: '', exitCode: 0 }
+        }
+        return { stdout: '', stderr: '', exitCode: 0 }
+      },
+      async openFolder() {
+        return { ok: true, detail: 'ok' }
+      }
+    }
+
+    const okStorage = {
+      async get() {
+        return undefined
+      },
+      async set() {}
+    }
+
+    const svcPsFail = new HygieneService({
+      runner,
+      storage: okStorage,
+      backupRoot: tmpDir,
+      workspacesRoot: tmpDir,
+      appDataRoot: tmpDir
+    })
+
+    // 1. P1 #3: Failed `worktree ps` blocks delete, archive, batch delete, reintegrate, and disables canDelete on scanFast
+    const snapPsFail = await svcPsFail.scanFast({ skipBackgroundScan: true })
+    assert.equal(snapPsFail.worktrees[0].canDelete, false)
+    assert.equal(snapPsFail.worktrees[0].bucket, 'active')
+    await assert.rejects(() =>
+      svcPsFail.deleteWorktree({ worktreeId: 'r1::/ws/demo/wt-1', path: '/ws/demo/wt-1' })
+    )
+    const archPsFail = await svcPsFail.archiveWorktreeById({ worktreeId: 'r1::/ws/demo/wt-1' })
+    assert.equal(archPsFail.ok, false)
+    assert.match(archPsFail.detail, /occupancy/i)
+    const reintPsFail = await svcPsFail.executeReintegrateWorktree({
+      worktreeId: 'r1::/ws/demo/wt-1',
+      mode: 'ff-only'
+    })
+    assert.equal(reintPsFail.ok, false)
+    assert.match(reintPsFail.detail, /occupancy/i)
+    assert.equal(rmCalls.length, 0)
+
+    // 2. P1 #6: Failed git status never classifies as clean/reclaimable and blocks batch reclaim
+    failPs = false
+    failGitStatus = true
+    const snapGitFail = await svcPsFail.scanFast({ skipBackgroundScan: true })
+    assert.equal(snapGitFail.worktrees[0].dirtyCount, null)
+    assert.notEqual(snapGitFail.worktrees[0].bucket, 'reclaimable')
+    assert.equal(snapGitFail.worktrees[0].canDelete, false)
+    const batchGitFail = await svcPsFail.batchDeleteWorktrees({
+      environment: 'local',
+      targets: [{ worktreeId: 'r1::/ws/demo/wt-1', path: '/ws/demo/wt-1' }]
+    })
+    assert.equal(batchGitFail.succeeded, 0)
+    assert.equal(batchGitFail.failed, 1)
+    assert.equal(rmCalls.length, 0)
+
+    // 3. P1 #6: Throwing or corrupt tags-store fails closed on BOTH batchDeleteWorktrees AND deleteWorktree
+    failGitStatus = false
+    const corruptTagsStorage = {
+      async get(key: string) {
+        if (key === 'hygiene.tagsAndPins.v1') return 'corrupt-not-object'
+        return undefined
+      },
+      async set() {}
+    }
+    const svcCorruptTags = new HygieneService({
+      runner,
+      storage: corruptTagsStorage,
+      backupRoot: tmpDir,
+      workspacesRoot: tmpDir,
+      appDataRoot: tmpDir
+    })
+    await assert.rejects(
+      () =>
+        svcCorruptTags.deleteWorktree({
+          worktreeId: 'r1::/ws/demo/wt-1',
+          path: '/ws/demo/wt-1'
+        }),
+      /Corrupt tags\/pins store/i
+    )
+    await assert.rejects(
+      () =>
+        svcCorruptTags.batchDeleteWorktrees({
+          environment: 'local',
+          targets: [{ worktreeId: 'r1::/ws/demo/wt-1', path: '/ws/demo/wt-1' }]
+        }),
+      /Corrupt tags\/pins store/i
+    )
+    assert.equal(rmCalls.length, 0)
+
+    // 4. P1 #8: Remote hostId leaking into a local scan/delete fails closed with host_mismatch
+    remoteHostLeak = true
+    await assert.rejects(
+      () => svcPsFail.scanFast({ skipBackgroundScan: true }),
+      /Host identity mismatch/i
+    )
+    await assert.rejects(
+      () => svcPsFail.deleteWorktree({ worktreeId: 'r1::/ws/demo/wt-1', path: '/ws/demo/wt-1' }),
+      /Host identity mismatch/i
+    )
+    assert.equal(rmCalls.length, 0)
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('P0 #2 HygieneService.deleteWorktree uses shared lossless backup: refuses oversized/binary untracked dir files, diff failures, and identity mismatch before --force', async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-del-lossless-'))
+  const wtDir = path.join(tmpDir, 'wt-dirty')
+  const backupDir = path.join(tmpDir, 'backups')
+  try {
+    await fsp.mkdir(path.join(wtDir, 'untracked-dir'), { recursive: true })
+    await fsp.writeFile(path.join(wtDir, 'untracked-dir', 'big.txt'), 'a'.repeat(70 * 1024), 'utf8')
+
+    const rmCalls: string[][] = []
+    let failDiff = false
+    let mismatchedId = false
+    const runner: CommandRunner = {
+      async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+        if (args[0] === 'worktree' && args[1] === 'list') {
+          return {
+            worktrees: [
+              {
+                id: mismatchedId ? 'r1::other-id' : `r1::${wtDir}`,
+                repoId: 'r1',
+                hostId: 'local',
+                path: wtDir,
+                branch: 'refs/heads/feat/dirty',
+                isMainWorktree: false,
+                displayName: 'wt-dirty'
+              }
+            ]
+          } as T
+        }
+        if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [] } as T
+        if (args[0] === 'worktree' && args[1] === 'rm') {
+          rmCalls.push([...args])
+          return { ok: true, branchDeleted: false } as T
+        }
+        throw new Error(`Unexpected orca args: ${args.join(' ')}`)
+      },
+      async runGit(_cwd, args): Promise<CommandResult> {
+        if (args.includes('status')) {
+          return { stdout: ' M src/a.ts\n?? untracked-dir/\n', stderr: '', exitCode: 0 }
+        }
+        if (args[0] === 'diff') {
+          if (failDiff) return { stdout: '', stderr: 'fatal: corrupt object', exitCode: 128 }
+          return {
+            stdout: 'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-1\n+2\n',
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        return { stdout: '', stderr: '', exitCode: 0 }
+      },
+      async openFolder() {
+        return { ok: true, detail: 'ok' }
+      }
+    }
+
+    const svc = new HygieneService({
+      runner,
+      storage: { async get() { return undefined }, async set() {} },
+      backupRoot: backupDir,
+      workspacesRoot: tmpDir,
+      appDataRoot: tmpDir
+    })
+
+    // 1. Oversized file inside an untracked directory must refuse backup+delete before --force
+    await assert.rejects(
+      () =>
+        svc.deleteWorktree({
+          worktreeId: `r1::${wtDir}`,
+          path: wtDir,
+          backupPatchFirst: true
+        }),
+      /untracked-dir\/big\.txt.*64 KB/i
+    )
+    assert.equal(rmCalls.length, 0)
+
+    // 2. git diff failure must refuse backup+delete before --force
+    failDiff = true
+    await assert.rejects(
+      () =>
+        svc.deleteWorktree({
+          worktreeId: `r1::${wtDir}`,
+          path: wtDir,
+          backupPatchFirst: true
+        }),
+      /Failed to export lossless Git diff/i
+    )
+    assert.equal(rmCalls.length, 0)
+
+    // 3. Worktree identity mismatch must refuse --force backup delete
+    failDiff = false
+    mismatchedId = true
+    await assert.rejects(
+      () =>
+        svc.deleteWorktree({
+          worktreeId: `r1::${wtDir}`,
+          path: wtDir,
+          backupPatchFirst: true
+        }),
+      /Worktree identity mismatch/i
+    )
+    assert.equal(rmCalls.length, 0)
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true })
   }
 })

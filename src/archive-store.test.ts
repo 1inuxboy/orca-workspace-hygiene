@@ -147,6 +147,8 @@ test('archiveWorktree preserves branch (NEVER --delete-branch), persists metadat
     'rm',
     '--worktree',
     'id:repo-1::/ws/demo/feat-archive',
+    '--environment',
+    'local',
     '--json'
   ])
   assert.equal(orcaCalls[0].includes('--delete-branch'), false, 'archive must NEVER pass --delete-branch')
@@ -172,6 +174,8 @@ test('archiveWorktree preserves branch (NEVER --delete-branch), persists metadat
     'create',
     '--name',
     'feat-archive-restored',
+    '--environment',
+    'local',
     '--repo',
     'id:repo-1',
     '--branch',
@@ -203,7 +207,7 @@ test('archiveWorktree backs up dirty .patch before rm --force and preserves back
     async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
       if (args[0] === 'rev-parse') return { stdout: '11223344\n', stderr: '', exitCode: 0 }
       if (args.includes('status')) return { stdout: ' M src/app.ts\n', stderr: '', exitCode: 0 }
-      if (args[0] === 'diff' && args[1] === 'HEAD') {
+      if (args[0] === 'diff' && args.includes('HEAD')) {
         return {
           stdout: 'diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-old\n+new\n',
           stderr: '',
@@ -323,8 +327,11 @@ test('restoreArchivedWorktree runs git apply --check before apply and never fail
   assert.ok(res.patchWarning && /patch check failed/i.test(res.patchWarning))
   assert.equal(orcaCalls.length, 2, 'should retry with --no-parent when saved parent no longer exists')
   assert.equal(orcaCalls[1].includes('--no-parent'), true)
-  assert.deepEqual(gitCalls, [['apply', '--check', '/tmp/backups/feat-x.patch']])
-  assert.deepEqual(await loadArchivedWorktrees(storage), [])
+  assert.deepEqual(gitCalls, [['apply', '--check', '-']])
+  // P1 #7: Retain archive entry when patch re-application fails so user never loses backup pointer.
+  const retained = await loadArchivedWorktrees(storage)
+  assert.equal(retained.length, 1)
+  assert.equal(retained[0].id, 'arch-1')
 })
 
 test('real temp git repo: archive dirty tracked + untracked changes to .patch, restore checkout, and reapply cleanly', async () => {
@@ -356,8 +363,12 @@ test('real temp git repo: archive dirty tracked + untracked changes to .patch, r
 
     const storage = createMemoryStore()
     const runner = {
-      runGit: (cwd: string, args: readonly string[], timeoutMs?: number) =>
-        realGit.runGit(cwd, args, timeoutMs),
+      runGit: (
+        cwd: string,
+        args: readonly string[],
+        timeoutMs?: number,
+        options?: { wslDistro?: string | null; stdin?: string }
+      ) => realGit.runGit(cwd, args, timeoutMs, options),
       async runOrcaJson<T>(args: readonly string[]): Promise<T> {
         if (args[0] === 'worktree' && args[1] === 'rm') {
           assert.equal(args.includes('--delete-branch'), false)
@@ -620,7 +631,7 @@ test('archiveWorktree fails closed on git status error, empty dirty patch, and b
         if (args.includes('status')) {
           return { stdout: ` M tracked.ts\n?? ${fileName}\n`, stderr: '', exitCode: 0 }
         }
-        if (args[0] === 'diff' && args[1] === 'HEAD') {
+        if (args[0] === 'diff' && args.includes('HEAD')) {
           return {
             stdout: 'diff --git a/tracked.ts b/tracked.ts\n--- a/tracked.ts\n+++ b/tracked.ts\n@@ -1 +1 @@\n-a\n+b\n',
             stderr: '',
@@ -665,4 +676,278 @@ test('archiveWorktree fails closed on git status error, empty dirty patch, and b
   } finally {
     await fsp.rm(tmpRoot, { recursive: true, force: true })
   }
+})
+
+test('P0 #1 real temp git repo: tracked binary file lossless --binary patch round-trip and unreplayable binary refusal', async () => {
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'hygiene-archive-bin-'))
+  const repoDir = path.join(tempRoot, 'repo')
+  const wtDir = path.join(tempRoot, 'wt-bin')
+  const restoredDir = path.join(tempRoot, 'wt-bin-restored')
+  const backupDir = path.join(tempRoot, 'backups')
+
+  const realGit = new NodeCommandRunner()
+  const git = async (cwd: string, args: readonly string[]) => {
+    const res = await realGit.runGit(cwd, args, 15_000)
+    assert.equal(res.exitCode, 0, `git ${args.join(' ')} failed: ${res.stderr}`)
+    return res
+  }
+
+  try {
+    await fsp.mkdir(repoDir, { recursive: true })
+    await git(repoDir, ['init', '-b', 'main'])
+    await git(repoDir, ['config', 'user.email', 'test@example.com'])
+    await git(repoDir, ['config', 'user.name', 'Test User'])
+    const origBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02, 0x03])
+    await fsp.writeFile(path.join(repoDir, 'logo.bin'), origBytes)
+    await git(repoDir, ['add', 'logo.bin'])
+    await git(repoDir, ['commit', '-m', 'add binary'])
+
+    await git(repoDir, ['worktree', 'add', '-b', 'feat/bin-edit', wtDir, 'main'])
+    const modifiedBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x42, 0x99])
+    await fsp.writeFile(path.join(wtDir, 'logo.bin'), modifiedBytes)
+
+    const storage = createMemoryStore()
+    const runner = {
+      runGit: (
+        cwd: string,
+        args: readonly string[],
+        timeoutMs?: number,
+        options?: { wslDistro?: string | null; stdin?: string }
+      ) => realGit.runGit(cwd, args, timeoutMs, options),
+      async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+        if (args[0] === 'worktree' && args[1] === 'rm') {
+          assert.equal(args.includes('--delete-branch'), false)
+          assert.equal(args.includes('--environment'), true)
+          await git(repoDir, ['worktree', 'remove', '--force', wtDir])
+          return { ok: true, branchDeleted: false } as T
+        }
+        if (args[0] === 'worktree' && args[1] === 'create') {
+          const branchName = args[args.indexOf('--branch') + 1]
+          await git(repoDir, ['worktree', 'add', restoredDir, branchName])
+          return { worktree: { path: restoredDir, branch: branchName } } as T
+        }
+        throw new Error(`Unexpected orca command: ${args.join(' ')}`)
+      }
+    }
+
+    const archived = await archiveWorktree(
+      {
+        worktreeId: `repo-bin::${wtDir}`,
+        repoId: 'repo-bin',
+        repoName: 'repo',
+        repoRootPath: repoDir,
+        path: wtDir,
+        branch: 'feat/bin-edit',
+        displayName: 'wt-bin',
+        isMainWorktree: false,
+        isWorking: false,
+        backupPatch: true,
+        backupRoot: backupDir
+      },
+      { storage, runner, now: () => 1_700_000_555_000 }
+    )
+
+    assert.equal(archived.ok, true, archived.detail)
+    assert.ok(archived.patchPath)
+    const patchText = await fsp.readFile(archived.patchPath, 'utf8')
+    assert.match(patchText, /GIT binary patch/)
+
+    const restored = await restoreArchivedWorktree(
+      { archiveId: archived.entry!.id, reapplyPatch: true },
+      { storage, runner }
+    )
+    assert.equal(restored.ok, true, restored.detail)
+    assert.equal(restored.patchReapplied, true)
+    assert.equal(restored.patchWarning, null)
+
+    const restoredBytes = await fsp.readFile(path.join(restoredDir, 'logo.bin'))
+    assert.deepEqual(Array.from(restoredBytes), Array.from(modifiedBytes))
+
+    // Unreplayable "Binary files ... differ" output must refuse deletion before calling rm --force
+    const rmCalls: string[][] = []
+    const unreplayableRunner = {
+      async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+        rmCalls.push([...args])
+        return {} as T
+      },
+      async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
+        if (args[0] === 'rev-parse') return { stdout: 'abc1234\n', stderr: '', exitCode: 0 }
+        if (args.includes('status')) return { stdout: ' M logo.bin\n', stderr: '', exitCode: 0 }
+        if (args[0] === 'diff') {
+          return { stdout: 'Binary files a/logo.bin and b/logo.bin differ\n', stderr: '', exitCode: 0 }
+        }
+        return { stdout: '', stderr: '', exitCode: 0 }
+      }
+    }
+    const refused = await archiveWorktree(
+      {
+        worktreeId: 'repo-bin::/ws/unreplayable',
+        repoName: 'repo',
+        path: '/ws/unreplayable',
+        branch: 'feat/unreplayable',
+        displayName: 'unreplayable',
+        isMainWorktree: false,
+        isWorking: false
+      },
+      { storage: createMemoryStore(), runner: unreplayableRunner }
+    )
+    assert.equal(refused.ok, false)
+    assert.match(refused.detail, /unreplayable binary diff/i)
+    assert.equal(rmCalls.length, 0)
+  } finally {
+    await fsp.rm(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('P1 #7 & P2 #10 archive pre-persists pending record, fails closed on corrupt storage, serializes concurrent ops, and feeds WSL restore patch via stdin', async () => {
+  // 1. Pre-persist pending record BEFORE orca worktree rm runs
+  const storage = createMemoryStore()
+  let sawPendingDuringRm = false
+  const runner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'worktree' && args[1] === 'rm') {
+        const snap = await loadArchivedWorktrees(storage)
+        sawPendingDuringRm = snap.length === 1 && snap[0].pending === true
+        return { ok: true, branchDeleted: false } as T
+      }
+      return {} as T
+    },
+    async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
+      if (args[0] === 'rev-parse') return { stdout: 'deadbeef\n', stderr: '', exitCode: 0 }
+      if (args.includes('status')) return { stdout: '', stderr: '', exitCode: 0 }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    }
+  }
+  const preRes = await archiveWorktree(
+    {
+      worktreeId: 'r::/ws/a',
+      repoName: 'r',
+      path: '/ws/a',
+      branch: 'feat/a',
+      displayName: 'a',
+      isMainWorktree: false,
+      isWorking: false
+    },
+    { storage, runner, now: () => 1_700_000_000_000 }
+  )
+  assert.equal(preRes.ok, true)
+  assert.equal(sawPendingDuringRm, true, 'pending archive record must be persisted BEFORE worktree rm')
+  const finalized = await loadArchivedWorktrees(storage)
+  assert.equal(finalized.length, 1)
+  assert.equal(finalized[0].pending, undefined)
+
+  // 2. Corrupt non-array storage payload fails closed without overwriting or deleting worktree
+  const corruptStorage: SimpleKeyValueStore = {
+    async get() {
+      return { corrupt: true }
+    },
+    async set() {
+      throw new Error('must never overwrite corrupt storage')
+    }
+  }
+  const corruptRes = await archiveWorktree(
+    {
+      worktreeId: 'r::/ws/b',
+      repoName: 'r',
+      path: '/ws/b',
+      branch: 'feat/b',
+      displayName: 'b',
+      isMainWorktree: false,
+      isWorking: false
+    },
+    { storage: corruptStorage, runner }
+  )
+  assert.equal(corruptRes.ok, false)
+  assert.match(corruptRes.detail, /corrupt archive box/i)
+
+  // 3. Concurrent archiveWorktree calls serialize and retain BOTH records
+  const concStorage = createMemoryStore()
+  const [c1, c2] = await Promise.all([
+    archiveWorktree(
+      {
+        worktreeId: 'r::/ws/c1',
+        repoName: 'r',
+        path: '/ws/c1',
+        branch: 'feat/c1',
+        displayName: 'c1',
+        isMainWorktree: false,
+        isWorking: false
+      },
+      { storage: concStorage, runner, now: () => 1_700_000_001_000 }
+    ),
+    archiveWorktree(
+      {
+        worktreeId: 'r::/ws/c2',
+        repoName: 'r',
+        path: '/ws/c2',
+        branch: 'feat/c2',
+        displayName: 'c2',
+        isMainWorktree: false,
+        isWorking: false
+      },
+      { storage: concStorage, runner, now: () => 1_700_000_002_000 }
+    )
+  ])
+  assert.equal(c1.ok, true)
+  assert.equal(c2.ok, true)
+  assert.equal((await loadArchivedWorktrees(concStorage)).length, 2)
+
+  // 4. WSL restore feeds patch content via stdin with wslDistro (no raw Windows path passed to wsl.exe)
+  const wslStorage = createMemoryStore()
+  await saveArchivedWorktrees(wslStorage, [
+    {
+      id: 'arch-wsl-1',
+      originalWorktreeId: 'r::/home/dev/wt',
+      repoId: 'r',
+      repoName: 'r',
+      repoRootPath: '/home/dev/repo',
+      originalPath: '/home/dev/wt',
+      branch: 'feat/wsl',
+      headSha: '1234567',
+      parentWorktreeId: null,
+      displayName: 'wt',
+      note: null,
+      archivedAt: 1_700_000_000_000,
+      patchPath: 'C:\\Users\\dev\\.orca\\hygiene-backups\\wt.patch',
+      hadDirtyChanges: true,
+      environment: 'local',
+      wslDistro: 'Ubuntu-24.04'
+    }
+  ])
+  const applyCalls: Array<{
+    cwd: string
+    args: readonly string[]
+    wslDistro?: string | null
+    stdin?: string
+  }> = []
+  const wslRestoreRunner = {
+    async runOrcaJson<T>(): Promise<T> {
+      return { worktree: { path: '/home/dev/wt-restored', branch: 'feat/wsl' } } as T
+    },
+    async runGit(
+      cwd: string,
+      args: readonly string[],
+      _timeoutMs?: number,
+      options?: { wslDistro?: string | null; stdin?: string }
+    ): Promise<CommandResult> {
+      applyCalls.push({ cwd, args, wslDistro: options?.wslDistro, stdin: options?.stdin })
+      return { stdout: '', stderr: '', exitCode: 0 }
+    }
+  }
+  const wslRes = await restoreArchivedWorktree(
+    { archiveId: 'arch-wsl-1', reapplyPatch: true },
+    {
+      storage: wslStorage,
+      runner: wslRestoreRunner,
+      readPatchFile: async () => 'diff --git a/x.txt b/x.txt\n'
+    }
+  )
+  assert.equal(wslRes.ok, true)
+  assert.equal(wslRes.patchReapplied, true)
+  assert.equal(applyCalls.length, 2)
+  assert.deepEqual(applyCalls[0].args, ['apply', '--check', '-'])
+  assert.equal(applyCalls[0].wslDistro, 'Ubuntu-24.04')
+  assert.equal(applyCalls[0].stdin, 'diff --git a/x.txt b/x.txt\n')
+  assert.deepEqual(applyCalls[1].args, ['apply', '-'])
+  assert.equal(applyCalls[1].wslDistro, 'Ubuntu-24.04')
 })
