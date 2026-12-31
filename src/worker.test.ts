@@ -3768,9 +3768,100 @@ test('Codex R3 P1 #2: per-item batchDelete re-checks live ps/pin mid-batch, and 
           path: bslashWt,
           backupPatchFirst: true
         }),
-      /Unsafe Git path.*probe-dir\\note\.txt.*backslash/i
+      /Unsafe Git path.*probe-dir\\+note\.txt.*backslash/i
     )
     assert.equal(bslashRmCalls.length, 0, 'deleteWorktree MUST NEVER call rm --force on literal backslash path')
+
+    // 6. Codex R6 P0: HygieneService.deleteWorktree({ backupPatchFirst: true }) MUST fail closed
+    //    on leading U+00A0 NBSP (`\u00A0tsconfig.json`), pure-whitespace (`"   "`), and raw -z invalid UTF-8 bytes!
+    await fsp.writeFile(path.join(bslashWt, 'tsconfig.json'), '{"strict":true}\n', 'utf8')
+    const r6Cases: Array<{ statusRes: CommandResult; expectRe: RegExp }> = [
+      {
+        statusRes: {
+          stdout: ' M tsconfig.json\0?? \u00A0tsconfig.json\0',
+          stdoutBuffer: Buffer.from(' M tsconfig.json\0?? \u00A0tsconfig.json\0', 'utf8'),
+          stderr: '',
+          exitCode: 0
+        },
+        expectRe: /Unsafe Git path.*whitespace/i
+      },
+      {
+        statusRes: {
+          stdout: '??    \0',
+          stdoutBuffer: Buffer.from('??    \0', 'utf8'),
+          stderr: '',
+          exitCode: 0
+        },
+        expectRe: /Unsafe Git path.*whitespace/i
+      },
+      {
+        statusRes: {
+          stdout: '?? \ufffd\ufffd\0',
+          stdoutBuffer: Buffer.from([0x3f, 0x3f, 0x20, 0xff, 0xfe, 0x00]),
+          stderr: '',
+          exitCode: 0
+        },
+        expectRe: /Unsafe Git path.*invalid UTF-8/i
+      }
+    ]
+    for (const tc of r6Cases) {
+      const r6RmCalls: string[][] = []
+      const r6Svc = new HygieneService({
+        runner: {
+          async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+            if (args[0] === 'worktree' && args[1] === 'list') {
+              return {
+                worktrees: [
+                  {
+                    id: 'r1::bslash',
+                    repoId: 'r1',
+                    hostId: 'local',
+                    path: bslashWt,
+                    branch: 'refs/heads/feat/bslash',
+                    isMainWorktree: false,
+                    displayName: 'bslash'
+                  }
+                ]
+              } as T
+            }
+            if (args[0] === 'worktree' && args[1] === 'ps') {
+              return {
+                worktrees: [
+                  { worktreeId: 'r1::bslash', path: bslashWt, status: 'inactive', hostId: 'local', agents: [] }
+                ]
+              } as T
+            }
+            if (args[0] === 'worktree' && args[1] === 'rm') {
+              r6RmCalls.push([...args])
+              return { ok: true } as T
+            }
+            return {} as T
+          },
+          async runGit(cwd, args, timeoutMs, options): Promise<CommandResult> {
+            if (args.includes('status')) return tc.statusRes
+            return realGit.runGit(cwd, args, timeoutMs, options)
+          },
+          async openFolder() {
+            return { ok: true, detail: 'ok' }
+          }
+        },
+        storage: createMemoryStore(),
+        backupRoot: bslashBackup,
+        workspacesRoot: bslashRoot,
+        appDataRoot: bslashRoot,
+        getLocale: () => 'en'
+      })
+      await assert.rejects(
+        () =>
+          r6Svc.deleteWorktree({
+            worktreeId: 'r1::bslash',
+            path: bslashWt,
+            backupPatchFirst: true
+          }),
+        tc.expectRe
+      )
+      assert.equal(r6RmCalls.length, 0)
+    }
   } finally {
     await fsp.rm(bslashRoot, { recursive: true, force: true })
   }

@@ -147,24 +147,31 @@ type ParsedPorcelainStatus = {
   unsafePaths: string[]
 }
 
+const BOUNDARY_WHITESPACE_RE = /^[\s\u00A0\uFEFF]|[\s\u00A0\uFEFF]$/u
+const ASCII_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
+
 /**
  * Validates a Git-reported relative path. Git ALWAYS emits `/` as the directory separator on
- * every platform, so ANY literal backslash (`\`), control char (`\0`/`\r`/`\n`), leading `/`,
- * Windows drive prefix, or traversal segment (`.` / `..` / empty) is strictly rejected to prevent
- * path aliasing (e.g. POSIX `probe-dir\note.txt` colliding with `probe-dir/note.txt`).
+ * every platform, so ANY empty path, leading/trailing whitespace (ASCII space/tab, U+00A0 NBSP,
+ * U+3000, U+FEFF, or pure-whitespace names), ASCII control char (`[\x00-\x1f\x7f]`), literal
+ * backslash (`\`), leading `/`, Windows drive prefix, or traversal segment (`.` / `..` / empty)
+ * is strictly rejected to eliminate path-aliasing and truncation bugs permanently.
  */
 export function validateGitRelativePath(
   relPath: string,
   options?: { allowTrailingSlash?: boolean }
 ): { ok: true } | { ok: false; reason: string } {
-  if (!relPath) {
+  if (relPath.length === 0) {
     return { ok: false, reason: 'empty path' }
+  }
+  if (relPath !== relPath.trim() || BOUNDARY_WHITESPACE_RE.test(relPath)) {
+    return { ok: false, reason: 'leading/trailing or pure whitespace' }
+  }
+  if (ASCII_CONTROL_CHAR_RE.test(relPath)) {
+    return { ok: false, reason: 'contains control character' }
   }
   if (relPath.includes('\\')) {
     return { ok: false, reason: 'contains literal backslash (\\)' }
-  }
-  if (relPath.includes('\0') || relPath.includes('\r') || relPath.includes('\n')) {
-    return { ok: false, reason: 'contains control character' }
   }
   if (relPath.startsWith('/')) {
     return { ok: false, reason: 'leading slash (absolute path)' }
@@ -174,13 +181,16 @@ export function validateGitRelativePath(
   }
   const trimmed =
     options?.allowTrailingSlash && relPath.endsWith('/') ? relPath.slice(0, -1) : relPath
-  if (!trimmed) {
+  if (trimmed.length === 0) {
     return { ok: false, reason: 'empty path' }
   }
   const segments = trimmed.split('/')
   for (const seg of segments) {
-    if (!seg || seg === '.' || seg === '..') {
+    if (seg.length === 0 || seg === '.' || seg === '..') {
       return { ok: false, reason: `invalid path segment "${seg}"` }
+    }
+    if (seg !== seg.trim() || BOUNDARY_WHITESPACE_RE.test(seg)) {
+      return { ok: false, reason: `segment "${seg}" has leading/trailing or pure whitespace` }
     }
   }
   return { ok: true }
@@ -225,10 +235,11 @@ function parseOptionalString(value: unknown): string | null {
   return trimmed ? trimmed : null
 }
 
-function unquoteGitPath(raw: string): string {
-  const trimmed = raw.trim()
-  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    const inner = trimmed.slice(1, -1)
+function unquoteGitPath(raw: string): { ok: true; value: string } | { ok: false; reason: string } {
+  // NEVER call `.trim()` on raw Git paths: leading/trailing whitespace (including U+00A0 NBSP or
+  // pure-whitespace filenames) must be preserved so validation rejects them instead of aliasing!
+  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+    const inner = raw.slice(1, -1)
     const bytes: number[] = []
     for (let i = 0; i < inner.length; i += 1) {
       if (inner[i] === '\\' && i + 1 < inner.length) {
@@ -254,73 +265,229 @@ function unquoteGitPath(raw: string): string {
       }
       for (const b of Buffer.from(inner[i], 'utf8')) bytes.push(b)
     }
-    return Buffer.from(bytes).toString('utf8')
+    try {
+      return { ok: true, value: STRICT_UTF8_DECODER.decode(Uint8Array.from(bytes)) }
+    } catch {
+      return { ok: false, reason: 'invalid UTF-8 bytes in quoted Git path' }
+    }
   }
-  return trimmed
+  return { ok: true, value: raw }
 }
 
-function parsePorcelainStatus(stdout: string): ParsedPorcelainStatus {
-  const untrackedFiles: string[] = []
-  const trackedEntries: ParsedTrackedEntry[] = []
-  const dualStateFiles: string[] = []
-  const unmergedFiles: string[] = []
-  const unsafePaths: string[] = []
-  let dirtyCount = 0
-  let trackedDirtyCount = 0
+function recordParsedPorcelainEntry(
+  acc: {
+    untrackedFiles: string[]
+    trackedEntries: ParsedTrackedEntry[]
+    dualStateFiles: string[]
+    unmergedFiles: string[]
+    unsafePaths: string[]
+    dirtyCount: number
+    trackedDirtyCount: number
+  },
+  x: string,
+  y: string,
+  filePath: string,
+  oldPath?: string
+): void {
+  acc.dirtyCount += 1
+  const isUntracked = x === '?' && y === '?'
+  const filePathCheck = validateGitRelativePath(filePath, { allowTrailingSlash: isUntracked })
+  if (!filePathCheck.ok) {
+    acc.unsafePaths.push(`${JSON.stringify(filePath)} (${filePathCheck.reason})`)
+  }
+  if (oldPath !== undefined) {
+    const oldPathCheck = validateGitRelativePath(oldPath)
+    if (!oldPathCheck.ok) {
+      acc.unsafePaths.push(`${JSON.stringify(oldPath)} (${oldPathCheck.reason})`)
+    }
+  }
 
-  for (const rawLine of stdout.split(/\r?\n/)) {
-    if (!rawLine || rawLine.startsWith('## ')) continue
-    if (rawLine.length < 3) continue
-    const x = rawLine[0]
-    const y = rawLine[1]
-    const rawPathSpec = rawLine.slice(3)
-    let filePath = unquoteGitPath(rawPathSpec)
+  if (isUntracked) {
+    acc.untrackedFiles.push(filePath)
+    return
+  }
+  acc.trackedDirtyCount += 1
+  acc.trackedEntries.push({ x, y, filePath, ...(oldPath !== undefined ? { oldPath } : {}) })
+
+  const isUnmerged =
+    x === 'U' || y === 'U' || (x === 'A' && y === 'A') || (x === 'D' && y === 'D')
+  if (isUnmerged) {
+    acc.unmergedFiles.push(`${filePath} (${x}${y})`)
+  } else if (x !== ' ' && y !== ' ') {
+    // File has BOTH staged index and unstaged working-tree edits (MM, AM, AD, MD, RM, etc.).
+    acc.dualStateFiles.push(`${filePath} (${x}${y})`)
+  }
+}
+
+/**
+ * Strictly parses raw NUL-delimited `git status --porcelain -z -uall` output bytes:
+ * - Zero C-quoting, zero newline splitting, zero ` -> ` rename ambiguity, zero `.trim()`.
+ * - Decodes every path with fatal UTF-8 (`TextDecoder('utf-8', { fatal: true })`).
+ * - Rejects malformed framing, missing NUL terminators, missing rename origPath, and unsafe paths.
+ */
+export function parsePorcelainStatusZBytes(rawBytes: Uint8Array): ParsedPorcelainStatus {
+  const acc = {
+    untrackedFiles: [] as string[],
+    trackedEntries: [] as ParsedTrackedEntry[],
+    dualStateFiles: [] as string[],
+    unmergedFiles: [] as string[],
+    unsafePaths: [] as string[],
+    dirtyCount: 0,
+    trackedDirtyCount: 0
+  }
+
+  if (rawBytes.length === 0) {
+    return acc
+  }
+
+  // Split strictly on 0x00; valid non-empty `-z` output MUST end with 0x00.
+  if (rawBytes[rawBytes.length - 1] !== 0x00) {
+    acc.dirtyCount += 1
+    acc.unsafePaths.push('(malformed -z status output: missing trailing NUL byte)')
+    return acc
+  }
+
+  const records: Uint8Array[] = []
+  let start = 0
+  for (let i = 0; i < rawBytes.length; i += 1) {
+    if (rawBytes[i] === 0x00) {
+      records.push(rawBytes.subarray(start, i))
+      start = i + 1
+    }
+  }
+
+  for (let idx = 0; idx < records.length; idx += 1) {
+    const rec = records[idx]
+    if (rec.length < 4 || rec[2] !== 0x20) {
+      acc.dirtyCount += 1
+      acc.unsafePaths.push(`(malformed -z status record #${idx})`)
+      continue
+    }
+    const x = String.fromCharCode(rec[0])
+    const y = String.fromCharCode(rec[1])
+    let filePath: string
+    try {
+      filePath = STRICT_UTF8_DECODER.decode(rec.subarray(3))
+    } catch {
+      acc.dirtyCount += 1
+      acc.unsafePaths.push(`(invalid UTF-8 filename bytes in -z status record #${idx})`)
+      if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
+        idx += 1
+      }
+      continue
+    }
+
     let oldPath: string | undefined
-    if ((x === 'R' || x === 'C' || y === 'R' || y === 'C') && rawPathSpec.includes(' -> ')) {
-      const sepIdx = rawPathSpec.indexOf(' -> ')
-      oldPath = unquoteGitPath(rawPathSpec.slice(0, sepIdx))
-      filePath = unquoteGitPath(rawPathSpec.slice(sepIdx + 4))
-    }
-    if (!filePath) continue
-    dirtyCount += 1
-
-    const isUntracked = x === '?' && y === '?'
-    const filePathCheck = validateGitRelativePath(filePath, { allowTrailingSlash: isUntracked })
-    if (!filePathCheck.ok) {
-      unsafePaths.push(`${filePath} (${filePathCheck.reason})`)
-    }
-    if (oldPath !== undefined) {
-      const oldPathCheck = validateGitRelativePath(oldPath)
-      if (!oldPathCheck.ok) {
-        unsafePaths.push(`${oldPath} (${oldPathCheck.reason})`)
+    if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
+      idx += 1
+      if (idx >= records.length) {
+        acc.dirtyCount += 1
+        acc.unsafePaths.push(`${JSON.stringify(filePath)} (missing rename/copy origin record)`)
+        continue
+      }
+      try {
+        oldPath = STRICT_UTF8_DECODER.decode(records[idx])
+      } catch {
+        acc.dirtyCount += 1
+        acc.unsafePaths.push(`${JSON.stringify(filePath)} (invalid UTF-8 bytes in rename/copy origin)`)
+        continue
       }
     }
 
-    if (isUntracked) {
-      untrackedFiles.push(filePath)
-      continue
-    }
-    trackedDirtyCount += 1
-    trackedEntries.push({ x, y, filePath, ...(oldPath ? { oldPath } : {}) })
-
-    const isUnmerged =
-      x === 'U' || y === 'U' || (x === 'A' && y === 'A') || (x === 'D' && y === 'D')
-    if (isUnmerged) {
-      unmergedFiles.push(`${filePath} (${x}${y})`)
-    } else if (x !== ' ' && y !== ' ') {
-      // File has BOTH staged index and unstaged working-tree edits (MM, AM, AD, MD, RM, etc.).
-      dualStateFiles.push(`${filePath} (${x}${y})`)
-    }
+    recordParsedPorcelainEntry(acc, x, y, filePath, oldPath)
   }
 
+  return acc
+}
+
+function parsePorcelainStatus(stdout: string): ParsedPorcelainStatus {
+  const acc = {
+    untrackedFiles: [] as string[],
+    trackedEntries: [] as ParsedTrackedEntry[],
+    dualStateFiles: [] as string[],
+    unmergedFiles: [] as string[],
+    unsafePaths: [] as string[],
+    dirtyCount: 0,
+    trackedDirtyCount: 0
+  }
+
+  if (stdout.length === 0) {
+    return acc
+  }
+
+  const lines = stdout.split('\n')
+  for (let i = 0; i < lines.length; i += 1) {
+    // Strip ONLY a single trailing `\r` from CRLF line endings; NEVER `.trim()`!
+    const rawLine = lines[i].endsWith('\r') ? lines[i].slice(0, -1) : lines[i]
+    if (rawLine.length === 0) {
+      // Ignore only the trailing empty element after final `\n`.
+      if (i === lines.length - 1) continue
+      acc.dirtyCount += 1
+      acc.unsafePaths.push(`(blank status line #${i + 1})`)
+      continue
+    }
+    if (rawLine.startsWith('## ')) continue
+    if (rawLine.length < 4 || rawLine[2] !== ' ') {
+      acc.dirtyCount += 1
+      acc.unsafePaths.push(`(malformed status line: ${JSON.stringify(rawLine)})`)
+      continue
+    }
+    const x = rawLine[0]
+    const y = rawLine[1]
+    const rawPathSpec = rawLine.slice(3)
+
+    let filePath: string
+    let oldPath: string | undefined
+    if ((x === 'R' || x === 'C' || y === 'R' || y === 'C') && rawPathSpec.includes(' -> ')) {
+      const sepIdx = rawPathSpec.indexOf(' -> ')
+      const oldDecoded = unquoteGitPath(rawPathSpec.slice(0, sepIdx))
+      const newDecoded = unquoteGitPath(rawPathSpec.slice(sepIdx + 4))
+      if (!oldDecoded.ok || !newDecoded.ok) {
+        acc.dirtyCount += 1
+        acc.unsafePaths.push(
+          `${JSON.stringify(rawPathSpec)} (${!oldDecoded.ok ? oldDecoded.reason : (!newDecoded.ok ? newDecoded.reason : 'invalid')})`
+        )
+        continue
+      }
+      oldPath = oldDecoded.value
+      filePath = newDecoded.value
+    } else {
+      const decoded = unquoteGitPath(rawPathSpec)
+      if (!decoded.ok) {
+        acc.dirtyCount += 1
+        acc.unsafePaths.push(`${JSON.stringify(rawPathSpec)} (${decoded.reason})`)
+        continue
+      }
+      filePath = decoded.value
+    }
+
+    recordParsedPorcelainEntry(acc, x, y, filePath, oldPath)
+  }
+
+  return acc
+}
+
+function parsePorcelainStatusResult(statusRes: {
+  stdout: string
+  stdoutBuffer?: Uint8Array
+}): { porcelain: ParsedPorcelainStatus; rawStatusBytes: Uint8Array } {
+  // Production `NodeCommandRunner` with `rawStdout: true` ALWAYS populates `stdoutBuffer` with raw `-z` bytes.
+  if (statusRes.stdoutBuffer !== undefined) {
+    return {
+      porcelain: parsePorcelainStatusZBytes(statusRes.stdoutBuffer),
+      rawStatusBytes: statusRes.stdoutBuffer
+    }
+  }
+  const utf8Bytes = Buffer.from(statusRes.stdout, 'utf8')
+  if (statusRes.stdout.includes('\0')) {
+    return {
+      porcelain: parsePorcelainStatusZBytes(utf8Bytes),
+      rawStatusBytes: utf8Bytes
+    }
+  }
   return {
-    dirtyCount,
-    trackedDirtyCount,
-    trackedEntries,
-    untrackedFiles,
-    dualStateFiles,
-    unmergedFiles,
-    unsafePaths
+    porcelain: parsePorcelainStatus(statusRes.stdout),
+    rawStatusBytes: utf8Bytes
   }
 }
 
@@ -340,10 +507,13 @@ async function expandUntrackedFiles(
     }
     const rel = queue.shift()!
     const cleanRel = rel.endsWith('/') ? rel.slice(0, -1) : rel
-    if (!cleanRel) continue
+    if (cleanRel.length === 0) {
+      skipped.push('(empty untracked path)')
+      continue
+    }
     const pathCheck = validateGitRelativePath(cleanRel)
     if (!pathCheck.ok) {
-      skipped.push(`${cleanRel} (${pathCheck.reason})`)
+      skipped.push(`${JSON.stringify(cleanRel)} (${pathCheck.reason})`)
       continue
     }
     const full = joinValidatedGitRelativePath(worktreePath, cleanRel)
@@ -357,16 +527,16 @@ async function expandUntrackedFiles(
         const children = await fsp.readdir(full)
         for (const child of children) {
           if (
-            !child ||
+            child.length === 0 ||
             child === '.' ||
             child === '..' ||
             child.includes('\\') ||
             child.includes('/') ||
-            child.includes('\0') ||
-            child.includes('\r') ||
-            child.includes('\n')
+            ASCII_CONTROL_CHAR_RE.test(child) ||
+            child !== child.trim() ||
+            BOUNDARY_WHITESPACE_RE.test(child)
           ) {
-            skipped.push(`${cleanRel}/${child} (unsafe directory entry name)`)
+            skipped.push(`${cleanRel}/${JSON.stringify(child)} (unsafe directory entry name)`)
             continue
           }
           queue.push(path.posix.join(cleanRel, child))
@@ -742,7 +912,7 @@ async function verifyLiveGitHeadAndBranch(
  */
 async function hashWorktreeStateFromPorcelain(
   hostWorktreePath: string,
-  porcelainStdout: string,
+  rawStatusBytes: Uint8Array,
   porcelain: ParsedPorcelainStatus,
   requireOnDisk: boolean
 ): Promise<{ ok: true; fingerprint: string } | { ok: false; detail: string }> {
@@ -753,7 +923,7 @@ async function hashWorktreeStateFromPorcelain(
     }
   }
   if (porcelain.dirtyCount === 0 && !requireOnDisk) {
-    return { ok: true, fingerprint: porcelainStdout }
+    return { ok: true, fingerprint: sha256Hex(rawStatusBytes) }
   }
   const onDisk = await directoryExistsOnDisk(hostWorktreePath)
   if (!onDisk) {
@@ -763,8 +933,8 @@ async function hashWorktreeStateFromPorcelain(
     }
   }
   const hash = crypto.createHash('sha256')
-  hash.update('PORCELAIN\0')
-  hash.update(porcelainStdout, 'utf8')
+  hash.update('PORCELAIN_Z\0')
+  hash.update(rawStatusBytes)
   const paths = new Set<string>()
   for (const entry of porcelain.trackedEntries) {
     if (entry.x !== 'D' && entry.y !== 'D') {
@@ -808,7 +978,8 @@ async function hashWorktreeStateFromPorcelain(
 
 /**
  * Computes a deterministic TOCTOU fingerprint of a worktree's state:
- * - Always captures `git -c core.quotepath=false status --porcelain -uall`.
+ * - Captures raw NUL-delimited `git status --porcelain -z -uall` (`rawStdout: true`) so quoting,
+ *   newlines, whitespace, and non-UTF-8 filename bytes are never silently mangled.
  * - For dirty worktrees (or when `requireOnDisk` is true), requires host filesystem readability
  *   and hashes the exact raw bytes of every dirty/untracked file — failing closed on ANY disk or
  *   file read error (zero status-text-only production fallback).
@@ -820,10 +991,12 @@ export async function computeWorktreeContentFingerprint(
   | { ok: true; fingerprint: string; porcelainStdout: string }
   | { ok: false; detail: string }
 > {
-  const gitOpts = input.wslDistro ? { wslDistro: input.wslDistro } : undefined
+  const gitOpts = input.wslDistro
+    ? { wslDistro: input.wslDistro, rawStdout: true }
+    : { rawStdout: true }
   const statusRes = await runner.runGit(
     input.worktreePath,
-    ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'],
+    ['status', '--porcelain', '-z', '-uall'],
     8_000,
     gitOpts
   )
@@ -831,19 +1004,18 @@ export async function computeWorktreeContentFingerprint(
     const errDetail = statusRes.stderr.trim() || statusRes.stdout.trim() || `exit ${statusRes.exitCode}`
     return { ok: false, detail: errDetail }
   }
-  const porcelainStdout = statusRes.stdout
-  const porcelain = parsePorcelainStatus(porcelainStdout)
+  const { porcelain, rawStatusBytes } = parsePorcelainStatusResult(statusRes)
   const hostWorktreePath = resolveHostFsPath(input.worktreePath, input.wslDistro)
   const hashed = await hashWorktreeStateFromPorcelain(
     hostWorktreePath,
-    porcelainStdout,
+    rawStatusBytes,
     porcelain,
     Boolean(input.requireOnDisk)
   )
   if (!hashed.ok) {
     return hashed
   }
-  return { ok: true, fingerprint: hashed.fingerprint, porcelainStdout }
+  return { ok: true, fingerprint: hashed.fingerprint, porcelainStdout: statusRes.stdout }
 }
 
 async function buildArchivePatchContent(
@@ -970,10 +1142,12 @@ export async function exportLosslessDirtyPatch(
     verifyReplay?: typeof verifyIsolatedPatchReplay
   }
 ): Promise<LosslessDirtyBackupResult> {
-  const gitOpts = input.wslDistro ? { wslDistro: input.wslDistro } : undefined
+  const gitOpts = input.wslDistro
+    ? { wslDistro: input.wslDistro, rawStdout: true }
+    : { rawStdout: true }
   const statusRes = await deps.runner.runGit(
     input.worktreePath,
-    ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'],
+    ['status', '--porcelain', '-z', '-uall'],
     8_000,
     gitOpts
   )
@@ -991,20 +1165,7 @@ export async function exportLosslessDirtyPatch(
     }
   }
 
-  const porcelain = parsePorcelainStatus(statusRes.stdout)
-  const hasDirty = porcelain.dirtyCount > 0 || Boolean(input.reportedDirty)
-  if (!hasDirty) {
-    return {
-      ok: true,
-      hasDirty: false,
-      dirtyCount: 0,
-      patchPath: null,
-      patchContent: '',
-      statusFingerprint: statusRes.stdout,
-      detail: 'Working tree is clean.'
-    }
-  }
-
+  const { porcelain, rawStatusBytes } = parsePorcelainStatusResult(statusRes)
   if (porcelain.unsafePaths.length > 0) {
     const preview = porcelain.unsafePaths.slice(0, 5).join(', ')
     return {
@@ -1015,6 +1176,19 @@ export async function exportLosslessDirtyPatch(
       patchContent: '',
       statusFingerprint: '',
       detail: `Unsafe Git path(s) detected (${preview}); refusing backup+removal to prevent path aliasing or data loss.`
+    }
+  }
+
+  const hasDirty = porcelain.dirtyCount > 0 || Boolean(input.reportedDirty)
+  if (!hasDirty) {
+    return {
+      ok: true,
+      hasDirty: false,
+      dirtyCount: 0,
+      patchPath: null,
+      patchContent: '',
+      statusFingerprint: sha256Hex(rawStatusBytes),
+      detail: 'Working tree is clean.'
     }
   }
 
@@ -1049,7 +1223,7 @@ export async function exportLosslessDirtyPatch(
   const hostWorktreePath = resolveHostFsPath(input.worktreePath, input.wslDistro)
   const preBuildFpRes = await hashWorktreeStateFromPorcelain(
     hostWorktreePath,
-    statusRes.stdout,
+    rawStatusBytes,
     porcelain,
     true
   )
@@ -1549,9 +1723,9 @@ export async function archiveWorktree(
     if (input.backupPatch === false) {
       const statusRes = await deps.runner.runGit(
         wtPath,
-        ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'],
+        ['status', '--porcelain', '-z', '-uall'],
         8_000,
-        gitOpts
+        { ...(gitOpts ?? {}), rawStdout: true }
       )
       if (statusRes.exitCode !== 0) {
         const errDetail =
@@ -1563,8 +1737,17 @@ export async function archiveWorktree(
           detail: `Failed to inspect Git working tree status (${errDetail}); archive aborted to prevent silent data loss.`
         }
       }
-      expectedStatusFingerprint = statusRes.stdout
-      const porcelain = parsePorcelainStatus(statusRes.stdout)
+      const { porcelain, rawStatusBytes } = parsePorcelainStatusResult(statusRes)
+      if (porcelain.unsafePaths.length > 0) {
+        const preview = porcelain.unsafePaths.slice(0, 5).join(', ')
+        return {
+          ok: false,
+          entry: null,
+          patchPath: null,
+          detail: `Unsafe Git path(s) detected (${preview}); archive aborted to prevent path aliasing or data loss.`
+        }
+      }
+      expectedStatusFingerprint = sha256Hex(rawStatusBytes)
       const reportedDirty = typeof input.dirtyCount === 'number' && input.dirtyCount > 0
       hasDirty = porcelain.dirtyCount > 0 || reportedDirty
       if (hasDirty) {

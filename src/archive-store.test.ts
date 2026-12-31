@@ -9,6 +9,7 @@ import {
   loadArchivedWorktrees,
   loadArchivedWorktreesStrict,
   MAX_ARCHIVE_ENTRIES,
+  parsePorcelainStatusZBytes,
   removeArchiveEntry,
   restoreArchivedWorktree,
   sanitizeArchiveBox,
@@ -1685,7 +1686,7 @@ test('Codex R5 P0: literal backslash in Git relative path (probe-dir\\note.txt v
       { runner: collidingRunner }
     )
     assert.equal(expRes.ok, false)
-    assert.match(expRes.detail, /Unsafe Git path.*probe-dir\\note\.txt.*backslash/i)
+    assert.match(expRes.detail, /Unsafe Git path.*probe-dir\\+note\.txt.*backslash/i)
 
     const archRes = await archiveWorktree(
       {
@@ -1703,7 +1704,7 @@ test('Codex R5 P0: literal backslash in Git relative path (probe-dir\\note.txt v
       { storage: createMemoryStore(), runner: collidingRunner }
     )
     assert.equal(archRes.ok, false)
-    assert.match(archRes.detail, /Unsafe Git path.*probe-dir\\note\.txt.*backslash/i)
+    assert.match(archRes.detail, /Unsafe Git path.*probe-dir\\+note\.txt.*backslash/i)
     assert.equal(rmCalls.length, 0, 'archiveWorktree MUST NEVER call rm --force on literal backslash path')
 
     const directReplay = await verifyIsolatedPatchReplay({
@@ -1716,6 +1717,137 @@ test('Codex R5 P0: literal backslash in Git relative path (probe-dir\\note.txt v
     })
     assert.equal(directReplay.ok, false)
     assert.match(directReplay.detail, /Unsafe baseline path rejected/i)
+  } finally {
+    await fsp.rm(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('Codex R6 P0: zero .trim() / raw -z parsing rejects NBSP prefix, pure-whitespace filenames, and invalid UTF-8 bytes without rm --force', async () => {
+  // 1. Direct validator rejects leading/trailing spaces, U+00A0 NBSP, U+3000, U+FEFF, pure-whitespace, and control chars
+  assert.equal(validateGitRelativePath('').ok, false)
+  assert.equal(validateGitRelativePath('   ').ok, false)
+  assert.equal(validateGitRelativePath('\u00A0').ok, false)
+  assert.equal(validateGitRelativePath('\u00A0tsconfig.json').ok, false)
+  assert.equal(validateGitRelativePath('tsconfig.json ').ok, false)
+  assert.equal(validateGitRelativePath('dir/\u00A0file.txt').ok, false)
+  assert.equal(validateGitRelativePath('\uFEFFnote.txt').ok, false)
+  assert.equal(validateGitRelativePath('dir/\u3000/note.txt').ok, false)
+  assert.equal(validateGitRelativePath('a\x1fb.txt').ok, false)
+
+  // 2. Direct -z parser rejects invalid UTF-8 filename bytes (0xff 0xfe) and missing trailing NUL
+  const invalidUtf8Z = Buffer.from([0x3f, 0x3f, 0x20, 0xff, 0xfe, 0x00])
+  const parsedBadUtf8 = parsePorcelainStatusZBytes(invalidUtf8Z)
+  assert.ok(parsedBadUtf8.unsafePaths.length > 0)
+  assert.match(parsedBadUtf8.unsafePaths[0], /invalid UTF-8/i)
+
+  const missingNulZ = Buffer.from('?? file.txt', 'utf8')
+  const parsedMissingNul = parsePorcelainStatusZBytes(missingNulZ)
+  assert.ok(parsedMissingNul.unsafePaths.length > 0)
+
+  // 3. Real Git repo: tracked `tsconfig.json` + untracked `\u00A0tsconfig.json` (leading NBSP),
+  //    pure-whitespace (`"   "` / `"\u00A0"`), AND raw `-z` invalid UTF-8 bytes MUST ALL fail closed before `rm --force`!
+  const realGit = new NodeCommandRunner()
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-r6-ws-'))
+  const repoDir = path.join(tmpRoot, 'repo')
+  const backupRoot = path.join(tmpRoot, 'backups')
+  const mustGit = async (cwd: string, args: readonly string[]) => {
+    const res = await realGit.runGit(cwd, args, 10_000)
+    assert.equal(res.exitCode, 0, `git ${args.join(' ')} failed: ${res.stderr}`)
+    return res.stdout.trim()
+  }
+
+  try {
+    await fsp.mkdir(repoDir, { recursive: true })
+    await mustGit(repoDir, ['init'])
+    await mustGit(repoDir, ['config', 'user.email', 'test@example.com'])
+    await mustGit(repoDir, ['config', 'user.name', 'Test'])
+    await fsp.writeFile(path.join(repoDir, 'tsconfig.json'), '{}\n', 'utf8')
+    await mustGit(repoDir, ['add', '.'])
+    await mustGit(repoDir, ['commit', '-m', 'init'])
+    await mustGit(repoDir, ['branch', '-M', 'feat/r6'])
+    await fsp.writeFile(path.join(repoDir, 'tsconfig.json'), '{"strict":true}\n', 'utf8')
+
+    const payloads: Array<{ name: string; statusRes: CommandResult; expectRe: RegExp }> = [
+      {
+        name: 'leading U+00A0 NBSP colliding with tracked tsconfig.json (-z raw bytes)',
+        statusRes: {
+          stdout: ' M tsconfig.json\0?? \u00A0tsconfig.json\0',
+          stdoutBuffer: Buffer.from(' M tsconfig.json\0?? \u00A0tsconfig.json\0', 'utf8'),
+          stderr: '',
+          exitCode: 0
+        },
+        expectRe: /Unsafe Git path.*whitespace/i
+      },
+      {
+        name: 'pure-whitespace filename ("   ") must NOT be silently skipped as empty',
+        statusRes: {
+          stdout: '??    \0',
+          stdoutBuffer: Buffer.from('??    \0', 'utf8'),
+          stderr: '',
+          exitCode: 0
+        },
+        expectRe: /Unsafe Git path.*whitespace/i
+      },
+      {
+        name: 'pure-NBSP filename ("\\u00A0") via text porcelain must NOT be silently skipped',
+        statusRes: {
+          stdout: '?? \u00A0\n',
+          stderr: '',
+          exitCode: 0
+        },
+        expectRe: /Unsafe Git path.*whitespace/i
+      },
+      {
+        name: 'raw -z invalid UTF-8 filename bytes (0xff 0xfe)',
+        statusRes: {
+          stdout: '?? \ufffd\ufffd\0',
+          stdoutBuffer: invalidUtf8Z,
+          stderr: '',
+          exitCode: 0
+        },
+        expectRe: /Unsafe Git path.*invalid UTF-8/i
+      }
+    ]
+
+    for (const tc of payloads) {
+      const rmCalls: string[][] = []
+      const runner = {
+        async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+          rmCalls.push([...args])
+          return { ok: true } as T
+        },
+        async runGit(
+          cwd: string,
+          args: readonly string[],
+          timeoutMs?: number,
+          options?: { wslDistro?: string | null; stdin?: string | Uint8Array; rawStdout?: boolean }
+        ): Promise<CommandResult> {
+          if (args.includes('status')) {
+            return tc.statusRes
+          }
+          return realGit.runGit(cwd, args, timeoutMs, options)
+        }
+      }
+
+      const archRes = await archiveWorktree(
+        {
+          worktreeId: `r1::${repoDir}`,
+          repoId: 'r1',
+          repoName: 'demo',
+          path: repoDir,
+          branch: 'feat/r6',
+          displayName: 'r6-wt',
+          isMainWorktree: false,
+          isWorking: false,
+          dirtyCount: 1,
+          backupRoot
+        },
+        { storage: createMemoryStore(), runner }
+      )
+      assert.equal(archRes.ok, false, `Expected failure for: ${tc.name}`)
+      assert.match(archRes.detail, tc.expectRe, `Unexpected detail for ${tc.name}: ${archRes.detail}`)
+      assert.equal(rmCalls.length, 0, `MUST NOT call rm --force for: ${tc.name}`)
+    }
   } finally {
     await fsp.rm(tmpRoot, { recursive: true, force: true })
   }
