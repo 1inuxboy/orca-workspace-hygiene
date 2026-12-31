@@ -18,14 +18,15 @@ It deliberately **complements — and never duplicates — Orca's native backgro
 
 | In Scope (Core Domain) | Out of Scope (Permanent Non-Goals) |
 | --- | --- |
-| Four-bucket worktree health check (`Reclaimable`, `Dirty Zombie`, `Ahead Branch`, `Active`) with 1-line explainable reasons | Unattended background auto-deletion, cron/scheduled deletion, or `orca.yaml` rule engines |
-| Safe single and batch reclaim with smart preselection, live Worker re-verification, and two-step confirmation | Silent deletion without human confirmation or bypassing active/root safety locks |
-| Dirty worktree inspection (file list, compact diff preview) and default-on `.patch` backup before deletion | Full Git GUI (staging, committing, rebasing, interactive conflict resolution, branch graphs) |
-| Multi-session occupancy conflict radar and Windows file-handle lock backoff hints | Bulk Bot/Agent chat session management or Orca conversation database cleanup |
-| Async read-only local storage audit (workspace sizes, whitelisted stateless caches, read-only SQLite size visibility) | Writing to, vacuuming, compacting, or deleting Orca private SQLite DBs (`agent-session-*.db`) or account/vault dirs |
-| Honest remote host switching via `orca --environment` (no fabricated local Git/FS data) | Remote SSH disk probing, custom SSH transport, or cross-machine file transfer |
-| 0-token once-daily UI reminder with auto-silencing status bar | Native Orca sidebar tree mutation, workspace archiving, or disabling Orca auto-worktree creation |
-| Bilingual runtime UI (`en` / `zh-CN`) with pure-English storefront and docs | LLM dependencies, external SaaS integrations, or user-private workflow scripts |
+| Four-bucket worktree health check (`Reclaimable`, `Dirty Zombie`, `Ahead Branch`, `Active`) with 1-line explainable reasons, WSL Git routing (`wsl.exe`), and pure-local squash-merged detection | Unattended background auto-deletion, cron/scheduled deletion, or `orca.yaml` rule engines |
+| Safe single and batch reclaim with smart preselection, live Worker re-verification, Pin/Protect exclusion, and two-step confirmation | Silent deletion without human confirmation or bypassing active/root/pin safety locks |
+| Safe child-to-parent reintegration preview (`git merge-tree` dry-run) and guarded `ff-only`/`merge`/`squash` execution (refusing dirty/locked/conflicting trees) | Full Git GUI (staging, committing, rebasing, interactive conflict resolution, branch graphs) |
+| Plugin-managed Soft Archive Box in `storage:own` (checkout removal via `orca worktree rm` with guaranteed Git branch & optional `.patch` preservation, plus 1-click restore) | Native Orca sidebar tree mutation, native Orca workspace archive state, or disabling Orca auto-worktree creation |
+| Dirty worktree inspection (file list, compact diff preview) and default-on `.patch` backup before deletion | Bulk Bot/Agent chat session management or Orca conversation database cleanup |
+| Multi-session occupancy conflict radar, cross-repo workspace tags, and Windows file-handle lock backoff hints | Writing to, vacuuming, compacting, or deleting Orca private SQLite DBs (`agent-session-*.db`) or account/vault dirs |
+| Async read-only local storage audit (workspace sizes, whitelisted stateless caches, read-only SQLite size visibility, configurable low-disk guard) | Remote SSH disk probing, custom SSH transport, or cross-machine file transfer |
+| Honest remote host switching, remote cleanup preview evaluation, and confirmed remote reclaim via public `orca --environment` CLI (no fabricated local Git/FS data) | Outbound GitHub/GitLab API (`gh`) calls, LLM dependencies, external SaaS integrations, or user-private workflow scripts |
+| 0-token once-daily UI reminder with auto-silencing status bar and bilingual runtime UI (`en` / `zh-CN`) | Heavy doc-site generators, extra plugin capabilities requiring re-consent, or non-English storefront docs |
 
 ## 4-Question Scope Gate
 
@@ -40,7 +41,7 @@ If any answer is **No**, the proposal belongs in Orca Core or a separate tool �
 
 ## Repository Structure & Lightness Budget
 
-- **Flat `src/` modules**: Keep TypeScript modules flat and cohesive under `src/` (`domain.ts`, `hygiene-service.ts`, `worker.ts`, `panel.tsx`, `i18n.ts`, `reminder.ts`, `disk-cache.ts`, `cli.ts`, `protocol.ts`, plus focused tests). Avoid deep abstraction layers and unnecessary runtime dependencies.
+- **Flat `src/` modules**: Keep TypeScript modules flat and cohesive under `src/` (`domain.ts`, `hygiene-service.ts`, `worker.ts`, `panel.tsx`, `i18n.ts`, `reminder.ts`, `disk-cache.ts`, `disk-guard.ts`, `cli.ts`, `protocol.ts`, `explain.ts`, `reintegrate.ts`, `archive-store.ts`, `tags-store.ts`, `wsl-git.ts`, `squash-detect.ts`, `remote-hygiene.ts`, plus focused tests). Avoid deep abstraction layers and unnecessary runtime dependencies.
 - **Lightweight documentation**: Keep governance in plain Markdown (`docs/PRODUCT_SCOPE.md` and concise ADRs under `docs/adr/`). Do not introduce static doc-site generators or heavy build toolchains.
 - **Asset budget**: Total visual assets referenced by `orca-plugin.json` under `assets/` must stay strictly **< 2.5 MB** (enforced in CI).
 - **Decisions**: Architectural and roadmap decisions are recorded in [docs/adr/](./adr/).
