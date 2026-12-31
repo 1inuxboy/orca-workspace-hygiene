@@ -1744,6 +1744,23 @@ test('Codex R6 P0: zero .trim() / raw -z parsing rejects NBSP prefix, pure-white
   const parsedMissingNul = parsePorcelainStatusZBytes(missingNulZ)
   assert.ok(parsedMissingNul.unsafePaths.length > 0)
 
+  // 2b. Codex R7 P0: raw `-z` leading UTF-8 BOM (0xEF 0xBB 0xBF / U+FEFF) MUST NOT be stripped by TextDecoder!
+  const bomFileZ = Buffer.from('3f3f20efbbbf7473636f6e6669672e6a736f6e00', 'hex')
+  const parsedBomFile = parsePorcelainStatusZBytes(bomFileZ)
+  assert.ok(parsedBomFile.unsafePaths.length > 0, 'BOM-prefixed filename must be recorded in unsafePaths')
+  assert.equal(parsedBomFile.untrackedFiles.includes('tsconfig.json'), false, 'BOM must NOT strip to tsconfig.json')
+  assert.match(parsedBomFile.unsafePaths[0], /whitespace/i)
+
+  // Rename/copy origin path with leading UTF-8 BOM in raw `-z` bytes MUST also be recorded in unsafePaths!
+  const bomRenameOriginZ = Buffer.concat([
+    Buffer.from('R  new.txt\0', 'utf8'),
+    Buffer.from([0xef, 0xbb, 0xbf]),
+    Buffer.from('old.txt\0', 'utf8')
+  ])
+  const parsedBomOrigin = parsePorcelainStatusZBytes(bomRenameOriginZ)
+  assert.ok(parsedBomOrigin.unsafePaths.length > 0, 'BOM-prefixed rename origin must be recorded in unsafePaths')
+  assert.match(parsedBomOrigin.unsafePaths[0], /whitespace/i)
+
   // 3. Real Git repo: tracked `tsconfig.json` + untracked `\u00A0tsconfig.json` (leading NBSP),
   //    pure-whitespace (`"   "` / `"\u00A0"`), AND raw `-z` invalid UTF-8 bytes MUST ALL fail closed before `rm --force`!
   const realGit = new NodeCommandRunner()
@@ -1806,6 +1823,16 @@ test('Codex R6 P0: zero .trim() / raw -z parsing rejects NBSP prefix, pure-white
           exitCode: 0
         },
         expectRe: /Unsafe Git path.*invalid UTF-8/i
+      },
+      {
+        name: 'raw -z leading UTF-8 BOM (0xEF 0xBB 0xBF) colliding with tracked tsconfig.json',
+        statusRes: {
+          stdout: ' M tsconfig.json\0?? \uFEFFtsconfig.json\0',
+          stdoutBuffer: Buffer.concat([Buffer.from(' M tsconfig.json\0', 'utf8'), bomFileZ]),
+          stderr: '',
+          exitCode: 0
+        },
+        expectRe: /Unsafe Git path.*whitespace/i
       }
     ]
 

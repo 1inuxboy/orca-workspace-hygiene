@@ -3802,6 +3802,18 @@ test('Codex R3 P1 #2: per-item batchDelete re-checks live ps/pin mid-batch, and 
           exitCode: 0
         },
         expectRe: /Unsafe Git path.*invalid UTF-8/i
+      },
+      {
+        statusRes: {
+          stdout: ' M tsconfig.json\0?? \uFEFFtsconfig.json\0',
+          stdoutBuffer: Buffer.concat([
+            Buffer.from(' M tsconfig.json\0', 'utf8'),
+            Buffer.from('3f3f20efbbbf7473636f6e6669672e6a736f6e00', 'hex')
+          ]),
+          stderr: '',
+          exitCode: 0
+        },
+        expectRe: /Unsafe Git path.*whitespace/i
       }
     ]
     for (const tc of r6Cases) {

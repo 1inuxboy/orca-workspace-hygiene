@@ -17,7 +17,9 @@ const MAX_UNTRACKED_PATCH_BYTES = 64 * 1024
 const UNREPLAYABLE_BINARY_LINE_RE = /^Binary files .+ differ$/m
 const GIT_BASE85_ALPHABET =
   '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~'
-const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true })
+// `ignoreBOM: true` ensures leading UTF-8 BOM bytes (0xEF 0xBB 0xBF / U+FEFF) are NEVER silently
+// stripped from raw Git paths or file contents before validation/encoding.
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
 const archiveLocks = new WeakMap<SimpleKeyValueStore, Promise<void>>()
 
@@ -322,7 +324,7 @@ function recordParsedPorcelainEntry(
 /**
  * Strictly parses raw NUL-delimited `git status --porcelain -z -uall` output bytes:
  * - Zero C-quoting, zero newline splitting, zero ` -> ` rename ambiguity, zero `.trim()`.
- * - Decodes every path with fatal UTF-8 (`TextDecoder('utf-8', { fatal: true })`).
+ * - Decodes every path with fatal UTF-8 (`TextDecoder('utf-8', { fatal: true, ignoreBOM: true })`).
  * - Rejects malformed framing, missing NUL terminators, missing rename origPath, and unsafe paths.
  */
 export function parsePorcelainStatusZBytes(rawBytes: Uint8Array): ParsedPorcelainStatus {
