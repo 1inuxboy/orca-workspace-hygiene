@@ -1419,12 +1419,14 @@ export class HygieneService {
     const verifyFingerprintIfBackedUp = async (): Promise<void> => {
       if (isRemote || !input.backupPatchFirst || backupStatusFingerprint === null) return
       const fpRes = await computeWorktreeContentFingerprint(
-        { worktreePath: effectiveTarget.path, wslDistro },
+        { worktreePath: effectiveTarget.path, wslDistro, requireOnDisk: true },
         this.runner
       )
       if (!fpRes.ok || fpRes.fingerprint !== backupStatusFingerprint) {
         const err = new Error(
-          'Worktree changed between backup and removal; aborting before --force to prevent silent data loss.'
+          fpRes.ok
+            ? 'Worktree changed between backup and removal; aborting before --force to prevent silent data loss.'
+            : `Worktree verification failed before --force (${fpRes.detail}); aborting to prevent silent data loss.`
         ) as Error & { code?: string }
         err.code = 'not_permitted'
         throw err
@@ -1574,8 +1576,8 @@ export class HygieneService {
     emit('started', null, null)
 
     const localEnvArgs = buildEnvironmentArgs('local')
-    // Fail closed if tags/pins store or live occupancy/list query fails before batch deleting.
-    const [listRes, psRes, tagsState] = await Promise.all([
+    // Fail closed immediately if tags/pins store or initial live occupancy/list query fails.
+    const [initialListRes] = await Promise.all([
       this.runner.runOrcaJson<{ worktrees?: RawListWorktree[] }>(
         ['worktree', 'list', '--json', ...localEnvArgs],
         12_000
@@ -1586,19 +1588,36 @@ export class HygieneService {
       ),
       loadTagsStateStrict(this.storage)
     ])
-    for (const wt of listRes.worktrees ?? []) {
+    for (const wt of initialListRes.worktrees ?? []) {
       assertLocalWorktreeHost(wt)
     }
 
     let cacheDirty = false
 
     for (const target of targets) {
-      const targetList = (listRes.worktrees ?? []).find(
+      // Per-item fresh live verification: never reuse an older pre-loop list/ps/tags snapshot
+      // across multiple deletions (an item may become working, pinned, or dirty mid-batch!).
+      const [itemListRes, itemPsRes, itemTagsState] = await Promise.all([
+        this.runner.runOrcaJson<{ worktrees?: RawListWorktree[] }>(
+          ['worktree', 'list', '--json', ...localEnvArgs],
+          12_000
+        ),
+        this.runner.runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
+          ['worktree', 'ps', '--limit', '500', '--json', ...localEnvArgs],
+          12_000
+        ),
+        loadTagsStateStrict(this.storage)
+      ])
+      for (const wt of itemListRes.worktrees ?? []) {
+        assertLocalWorktreeHost(wt)
+      }
+
+      const targetList = (itemListRes.worktrees ?? []).find(
         (w) =>
           w.id === target.worktreeId && normalizeFsPath(w.path) === normalizeFsPath(target.path)
       )
       const targetPs = targetList
-        ? findStrictPsMatch(psRes.worktrees, targetList.id, targetList.path, false)
+        ? findStrictPsMatch(itemPsRes.worktrees, targetList.id, targetList.path, false)
         : undefined
       const cachedWt = this.lastWorktrees.find(
         (w) =>
@@ -1626,7 +1645,7 @@ export class HygieneService {
       let dirtyCount: number | null = null
       let aheadCount: number | null = null
       let isSquashMerged = false
-      const pinned = isWorktreePinned(tagsState, target.worktreeId)
+      const pinned = isWorktreePinned(itemTagsState, target.worktreeId)
       if (targetList && targetPs && !isMainWorktree && !preliminaryOccupancy.isWorking && !pinned) {
         const branch = stripRefsHeads(targetList.branch)
         const gitInfo = await this.inspectGitWorktree(livePath, branch, {
@@ -1694,7 +1713,7 @@ export class HygieneService {
       try {
         const rmRes = await this.removeWorktreeWithLockRetry(rmArgs, false, {
           beforeRetry: async () => {
-            const [retryListRes, retryPsRes] = await Promise.all([
+            const [retryListRes, retryPsRes, retryTagsState] = await Promise.all([
               this.runner.runOrcaJson<{ worktrees?: RawListWorktree[] }>(
                 ['worktree', 'list', '--json', ...localEnvArgs],
                 12_000
@@ -1702,7 +1721,8 @@ export class HygieneService {
               this.runner.runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
                 ['worktree', 'ps', '--limit', '500', '--json', ...localEnvArgs],
                 12_000
-              )
+              ),
+              loadTagsStateStrict(this.storage)
             ])
             const liveRetryTarget = (retryListRes.worktrees ?? []).find(
               (w) => w.id === target.worktreeId && normalizeFsPath(w.path) === normalizeFsPath(livePath)
@@ -1711,6 +1731,9 @@ export class HygieneService {
               throw new Error(m.batchWorktreeMissing)
             }
             assertLocalWorktreeHost(liveRetryTarget)
+            if (isWorktreePinned(retryTagsState, target.worktreeId)) {
+              throw new Error(m.batchPinnedBlocked)
+            }
             const liveRetryPs = findStrictPsMatch(
               retryPsRes.worktrees,
               liveRetryTarget.id,
@@ -2209,7 +2232,45 @@ export class HygieneService {
       {
         storage: this.storage,
         runner: wslRunner,
-        now: this.now
+        now: this.now,
+        verifyLiveBeforeRm: async () => {
+          const [liveListRes, livePsRes] = await Promise.all([
+            this.runner.runOrcaJson<{ worktrees?: RawListWorktree[] }>(
+              ['worktree', 'list', '--json', ...localEnvArgs],
+              12_000
+            ),
+            this.runner.runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
+              ['worktree', 'ps', '--limit', '500', '--json', ...localEnvArgs],
+              12_000
+            ),
+            loadTagsStateStrict(this.storage)
+          ])
+          const liveTarget = (liveListRes.worktrees ?? []).find(
+            (w) => w.id === target.id && normalizeFsPath(w.path) === normalizeFsPath(target.path)
+          )
+          if (!liveTarget) {
+            return {
+              ok: false,
+              detail: `Worktree ${target.id} is no longer present or path changed in live worktree list; archive aborted.`
+            }
+          }
+          if (liveTarget.isMainWorktree) {
+            return { ok: false, detail: m.guardMainRootProtected }
+          }
+          assertLocalWorktreeHost(liveTarget)
+          const livePs = findStrictPsMatch(livePsRes.worktrees, liveTarget.id, liveTarget.path, false)
+          if (!livePs) {
+            return { ok: false, detail: m.guardOccupancyUnknown }
+          }
+          const liveOcc = evaluateOccupancy(livePs, 0, locale)
+          if (liveOcc.isWorking) {
+            return {
+              ok: false,
+              detail: 'Worktree became active (working) before removal; archive aborted safely.'
+            }
+          }
+          return { ok: true }
+        }
       }
     )
 

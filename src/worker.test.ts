@@ -2693,6 +2693,9 @@ test('v0.4 worker integration: tags/pin exclude batch reclaim, soft archive pres
       if (args[0] === 'merge-base') {
         return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
       }
+      if (args[0] === 'symbolic-ref') {
+        return { stdout: 'refs/heads/main\n', stderr: '', exitCode: 0 }
+      }
       if (args[0] === 'rev-parse' && args.includes('--git-common-dir')) {
         return { stdout: '/repos/acme/.git\n', stderr: '', exitCode: 0 }
       }
@@ -2930,15 +2933,19 @@ test('v0.4 WSL routing: deleteWorktree patch backup and pruneGhostWorktrees forw
       'pruneGhostWorktrees must forward wslDistro'
     )
 
-    // 2. deleteWorktree with backupPatchFirst forwards wslDistro into exportPatchBackup
+    // 2. deleteWorktree with backupPatchFirst forwards wslDistro AND fails closed if host UNC path is unreadable (ZERO --stat fallback)
     gitCalls.length = 0
-    const delRes = await service.deleteWorktree({
-      worktreeId: 'wsl-repo::/home/dev/acme-dirty',
-      path: '/home/dev/acme-dirty',
-      backupPatchFirst: true
-    })
-    assert.equal(delRes.ok, true)
-    assert.ok(delRes.patchPath)
+    rmCalls.length = 0
+    await assert.rejects(
+      () =>
+        service.deleteWorktree({
+          worktreeId: 'wsl-repo::/home/dev/acme-dirty',
+          path: '/home/dev/acme-dirty',
+          backupPatchFirst: true
+        }),
+      /unreadable on host filesystem|verify dirty worktree files/i
+    )
+    assert.equal(rmCalls.length, 0, 'unreadable WSL host path must fail closed before rm --force')
     assert.equal(
       gitCalls.some((c) => c.args.includes('status') && c.wslDistro === 'Ubuntu-24.04'),
       true,
@@ -3445,4 +3452,155 @@ test('Codex R2 P0 #1 + P1 #2 + P1 #5: missing ps row blocks delete/batch/archive
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true })
   }
+})
+
+test('Codex R3 P1 #2: per-item batchDelete re-checks live ps/pin mid-batch, and archiveWorktreeById aborts if target turns working during pending save', async () => {
+  // 1. batchDeleteWorktrees: wt-2 turns `working` AFTER wt-1 is deleted -> MUST refuse wt-2 via fresh per-item `worktree ps`!
+  let wt1Deleted = false
+  const batchRmCalls: string[][] = []
+  const midBatchRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return {
+          worktrees: [
+            ...(wt1Deleted
+              ? []
+              : [
+                  {
+                    id: 'r1::wt-1',
+                    repoId: 'r1',
+                    hostId: 'local',
+                    path: 'C:/ws/r1/wt-1',
+                    branch: 'refs/heads/feat/1',
+                    isMainWorktree: false,
+                    displayName: 'wt-1'
+                  }
+                ]),
+            {
+              id: 'r1::wt-2',
+              repoId: 'r1',
+              hostId: 'local',
+              path: 'C:/ws/r1/wt-2',
+              branch: 'refs/heads/feat/2',
+              isMainWorktree: false,
+              displayName: 'wt-2'
+            }
+          ]
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return {
+          worktrees: [
+            { worktreeId: 'r1::wt-1', path: 'C:/ws/r1/wt-1', status: 'inactive', hostId: 'local', agents: [] },
+            {
+              worktreeId: 'r1::wt-2',
+              path: 'C:/ws/r1/wt-2',
+              status: wt1Deleted ? 'working' : 'inactive',
+              hostId: 'local',
+              agents: wt1Deleted ? [{ agentType: 'codex', state: 'working' }] : []
+            }
+          ]
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'rm') {
+        batchRmCalls.push([...args])
+        if (args.includes('id:r1::wt-1')) {
+          wt1Deleted = true
+        }
+        return { branchDeleted: true } as T
+      }
+      return {} as T
+    },
+    async runGit(): Promise<CommandResult> {
+      return { stdout: '## feat...origin/main\n', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+  const midBatchSvc = new HygieneService({
+    runner: midBatchRunner,
+    storage: createMemoryStore(),
+    retryDelayMs: 0,
+    getLocale: () => 'en'
+  })
+  const midBatchRes = await midBatchSvc.batchDeleteWorktrees({
+    environment: 'local',
+    targets: [
+      { worktreeId: 'r1::wt-1', path: 'C:/ws/r1/wt-1' },
+      { worktreeId: 'r1::wt-2', path: 'C:/ws/r1/wt-2' }
+    ]
+  })
+  assert.equal(midBatchRes.succeeded, 1)
+  assert.equal(midBatchRes.failed, 1)
+  assert.equal(batchRmCalls.length, 1, 'wt-2 turned working mid-batch and MUST NOT be removed')
+  assert.match(midBatchRes.results[1].error ?? '', /working|occupied/i)
+
+  // 2. archiveWorktreeById: target is idle initially, then turns `working` right after `pending: true` is saved ->
+  //    in-lock post-pending verification MUST abort before `orca worktree rm` and roll back pending record!
+  let psPollCount = 0
+  const archRmCalls: string[][] = []
+  const archStore = createMemoryStore()
+  const archRaceRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return {
+          worktrees: [
+            {
+              id: 'r1::wt-arch',
+              repoId: 'r1',
+              hostId: 'local',
+              path: 'C:/ws/r1/wt-arch',
+              branch: 'refs/heads/feat/arch',
+              isMainWorktree: false,
+              displayName: 'wt-arch'
+            }
+          ]
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        psPollCount += 1
+        // Poll 1 (pre-lock) + Poll 2 (lock start) = inactive; Poll 3 (post-pending pre-rm!) = working!
+        const working = psPollCount >= 3
+        return {
+          worktrees: [
+            {
+              worktreeId: 'r1::wt-arch',
+              path: 'C:/ws/r1/wt-arch',
+              status: working ? 'working' : 'inactive',
+              hostId: 'local',
+              agents: working ? [{ agentType: 'claude', state: 'working' }] : []
+            }
+          ]
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'rm') {
+        archRmCalls.push([...args])
+        return { ok: true } as T
+      }
+      return {} as T
+    },
+    async runGit(_cwd, args): Promise<CommandResult> {
+      if (args[0] === 'rev-parse') {
+        return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+      }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+  const archRaceSvc = new HygieneService({
+    runner: archRaceRunner,
+    storage: archStore,
+    getLocale: () => 'en'
+  })
+  const archRaceRes = await archRaceSvc.archiveWorktreeById({
+    worktreeId: 'r1::wt-arch',
+    backupPatch: false
+  })
+  assert.equal(archRaceRes.ok, false)
+  assert.match(archRaceRes.detail, /became active \(working\)/i)
+  assert.equal(archRmCalls.length, 0, 'MUST NOT call orca worktree rm when target turned working after pending save')
+  assert.deepEqual(await archStore.get('hygiene.archiveBox.v1'), [])
 })

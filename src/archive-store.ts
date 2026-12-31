@@ -605,13 +605,14 @@ function resolveHostFsPath(worktreePath: string, wslDistro?: string | null): str
 }
 
 /**
- * Computes a deterministic TOCTOU fingerprint of a worktree's dirty state:
+ * Computes a deterministic TOCTOU fingerprint of a worktree's state:
  * - Always captures `git -c core.quotepath=false status --porcelain -uall`.
- * - When the checkout exists on disk, also hashes the raw bytes of every dirty/untracked file so
- *   even in-place edits to an already-modified file between backup and `rm --force` are detected.
+ * - For dirty worktrees (or when `requireOnDisk` is true), requires host filesystem readability
+ *   and hashes the exact raw bytes of every dirty/untracked file — failing closed on ANY disk or
+ *   file read error (zero status-text-only production fallback).
  */
 export async function computeWorktreeContentFingerprint(
-  input: { worktreePath: string; wslDistro?: string | null },
+  input: { worktreePath: string; wslDistro?: string | null; requireOnDisk?: boolean },
   runner: Pick<CommandRunner, 'runGit'>
 ): Promise<
   | { ok: true; fingerprint: string; porcelainStdout: string }
@@ -629,12 +630,18 @@ export async function computeWorktreeContentFingerprint(
     return { ok: false, detail: errDetail }
   }
   const porcelainStdout = statusRes.stdout
+  const porcelain = parsePorcelainStatus(porcelainStdout)
   const hostWorktreePath = resolveHostFsPath(input.worktreePath, input.wslDistro)
   const onDisk = await directoryExistsOnDisk(hostWorktreePath)
-  if (!onDisk) {
+  if (porcelain.dirtyCount === 0 && !input.requireOnDisk) {
     return { ok: true, fingerprint: porcelainStdout, porcelainStdout }
   }
-  const porcelain = parsePorcelainStatus(porcelainStdout)
+  if (!onDisk) {
+    return {
+      ok: false,
+      detail: `Worktree directory is unreadable on host filesystem (${hostWorktreePath}); refusing unverified fingerprint.`
+    }
+  }
   const hash = crypto.createHash('sha256')
   hash.update('PORCELAIN\0')
   hash.update(porcelainStdout, 'utf8')
@@ -645,12 +652,14 @@ export async function computeWorktreeContentFingerprint(
     }
   }
   const expanded = await expandUntrackedFiles(hostWorktreePath, porcelain.untrackedFiles)
+  if (expanded.skipped.length > 0) {
+    return {
+      ok: false,
+      detail: `Unable to read all untracked entries for fingerprint (${expanded.skipped.slice(0, 3).join(', ')})`
+    }
+  }
   for (const rel of expanded.files) {
     paths.add(rel)
-  }
-  for (const skipped of [...expanded.skipped].sort()) {
-    hash.update('\0SKIP\0')
-    hash.update(skipped, 'utf8')
   }
   for (const rel of Array.from(paths).sort()) {
     hash.update('\0FILE\0')
@@ -659,8 +668,12 @@ export async function computeWorktreeContentFingerprint(
     try {
       const buf = await fsp.readFile(path.join(hostWorktreePath, rel))
       hash.update(sha256Hex(buf), 'ascii')
-    } catch {
-      hash.update('UNREADABLE', 'ascii')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return {
+        ok: false,
+        detail: `Failed to read dirty file "${rel}" on disk during fingerprint verification (${msg})`
+      }
     }
   }
   return { ok: true, fingerprint: hash.digest('hex'), porcelainStdout }
@@ -781,14 +794,20 @@ export async function exportLosslessDirtyPatch(
   deps: {
     runner: Pick<CommandRunner, 'runGit'>
     writePatchFile?: (filePath: string, content: string) => Promise<void>
+    /** Test-only replay verifier override; production ALWAYS runs `verifyIsolatedPatchReplay`. */
+    verifyReplay?: typeof verifyIsolatedPatchReplay
   }
 ): Promise<LosslessDirtyBackupResult> {
-  const fpRes = await computeWorktreeContentFingerprint(
-    { worktreePath: input.worktreePath, wslDistro: input.wslDistro },
-    deps.runner
+  const gitOpts = input.wslDistro ? { wslDistro: input.wslDistro } : undefined
+  const statusRes = await deps.runner.runGit(
+    input.worktreePath,
+    ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'],
+    8_000,
+    gitOpts
   )
 
-  if (!fpRes.ok) {
+  if (statusRes.exitCode !== 0) {
+    const errDetail = statusRes.stderr.trim() || statusRes.stdout.trim() || `exit ${statusRes.exitCode}`
     return {
       ok: false,
       hasDirty: true,
@@ -796,12 +815,11 @@ export async function exportLosslessDirtyPatch(
       patchPath: null,
       patchContent: '',
       statusFingerprint: '',
-      detail: `Failed to inspect Git working tree status (${fpRes.detail}); operation aborted to prevent silent data loss.`
+      detail: `Failed to inspect Git working tree status (${errDetail}); operation aborted to prevent silent data loss.`
     }
   }
 
-  const statusFingerprint = fpRes.fingerprint
-  const porcelain = parsePorcelainStatus(fpRes.porcelainStdout)
+  const porcelain = parsePorcelainStatus(statusRes.stdout)
   const hasDirty = porcelain.dirtyCount > 0 || Boolean(input.reportedDirty)
   if (!hasDirty) {
     return {
@@ -810,7 +828,7 @@ export async function exportLosslessDirtyPatch(
       dirtyCount: 0,
       patchPath: null,
       patchContent: '',
-      statusFingerprint,
+      statusFingerprint: statusRes.stdout,
       detail: 'Working tree is clean.'
     }
   }
@@ -823,7 +841,7 @@ export async function exportLosslessDirtyPatch(
       dirtyCount: porcelain.dirtyCount,
       patchPath: null,
       patchContent: '',
-      statusFingerprint,
+      statusFingerprint: '',
       detail: `Worktree has unmerged conflict entries (${preview}); resolve conflicts before backup+removal.`
     }
   }
@@ -836,7 +854,7 @@ export async function exportLosslessDirtyPatch(
       dirtyCount: porcelain.dirtyCount,
       patchPath: null,
       patchContent: '',
-      statusFingerprint,
+      statusFingerprint: '',
       detail: `File(s) have both staged index and unstaged worktree edits (${preview}); commit or unstage first so intermediate index state is never lost.`
     }
   }
@@ -853,7 +871,7 @@ export async function exportLosslessDirtyPatch(
       dirtyCount: porcelain.dirtyCount,
       patchPath: null,
       patchContent: '',
-      statusFingerprint,
+      statusFingerprint: '',
       detail: 'Failed to export lossless Git diff for uncommitted changes; operation aborted so uncommitted work stays intact.'
     }
   }
@@ -865,7 +883,7 @@ export async function exportLosslessDirtyPatch(
       dirtyCount: porcelain.dirtyCount,
       patchPath: null,
       patchContent: '',
-      statusFingerprint,
+      statusFingerprint: '',
       detail: 'Detected unreplayable binary diff output ("Binary files ... differ"); refusing destructive removal without lossless binary patch.'
     }
   }
@@ -880,7 +898,7 @@ export async function exportLosslessDirtyPatch(
       dirtyCount: porcelain.dirtyCount,
       patchPath: null,
       patchContent: '',
-      statusFingerprint,
+      statusFingerprint: '',
       detail: `Cannot safely back up all untracked files into .patch (${preview}${more}); commit or move them manually first.`
     }
   }
@@ -892,10 +910,30 @@ export async function exportLosslessDirtyPatch(
       dirtyCount: porcelain.dirtyCount,
       patchPath: null,
       patchContent: '',
-      statusFingerprint,
+      statusFingerprint: '',
       detail: 'Dirty worktree produced an empty .patch backup; operation aborted to avoid removing uncommitted changes without backup.'
     }
   }
+
+  // Strictly verify host filesystem readability and capture exact file-byte fingerprint BEFORE writing/replaying.
+  // ZERO production fallback: if disk read or isolated replay cannot run, fail closed and refuse `--force`.
+  const hostWorktreePath = resolveHostFsPath(input.worktreePath, input.wslDistro)
+  const fpRes = await computeWorktreeContentFingerprint(
+    { worktreePath: input.worktreePath, wslDistro: input.wslDistro, requireOnDisk: true },
+    deps.runner
+  )
+  if (!fpRes.ok) {
+    return {
+      ok: false,
+      hasDirty: true,
+      dirtyCount: porcelain.dirtyCount,
+      patchPath: null,
+      patchContent: '',
+      statusFingerprint: '',
+      detail: `Failed to verify dirty worktree files on disk (${fpRes.detail}); operation aborted so uncommitted work stays intact.`
+    }
+  }
+  const statusFingerprint = fpRes.fingerprint
 
   const nowMs = input.nowMs ?? Date.now()
   const backupRoot = input.backupRoot?.trim() || resolveDefaultBackupRoot()
@@ -923,54 +961,42 @@ export async function exportLosslessDirtyPatch(
     }
   }
 
-  // Mandatory replay verification BEFORE returning ok=true:
-  // For real worktrees on disk, read back the exact written bytes and replay them in an isolated
-  // temporary Git repo with SHA-256 byte-for-byte verification of every modified/untracked file.
-  const hostWorktreePath = resolveHostFsPath(input.worktreePath, input.wslDistro)
-  const onDisk = await directoryExistsOnDisk(hostWorktreePath)
-  if (onDisk) {
-    const readBackBytes = deps.writePatchFile
-      ? patchBuild.patchBytes
-      : ((await defaultReadPatchBytes(targetPatchPath)) ?? Buffer.from('', 'utf8'))
-    const replayCheck = await verifyIsolatedPatchReplay({
-      worktreePath: input.worktreePath,
-      hostWorktreePath,
-      patchBytes: readBackBytes,
-      trackedEntries: porcelain.trackedEntries,
-      untrackedFiles: patchBuild.expandedUntrackedFiles,
-      wslDistro: input.wslDistro,
-      runner: deps.runner
-    })
-    if (!replayCheck.ok) {
-      return {
-        ok: false,
-        hasDirty: true,
-        dirtyCount: porcelain.dirtyCount,
-        patchPath: null,
-        patchContent: '',
-        statusFingerprint,
-        detail: `Backup patch replay verification failed (${replayCheck.detail}); operation aborted so uncommitted work stays intact.`
-      }
+  // Mandatory isolated replay & byte-for-byte SHA-256 verification BEFORE returning ok=true.
+  // ZERO `--stat` fallback: if read-back or isolated replay fails for any reason, fail closed!
+  const readBackBytes = deps.writePatchFile
+    ? patchBuild.patchBytes
+    : await defaultReadPatchBytes(targetPatchPath)
+  if (!readBackBytes || !bufferHasText(readBackBytes)) {
+    return {
+      ok: false,
+      hasDirty: true,
+      dirtyCount: porcelain.dirtyCount,
+      patchPath: null,
+      patchContent: '',
+      statusFingerprint,
+      detail: `Failed to read back written .patch backup (${targetPatchPath}) for replay verification; operation aborted so uncommitted work stays intact.`
     }
-  } else {
-    // Virtual/mocked test path not on disk: still validate via `git apply --stat -` through runner.
-    const statRes = await deps.runner.runGit(
-      input.worktreePath,
-      ['apply', '--stat', '-'],
-      8_000,
-      { wslDistro: input.wslDistro ?? undefined, stdin: patchBuild.patchBytes }
-    )
-    if (statRes.exitCode !== 0) {
-      const reason = statRes.stderr.trim() || statRes.stdout.trim() || `exit ${statRes.exitCode}`
-      return {
-        ok: false,
-        hasDirty: true,
-        dirtyCount: porcelain.dirtyCount,
-        patchPath: null,
-        patchContent: '',
-        statusFingerprint,
-        detail: `Generated .patch failed git apply validation (${reason}); operation aborted so uncommitted work stays intact.`
-      }
+  }
+
+  const runVerifyReplay = deps.verifyReplay ?? verifyIsolatedPatchReplay
+  const replayCheck = await runVerifyReplay({
+    worktreePath: input.worktreePath,
+    hostWorktreePath,
+    patchBytes: readBackBytes,
+    trackedEntries: porcelain.trackedEntries,
+    untrackedFiles: patchBuild.expandedUntrackedFiles,
+    wslDistro: input.wslDistro,
+    runner: deps.runner
+  })
+  if (!replayCheck.ok) {
+    return {
+      ok: false,
+      hasDirty: true,
+      dirtyCount: porcelain.dirtyCount,
+      patchPath: null,
+      patchContent: '',
+      statusFingerprint,
+      detail: `Backup patch replay verification failed (${replayCheck.detail}); operation aborted so uncommitted work stays intact.`
     }
   }
 
@@ -1190,6 +1216,10 @@ export async function archiveWorktree(
     runner: Pick<CommandRunner, 'runOrcaJson' | 'runGit'>
     now?: () => number
     writePatchFile?: (filePath: string, content: string) => Promise<void>
+    /** Optional in-lock live identity + `worktree ps` + tags-store verifier invoked before backup and immediately before `orca worktree rm`. */
+    verifyLiveBeforeRm?: () => Promise<{ ok: true } | { ok: false; detail: string }>
+    /** Test-only replay verifier override; production ALWAYS runs `verifyIsolatedPatchReplay`. */
+    verifyReplay?: typeof verifyIsolatedPatchReplay
   }
 ): Promise<ArchiveWorktreeResult> {
   const worktreeId = (input.worktreeId ?? '').trim()
@@ -1267,6 +1297,28 @@ export async function archiveWorktree(
       }
     }
 
+    if (deps.verifyLiveBeforeRm) {
+      try {
+        const liveCheck = await deps.verifyLiveBeforeRm()
+        if (!liveCheck.ok) {
+          return {
+            ok: false,
+            entry: null,
+            patchPath: null,
+            detail: liveCheck.detail
+          }
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err)
+        return {
+          ok: false,
+          entry: null,
+          patchPath: null,
+          detail: `Live worktree verification failed inside archive lock (${errMsg}); archive aborted for safety.`
+        }
+      }
+    }
+
     const headRes = await deps.runner.runGit(wtPath, ['rev-parse', 'HEAD'], 8_000, gitOpts)
     const headSha = headRes.exitCode === 0 ? parseOptionalString(headRes.stdout) : null
 
@@ -1316,7 +1368,8 @@ export async function archiveWorktree(
         },
         {
           runner: deps.runner,
-          writePatchFile: deps.writePatchFile
+          writePatchFile: deps.writePatchFile,
+          verifyReplay: deps.verifyReplay
         }
       )
       if (!backupRes.ok) {
@@ -1330,25 +1383,6 @@ export async function archiveWorktree(
       hasDirty = backupRes.hasDirty
       patchPath = backupRes.patchPath
       expectedStatusFingerprint = backupRes.statusFingerprint
-    }
-
-    // Re-verify working-tree content & status fingerprint immediately before pre-persisting & `rm --force`
-    // so edits (including in-place edits to already-modified files) made between backup and removal
-    // are never silently discarded.
-    if (hasDirty && expectedStatusFingerprint !== null) {
-      const recheckFp = await computeWorktreeContentFingerprint(
-        { worktreePath: wtPath, wslDistro: resolvedWslDistro },
-        deps.runner
-      )
-      if (!recheckFp.ok || recheckFp.fingerprint !== expectedStatusFingerprint) {
-        return {
-          ok: false,
-          entry: null,
-          patchPath,
-          detail:
-            'Worktree changed between backup and removal; archive aborted before --force to prevent silent data loss.'
-        }
-      }
     }
 
     const displayName = input.displayName?.trim() || branch
@@ -1399,6 +1433,72 @@ export async function archiveWorktree(
       }
     }
 
+    const rollbackPendingBeforeRm = async (): Promise<void> => {
+      try {
+        await saveArchivedWorktrees(deps.storage, existing)
+      } catch {
+        // Best-effort rollback when `orca worktree rm` was never invoked.
+      }
+    }
+
+    // Post-pending, pre-rm in-lock re-verification:
+    // 1. Re-verify live identity + `worktree ps` non-working occupancy + strict tags store.
+    // 2. Re-verify HEAD SHA matches `headSha` recorded in pendingEntry.
+    // 3. Strictly re-verify `computeWorktreeContentFingerprint` (fail-closed on disk/file read error).
+    if (deps.verifyLiveBeforeRm) {
+      try {
+        const liveCheck = await deps.verifyLiveBeforeRm()
+        if (!liveCheck.ok) {
+          await rollbackPendingBeforeRm()
+          return {
+            ok: false,
+            entry: null,
+            patchPath,
+            detail: liveCheck.detail
+          }
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err)
+        await rollbackPendingBeforeRm()
+        return {
+          ok: false,
+          entry: null,
+          patchPath,
+          detail: `Live worktree verification failed before removal (${errMsg}); archive aborted without removing worktree.`
+        }
+      }
+    }
+
+    const postPendingHeadRes = await deps.runner.runGit(wtPath, ['rev-parse', 'HEAD'], 8_000, gitOpts)
+    const postPendingHeadSha =
+      postPendingHeadRes.exitCode === 0 ? parseOptionalString(postPendingHeadRes.stdout) : null
+    if (postPendingHeadSha !== headSha) {
+      await rollbackPendingBeforeRm()
+      return {
+        ok: false,
+        entry: null,
+        patchPath,
+        detail: `Worktree HEAD changed after backup (${headSha?.slice(0, 8) ?? 'unknown'} -> ${postPendingHeadSha?.slice(0, 8) ?? 'unknown'}); archive aborted before removal.`
+      }
+    }
+
+    if (expectedStatusFingerprint !== null) {
+      const recheckFp = await computeWorktreeContentFingerprint(
+        { worktreePath: wtPath, wslDistro: resolvedWslDistro, requireOnDisk: hasDirty },
+        deps.runner
+      )
+      if (!recheckFp.ok || recheckFp.fingerprint !== expectedStatusFingerprint) {
+        await rollbackPendingBeforeRm()
+        const reason = recheckFp.ok ? 'worktree changed between backup and removal' : recheckFp.detail
+        return {
+          ok: false,
+          entry: null,
+          patchPath,
+          detail: `Worktree verification failed before removal (${reason}); archive aborted before --force to prevent silent data loss.`
+        }
+      }
+    }
+
     // HARD INVARIANT: Soft archive MUST NEVER pass `--delete-branch` to `orca worktree rm`.
     const rmArgs: string[] = [
       'worktree',
@@ -1414,28 +1514,28 @@ export async function archiveWorktree(
     rmArgs.push('--json')
 
     const hostWtPath = resolveHostFsPath(wtPath, resolvedWslDistro)
-    const existedOnDiskBeforeRm = await directoryExistsOnDisk(hostWtPath)
 
     try {
       await deps.runner.runOrcaJson<Record<string, unknown>>(rmArgs, 15_000)
     } catch (err) {
-      // Only roll back the pending archive record if we can POSITIVELY confirm the worktree is
-      // still registered (and still on disk if it existed locally). On timeout/ambiguous failure
-      // or vanished checkout, RETAIN the pending record so branch & patch metadata are never lost.
+      // STRICT ROLLBACK INVARIANT: Only roll back `pending: true` if BOTH:
+      //  (a) fresh `worktree list` confirms `worktreeId` is still registered, AND
+      //  (b) `fs.stat(hostWtPath)` positively succeeds with `isDirectory() === true`.
+      // If the directory does not exist, `fs.stat` fails/is unreadable, or registration vanished,
+      // RETAIN the `pending: true` archive record so branch & patch metadata are never lost.
       let confirmedStillPresent = false
       try {
-        const verifyList = await deps.runner.runOrcaJson<{ worktrees?: Array<{ id?: string }> }>(
-          ['worktree', 'list', '--json', '--environment', 'local'],
-          8_000
-        )
+        const [verifyList, dirStillExists] = await Promise.all([
+          deps.runner.runOrcaJson<{ worktrees?: Array<{ id?: string; path?: string }> }>(
+            ['worktree', 'list', '--json', '--environment', 'local'],
+            8_000
+          ),
+          directoryExistsOnDisk(hostWtPath)
+        ])
         const registered = Array.isArray(verifyList?.worktrees)
           ? verifyList.worktrees.some((w) => w.id === worktreeId)
           : false
-        if (registered) {
-          confirmedStillPresent = existedOnDiskBeforeRm
-            ? await directoryExistsOnDisk(hostWtPath)
-            : true
-        }
+        confirmedStillPresent = registered && dirStillExists
       } catch {
         confirmedStillPresent = false
       }

@@ -600,7 +600,7 @@ export function parseMergeTreeConflicts(
 
 function parseHeadSha(stdout: string): string | null {
   const raw = stdout.trim().split(/\r?\n/)[0]?.trim() ?? ''
-  return /^[0-9a-f]{7,64}$/i.test(raw) ? raw : null
+  return /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(raw) ? raw : null
 }
 
 function normalizePosixPathCaseSensitive(p: string): string {
@@ -716,18 +716,24 @@ async function checkSquashMsgExistsOnDisk(
   worktreePath: string,
   wslDistro: string | null | undefined,
   runner: Pick<CommandRunner, 'runGit'>
-): Promise<{ checkedOnDisk: boolean; exists: boolean }> {
+): Promise<{ status: 'exists' } | { status: 'absent' } | { status: 'unreadable'; reason: string }> {
   const hostWt = resolveHostFsPathForGit(worktreePath, wslDistro)
   if (!(await pathExistsOnDisk(hostWt))) {
-    return { checkedOnDisk: false, exists: false }
+    return {
+      status: 'unreadable',
+      reason: `parent worktree path is unreadable on host filesystem (${hostWt})`
+    }
   }
   const gpRes = await runner.runGit(worktreePath, ['rev-parse', '--git-path', 'SQUASH_MSG'], 8_000)
   if (gpRes.exitCode !== 0) {
-    return { checkedOnDisk: true, exists: false }
+    return {
+      status: 'unreadable',
+      reason: `git rev-parse --git-path SQUASH_MSG failed (${formatErrorSnippet(gpRes.stderr, gpRes.stdout)})`
+    }
   }
   const relOrAbs = gpRes.stdout.trim().split(/\r?\n/)[0]?.trim() ?? ''
   if (!relOrAbs) {
-    return { checkedOnDisk: true, exists: false }
+    return { status: 'unreadable', reason: 'git rev-parse --git-path SQUASH_MSG returned empty path' }
   }
   const wtWsl = detectWslTarget(worktreePath, wslDistro)
   let resolvedHost: string
@@ -741,28 +747,60 @@ async function checkSquashMsgExistsOnDisk(
   } else {
     resolvedHost = path.resolve(hostWt, relOrAbs)
   }
-  return { checkedOnDisk: true, exists: await pathExistsOnDisk(resolvedHost) }
+  try {
+    const parentGitDirStat = await fsp.stat(path.dirname(resolvedHost))
+    if (!parentGitDirStat.isDirectory()) {
+      return { status: 'unreadable', reason: `parent .git directory is not a directory (${path.dirname(resolvedHost)})` }
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    return { status: 'unreadable', reason: `parent .git directory is unreadable (${msg})` }
+  }
+  try {
+    await fsp.lstat(resolvedHost)
+    return { status: 'exists' }
+  } catch (err) {
+    const code = (err as { code?: string })?.code
+    if (code === 'ENOENT') {
+      return { status: 'absent' }
+    }
+    const msg = err instanceof Error ? err.message : String(err)
+    return { status: 'unreadable', reason: `failed to stat SQUASH_MSG (${msg})` }
+  }
 }
 
 async function detectPreExistingInProgressGitOps(
   parentPath: string,
   wslDistro: string | null | undefined,
   runner: Pick<CommandRunner, 'runGit'>
-): Promise<string[]> {
+): Promise<{ ops: string[]; unreadableReason: string | null }> {
   const [mergeHead, cherryPickHead, rebaseHead, squashMsg] = await Promise.all([
     runner.runGit(parentPath, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], 8_000),
     runner.runGit(parentPath, ['rev-parse', '-q', '--verify', 'CHERRY_PICK_HEAD'], 8_000),
     runner.runGit(parentPath, ['rev-parse', '-q', '--verify', 'REBASE_HEAD'], 8_000),
     checkSquashMsgExistsOnDisk(parentPath, wslDistro, runner)
   ])
-  const found: string[] = []
-  if (mergeHead.exitCode === 0 && parseHeadSha(mergeHead.stdout)) found.push('MERGE_HEAD')
+  const ops: string[] = []
+  if (mergeHead.exitCode === 0 && parseHeadSha(mergeHead.stdout)) ops.push('MERGE_HEAD')
   if (cherryPickHead.exitCode === 0 && parseHeadSha(cherryPickHead.stdout)) {
-    found.push('CHERRY_PICK_HEAD')
+    ops.push('CHERRY_PICK_HEAD')
   }
-  if (rebaseHead.exitCode === 0 && parseHeadSha(rebaseHead.stdout)) found.push('REBASE_HEAD')
-  if (squashMsg.exists) found.push('SQUASH_MSG')
-  return found
+  if (rebaseHead.exitCode === 0 && parseHeadSha(rebaseHead.stdout)) ops.push('REBASE_HEAD')
+  if (squashMsg.status === 'exists') ops.push('SQUASH_MSG')
+
+  if (mergeHead.exitCode !== 0 && mergeHead.exitCode !== 1) {
+    return { ops, unreadableReason: `unable to inspect MERGE_HEAD (${formatErrorSnippet(mergeHead.stderr, mergeHead.stdout)})` }
+  }
+  if (cherryPickHead.exitCode !== 0 && cherryPickHead.exitCode !== 1) {
+    return { ops, unreadableReason: `unable to inspect CHERRY_PICK_HEAD (${formatErrorSnippet(cherryPickHead.stderr, cherryPickHead.stdout)})` }
+  }
+  if (rebaseHead.exitCode !== 0 && rebaseHead.exitCode !== 1) {
+    return { ops, unreadableReason: `unable to inspect REBASE_HEAD (${formatErrorSnippet(rebaseHead.stderr, rebaseHead.stdout)})` }
+  }
+  if (squashMsg.status === 'unreadable') {
+    return { ops, unreadableReason: squashMsg.reason }
+  }
+  return { ops, unreadableReason: null }
 }
 
 export async function previewReintegrate(
@@ -975,9 +1013,36 @@ export async function previewReintegrate(
     return baseResult({ childDirtyCount, parentDirtyCount, childHeadSha, parentHeadSha })
   }
 
+  if (!childHeadSha || !parentHeadSha) {
+    return baseResult({ childDirtyCount, parentDirtyCount, childHeadSha, parentHeadSha })
+  }
+
+  // Verify exact branch refs before dry-run (blocks detached/mismatched parent HEAD or tag collision on child branch).
+  const [parentSymRes, childRefRes] = await Promise.all([
+    runner.runGit(parentPath, ['symbolic-ref', '-q', 'HEAD'], 8_000),
+    runner.runGit(parentPath, ['rev-parse', '--verify', `refs/heads/${childBranch}^{commit}`], 8_000)
+  ])
+  const expectedParentSym = `refs/heads/${parentBranch}`
+  const liveParentSym = parentSymRes.exitCode === 0 ? parentSymRes.stdout.trim() : ''
+  if (liveParentSym !== expectedParentSym) {
+    addBlock(
+      'git_error',
+      `Parent worktree HEAD symbolic ref mismatch (expected '${expectedParentSym}', got '${liveParentSym || 'detached/unknown'}').`
+    )
+    return baseResult({ childDirtyCount, parentDirtyCount, childHeadSha, parentHeadSha })
+  }
+  const childBranchRefSha = childRefRes.exitCode === 0 ? parseHeadSha(childRefRes.stdout) : null
+  if (!childBranchRefSha || childBranchRefSha.toLowerCase() !== childHeadSha.toLowerCase()) {
+    addBlock(
+      'git_error',
+      `Child branch ref 'refs/heads/${childBranch}' does not match child worktree HEAD (${childHeadSha.slice(0, 8)} vs ${childBranchRefSha?.slice(0, 8) ?? 'missing'}).`
+    )
+    return baseResult({ childDirtyCount, parentDirtyCount, childHeadSha, parentHeadSha })
+  }
+
   const revListRes = await runner.runGit(
     parentPath,
-    ['rev-list', '--left-right', '--count', `${parentBranch}...${childBranch}`],
+    ['rev-list', '--left-right', '--count', `${parentHeadSha}...${childHeadSha}`],
     10_000
   )
 
@@ -1020,9 +1085,10 @@ export async function previewReintegrate(
   let hasConflicts = false
   let conflictFiles: string[] = []
 
+  // Run dry-run against exact verified commit SHAs (never short branch names that could collide with tags).
   const mtRes = await runner.runGit(
     parentPath,
-    ['merge-tree', '--write-tree', parentBranch, childBranch],
+    ['merge-tree', '--write-tree', parentHeadSha, childHeadSha],
     15_000
   )
 
@@ -1032,7 +1098,7 @@ export async function previewReintegrate(
     hasConflicts = parsed.hasConflicts
     conflictFiles = parsed.conflictFiles
   } else if (isMergeTreeWriteTreeUnsupported(mtRes)) {
-    const mbRes = await runner.runGit(parentPath, ['merge-base', parentBranch, childBranch], 10_000)
+    const mbRes = await runner.runGit(parentPath, ['merge-base', parentHeadSha, childHeadSha], 10_000)
     const baseSha = mbRes.exitCode === 0 ? mbRes.stdout.trim().split(/\r?\n/)[0].trim() : ''
     if (!baseSha) {
       addBlock(
@@ -1042,7 +1108,7 @@ export async function previewReintegrate(
     } else {
       const legacyRes = await runner.runGit(
         parentPath,
-        ['merge-tree', baseSha, parentBranch, childBranch],
+        ['merge-tree', baseSha, parentHeadSha, childHeadSha],
         15_000
       )
       if (legacyRes.exitCode !== 0 && legacyRes.exitCode !== 1) {
@@ -1280,17 +1346,59 @@ export async function executeReintegrate(
 
   const parentPath = effectiveParent.path
 
-  // Pre-mutation guard: refuse to start merge/squash if parent already has an in-progress
-  // Git operation (MERGE_HEAD, SQUASH_MSG, CHERRY_PICK_HEAD, or REBASE_HEAD).
-  const preExistingOps = await detectPreExistingInProgressGitOps(
+  // Pre-mutation guard #1: re-verify parent symbolic ref, parent HEAD SHA, and child branch ref SHA
+  // immediately before mutating so neither branch moved nor collided with a tag.
+  const [liveParentSymRes, liveParentHeadCheck, liveChildRefCheck] = await Promise.all([
+    runner.runGit(parentPath, ['symbolic-ref', '-q', 'HEAD'], 8_000),
+    runner.runGit(parentPath, ['rev-parse', 'HEAD'], 8_000),
+    runner.runGit(parentPath, ['rev-parse', '--verify', `refs/heads/${resolvedChildBranch}^{commit}`], 8_000)
+  ])
+  const liveParentSym = liveParentSymRes.exitCode === 0 ? liveParentSymRes.stdout.trim() : ''
+  if (liveParentSym !== `refs/heads/${resolvedParentBranch}`) {
+    return fail(
+      'stale_preview',
+      `Parent worktree HEAD ref changed before merge (expected 'refs/heads/${resolvedParentBranch}', got '${liveParentSym || 'detached/unknown'}'). Re-run preview before merging.`,
+      { childBranch: resolvedChildBranch, parentBranch: resolvedParentBranch }
+    )
+  }
+  const liveParentHeadSha = liveParentHeadCheck.exitCode === 0 ? parseHeadSha(liveParentHeadCheck.stdout) : null
+  if (!liveParentHeadSha || liveParentHeadSha.toLowerCase() !== expectedParentHeadSha.toLowerCase()) {
+    return fail(
+      'stale_preview',
+      `Parent worktree HEAD changed before merge (expected ${expectedParentHeadSha.slice(0, 8)}, got ${liveParentHeadSha?.slice(0, 8) ?? 'unknown'}). Re-run preview before merging.`,
+      { childBranch: resolvedChildBranch, parentBranch: resolvedParentBranch }
+    )
+  }
+  const liveChildRefSha = liveChildRefCheck.exitCode === 0 ? parseHeadSha(liveChildRefCheck.stdout) : null
+  if (!liveChildRefSha || liveChildRefSha.toLowerCase() !== expectedChildHeadSha.toLowerCase()) {
+    return fail(
+      'stale_preview',
+      `Child branch ref 'refs/heads/${resolvedChildBranch}' changed before merge (expected ${expectedChildHeadSha.slice(0, 8)}, got ${liveChildRefSha?.slice(0, 8) ?? 'unknown'}). Re-run preview before merging.`,
+      { childBranch: resolvedChildBranch, parentBranch: resolvedParentBranch }
+    )
+  }
+
+  // Pre-mutation guard #2: refuse to start merge/squash if parent already has an in-progress
+  // Git operation (MERGE_HEAD, SQUASH_MSG, CHERRY_PICK_HEAD, or REBASE_HEAD) OR if `.git` metadata is unreadable.
+  const preExisting = await detectPreExistingInProgressGitOps(
     parentPath,
     effectiveParent.wslDistro,
     runner
   )
-  if (preExistingOps.length > 0) {
+  if (preExisting.ops.length > 0) {
     return fail(
       'git_error',
-      `Parent worktree already has an in-progress Git operation (${preExistingOps.join(', ')}); refusing to merge or modify existing Git state.`,
+      `Parent worktree already has an in-progress Git operation (${preExisting.ops.join(', ')}); refusing to merge or modify existing Git state.`,
+      {
+        childBranch: resolvedChildBranch,
+        parentBranch: resolvedParentBranch
+      }
+    )
+  }
+  if (preExisting.unreadableReason) {
+    return fail(
+      'git_error',
+      `Unable to verify parent .git state before merge (${preExisting.unreadableReason}); refusing to mutate parent worktree.`,
       {
         childBranch: resolvedChildBranch,
         parentBranch: resolvedParentBranch
@@ -1298,8 +1406,11 @@ export async function executeReintegrate(
     )
   }
 
+  // Merge strictly by exact verified 40-char commit SHA (never by short branch name that could collide with tags).
+  const targetCommitSha = expectedChildHeadSha
+
   if (mode === 'ff-only') {
-    const mergeRes = await runner.runGit(parentPath, ['merge', '--ff-only', resolvedChildBranch], 30_000)
+    const mergeRes = await runner.runGit(parentPath, ['merge', '--ff-only', targetCommitSha], 30_000)
     if (mergeRes.exitCode !== 0) {
       const combined = `${mergeRes.stderr}\n${mergeRes.stdout}`
       const code: ReintegrateBlockReasonCode = /not possible to fast-forward/i.test(combined)
@@ -1317,7 +1428,7 @@ export async function executeReintegrate(
   } else if (mode === 'merge') {
     const mergeRes = await runner.runGit(
       parentPath,
-      ['merge', '--no-ff', '--no-edit', resolvedChildBranch],
+      ['merge', '--no-ff', '--no-edit', targetCommitSha],
       30_000
     )
     if (mergeRes.exitCode !== 0) {
@@ -1328,7 +1439,7 @@ export async function executeReintegrate(
       const errSnippet = formatErrorSnippet(mergeRes.stderr, mergeRes.stdout)
 
       // Ownership-verified rollback: ONLY run `git merge --abort` if MERGE_HEAD equals the exact
-      // childHeadSha we just attempted to merge, and verify abort exit status before claiming recovery.
+      // verified targetCommitSha we just merged; if MERGE_HEAD check is unreadable, refuse rollback!
       const mergeHeadCheck = await runner.runGit(
         parentPath,
         ['rev-parse', '-q', '--verify', 'MERGE_HEAD'],
@@ -1340,9 +1451,9 @@ export async function executeReintegrate(
       if (mergeHeadCheck.exitCode === 0) {
         if (
           !liveMergeHead ||
-          liveMergeHead.toLowerCase() !== preview.childHeadSha.toLowerCase()
+          liveMergeHead.toLowerCase() !== targetCommitSha.toLowerCase()
         ) {
-          recoveryText = `AUTOMATIC ROLLBACK REFUSED (MERGE_HEAD ${liveMergeHead?.slice(0, 8) ?? 'unknown'} does not match expected child HEAD ${preview.childHeadSha.slice(0, 8)}). Inspect ${parentPath} manually before running 'git merge --abort'.`
+          recoveryText = `AUTOMATIC ROLLBACK REFUSED (MERGE_HEAD ${liveMergeHead?.slice(0, 8) ?? 'unknown'} does not match expected child HEAD ${targetCommitSha.slice(0, 8)}). Inspect ${parentPath} manually before running 'git merge --abort'.`
         } else {
           const abortRes = await runner.runGit(parentPath, ['merge', '--abort'], 15_000)
           if (abortRes.exitCode === 0) {
@@ -1352,6 +1463,8 @@ export async function executeReintegrate(
             recoveryText = `ROLLBACK FAILED (git merge --abort failed: ${abortErr}). Inspect and run 'git merge --abort' manually in ${parentPath}.`
           }
         }
+      } else if (mergeHeadCheck.exitCode !== 1) {
+        recoveryText = `AUTOMATIC ROLLBACK REFUSED (unable to read MERGE_HEAD state: ${formatErrorSnippet(mergeHeadCheck.stderr, mergeHeadCheck.stdout)}). Inspect ${parentPath} manually.`
       }
 
       return fail(
@@ -1376,29 +1489,28 @@ export async function executeReintegrate(
         checkSquashMsgExistsOnDisk(parentPath, effectiveParent.wslDistro, runner)
       ])
       const liveHead = liveHeadRes.exitCode === 0 ? parseHeadSha(liveHeadRes.stdout) : null
-      if (!liveHead || liveHead.toLowerCase() !== preview.parentHeadSha!.toLowerCase()) {
-        return `AUTOMATIC ROLLBACK REFUSED (parent HEAD changed from ${preview.parentHeadSha!.slice(0, 8)} to ${liveHead?.slice(0, 8) ?? 'unknown'}). Inspect ${parentPath} manually before resetting.`
+      if (!liveHead || liveHead.toLowerCase() !== expectedParentHeadSha.toLowerCase()) {
+        return `AUTOMATIC ROLLBACK REFUSED (parent HEAD changed from ${expectedParentHeadSha.slice(0, 8)} to ${liveHead?.slice(0, 8) ?? 'unknown'}). Inspect ${parentPath} manually before resetting.`
       }
       if (liveMergeHeadRes.exitCode === 0 && parseHeadSha(liveMergeHeadRes.stdout)) {
         return `AUTOMATIC ROLLBACK REFUSED (unexpected MERGE_HEAD present in ${parentPath}). Inspect ${parentPath} manually.`
+      }
+      if (liveMergeHeadRes.exitCode !== 0 && liveMergeHeadRes.exitCode !== 1) {
+        return `AUTOMATIC ROLLBACK REFUSED (unable to read MERGE_HEAD state in ${parentPath}). Inspect ${parentPath} manually.`
+      }
+      // Fail-closed ownership: NEVER fall back to dirty status when `.git` / SQUASH_MSG is unreadable!
+      if (squashMsgCheck.status === 'unreadable') {
+        return `AUTOMATIC ROLLBACK REFUSED (unable to verify SQUASH_MSG ownership: ${squashMsgCheck.reason}). Inspect ${parentPath} manually before running 'git reset --merge'.`
       }
       if (postStatus.exitCode !== 0) {
         return `ROLLBACK STATUS UNKNOWN (git status failed: ${formatErrorSnippet(postStatus.stderr, postStatus.stdout)}). Inspect ${parentPath} and run 'git reset --merge' if needed.`
       }
       const hasDirtyStatus = Boolean(postStatus.stdout.trim())
-      if (!hasDirtyStatus && !squashMsgCheck.exists) {
+      if (!hasDirtyStatus && squashMsgCheck.status === 'absent') {
         return 'parent worktree remained clean (no reset needed).'
       }
-      // Ownership check: on disk, SQUASH_MSG MUST exist (we verified it did not exist before our run);
-      // for virtual/mocked paths not on disk, require staged/unmerged porcelain entries (`X !== ' ' && X !== '?'`).
-      const hasStagedOrUnmerged = postStatus.stdout
-        .split(/\r?\n/)
-        .some((line) => line.length >= 2 && line[0] !== ' ' && line[0] !== '?')
-      const ownsSquashState = squashMsgCheck.checkedOnDisk
-        ? squashMsgCheck.exists
-        : hasStagedOrUnmerged
-      if (!ownsSquashState) {
-        return `AUTOMATIC ROLLBACK REFUSED (no SQUASH_MSG or staged squash state owned by this operation was detected; refusing to reset potential user edits). Inspect ${parentPath} manually.`
+      if (squashMsgCheck.status !== 'exists') {
+        return `AUTOMATIC ROLLBACK REFUSED (no SQUASH_MSG owned by this operation was found; refusing to reset potential user edits). Inspect ${parentPath} manually.`
       }
 
       const resetRes = await runner.runGit(parentPath, ['reset', '--merge'], 15_000)
@@ -1412,7 +1524,7 @@ export async function executeReintegrate(
       return 'parent worktree was cleanly restored.'
     }
 
-    const squashRes = await runner.runGit(parentPath, ['merge', '--squash', resolvedChildBranch], 30_000)
+    const squashRes = await runner.runGit(parentPath, ['merge', '--squash', targetCommitSha], 30_000)
     if (squashRes.exitCode !== 0) {
       const recoveryText = await rollbackSquashIfOwned()
       const combined = `${squashRes.stdout}\n${squashRes.stderr}`
