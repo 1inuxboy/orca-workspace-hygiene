@@ -1,0 +1,545 @@
+import * as fsp from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { assert, test } from 'orca/testing'
+import {
+  type ArchivedWorktreeEntry,
+  archiveWorktree,
+  loadArchivedWorktrees,
+  removeArchiveEntry,
+  restoreArchivedWorktree,
+  sanitizeArchiveBox,
+  saveArchivedWorktrees,
+  type SimpleKeyValueStore,
+  STORAGE_KEY_ARCHIVE_BOX
+} from './archive-store.ts'
+import { type CommandResult, NodeCommandRunner } from './cli.ts'
+
+function createMemoryStore(): SimpleKeyValueStore & { dump(): Record<string, unknown> } {
+  const map = new Map<string, unknown>()
+  return {
+    async get(key: string) {
+      return map.has(key) ? map.get(key) : null
+    },
+    async set(key: string, value: unknown) {
+      map.set(key, value)
+    },
+    dump() {
+      return Object.fromEntries(map.entries())
+    }
+  }
+}
+
+test('archiveWorktree refuses main root, working, remote, detached HEAD, and dirty without backupPatch', async () => {
+  const storage = createMemoryStore()
+  const calls: string[][] = []
+  const runner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      calls.push([...args])
+      return {} as T
+    },
+    async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
+      if (args[0] === 'rev-parse') return { stdout: 'abc1234\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'status') return { stdout: ' M src/index.ts\n', stderr: '', exitCode: 0 }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    }
+  }
+
+  const base = {
+    worktreeId: 'repo-1::/ws/demo/feat-a',
+    repoId: 'repo-1',
+    repoName: 'demo',
+    path: '/ws/demo/feat-a',
+    branch: 'feat/a',
+    displayName: 'feat-a',
+    isMainWorktree: false,
+    isWorking: false
+  }
+
+  const mainRes = await archiveWorktree({ ...base, isMainWorktree: true }, { storage, runner })
+  assert.equal(mainRes.ok, false)
+  assert.match(mainRes.detail, /main repository root/i)
+
+  const workingRes = await archiveWorktree({ ...base, isWorking: true }, { storage, runner })
+  assert.equal(workingRes.ok, false)
+  assert.match(workingRes.detail, /active worktree/i)
+
+  const remoteRes = await archiveWorktree({ ...base, isRemote: true }, { storage, runner })
+  assert.equal(remoteRes.ok, false)
+  assert.match(remoteRes.detail, /local worktrees/i)
+
+  for (const badBranch of ['', '(detached)', 'HEAD', '   ']) {
+    const detachedRes = await archiveWorktree({ ...base, branch: badBranch }, { storage, runner })
+    assert.equal(detachedRes.ok, false)
+    assert.match(detachedRes.detail, /detached/i)
+  }
+
+  const dirtyNoBackup = await archiveWorktree(
+    { ...base, dirtyCount: 1, backupPatch: false },
+    { storage, runner }
+  )
+  assert.equal(dirtyNoBackup.ok, false)
+  assert.match(dirtyNoBackup.detail, /uncommitted changes/i)
+
+  assert.equal(calls.length, 0, 'blocked archive attempts must never invoke orca worktree rm')
+  assert.deepEqual(await loadArchivedWorktrees(storage), [])
+})
+
+test('archiveWorktree preserves branch (NEVER --delete-branch), persists metadata, and restores + removes cleanly', async () => {
+  const storage = createMemoryStore()
+  const orcaCalls: string[][] = []
+  const nowTs = Date.UTC(2026, 11, 31, 6, 0, 0)
+
+  const runner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      orcaCalls.push([...args])
+      if (args[0] === 'worktree' && args[1] === 'rm') {
+        return { ok: true, branchDeleted: false } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'create') {
+        return {
+          worktree: {
+            id: 'repo-1::/ws/demo/feat-archive-restored',
+            path: '/ws/demo/feat-archive-restored',
+            branch: 'refs/heads/feat/archive-me'
+          }
+        } as T
+      }
+      return {} as T
+    },
+    async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
+      if (args[0] === 'rev-parse') return { stdout: 'deadbeef1234567890\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'status') return { stdout: '', stderr: '', exitCode: 0 }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    }
+  }
+
+  const archived = await archiveWorktree(
+    {
+      worktreeId: 'repo-1::/ws/demo/feat-archive',
+      repoName: 'demo',
+      repoRootPath: '/repos/demo',
+      path: '/ws/demo/feat-archive',
+      branch: 'refs/heads/feat/archive-me',
+      displayName: 'feat-archive',
+      parentWorktreeId: 'repo-1::/repos/demo',
+      isMainWorktree: false,
+      isWorking: false,
+      note: 'Paused while reviewing PR'
+    },
+    { storage, runner, now: () => nowTs }
+  )
+
+  assert.equal(archived.ok, true)
+  assert.ok(archived.entry)
+  assert.equal(archived.entry.repoId, 'repo-1')
+  assert.equal(archived.entry.branch, 'feat/archive-me')
+  assert.equal(archived.entry.headSha, 'deadbeef1234567890')
+  assert.equal(archived.entry.parentWorktreeId, 'repo-1::/repos/demo')
+  assert.equal(archived.entry.note, 'Paused while reviewing PR')
+  assert.equal(archived.entry.patchPath, null)
+  assert.equal(archived.entry.hadDirtyChanges, false)
+  assert.equal(archived.entry.archivedAt, nowTs)
+
+  assert.equal(orcaCalls.length, 1)
+  assert.deepEqual(orcaCalls[0], [
+    'worktree',
+    'rm',
+    '--worktree',
+    'id:repo-1::/ws/demo/feat-archive',
+    '--json'
+  ])
+  assert.equal(orcaCalls[0].includes('--delete-branch'), false, 'archive must NEVER pass --delete-branch')
+  assert.equal(orcaCalls[0].includes('--force'), false, 'clean archive does not need --force')
+
+  const loaded = await loadArchivedWorktrees(storage)
+  assert.equal(loaded.length, 1)
+  assert.equal(loaded[0].id, archived.entry.id)
+
+  const restored = await restoreArchivedWorktree(
+    { archiveId: archived.entry.id, newName: 'feat-archive-restored' },
+    { storage, runner }
+  )
+  assert.equal(restored.ok, true)
+  assert.equal(restored.restoredPath, '/ws/demo/feat-archive-restored')
+  assert.equal(restored.branch, 'feat/archive-me')
+  assert.equal(restored.patchReapplied, false)
+  assert.equal(restored.patchWarning, null)
+
+  assert.equal(orcaCalls.length, 2)
+  assert.deepEqual(orcaCalls[1], [
+    'worktree',
+    'create',
+    '--name',
+    'feat-archive-restored',
+    '--repo',
+    'id:repo-1',
+    '--branch',
+    'feat/archive-me',
+    '--base-branch',
+    'feat/archive-me',
+    '--parent-worktree',
+    'worktree:repo-1::/repos/demo',
+    '--json'
+  ])
+
+  assert.deepEqual(await loadArchivedWorktrees(storage), [])
+})
+
+test('archiveWorktree backs up dirty .patch before rm --force and preserves backup on rm failure', async () => {
+  const storage = createMemoryStore()
+  const writtenPatches = new Map<string, string>()
+  const orcaCalls: string[][] = []
+  let failRm = true
+
+  const runner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      orcaCalls.push([...args])
+      if (failRm) {
+        throw new Error('EBUSY locked by editor')
+      }
+      return { ok: true, branchDeleted: false } as T
+    },
+    async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
+      if (args[0] === 'rev-parse') return { stdout: '11223344\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'status') return { stdout: ' M src/app.ts\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'diff' && args[1] === 'HEAD') {
+        return {
+          stdout: 'diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-old\n+new\n',
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    }
+  }
+
+  const writePatchFile = async (filePath: string, content: string) => {
+    writtenPatches.set(filePath, content)
+  }
+
+  const failedArchive = await archiveWorktree(
+    {
+      worktreeId: 'repo-2::/ws/demo/dirty-wt',
+      repoId: 'repo-2',
+      repoName: 'demo',
+      path: '/ws/demo/dirty-wt',
+      branch: 'feat/dirty-work',
+      displayName: 'dirty-wt',
+      isMainWorktree: false,
+      isWorking: false,
+      dirtyCount: 1,
+      backupRoot: '/tmp/hygiene-backups'
+    },
+    { storage, runner, now: () => 1_700_000_000_000, writePatchFile }
+  )
+
+  assert.equal(failedArchive.ok, false)
+  assert.equal(failedArchive.entry, null)
+  assert.ok(failedArchive.patchPath, 'patch path must still be returned when rm fails')
+  assert.equal(writtenPatches.has(failedArchive.patchPath), true)
+  assert.equal(orcaCalls[0].includes('--force'), true)
+  assert.equal(orcaCalls[0].includes('--delete-branch'), false)
+  assert.deepEqual(await loadArchivedWorktrees(storage), [], 'failed rm must not add entry to archive box')
+
+  // Retry succeeds
+  failRm = false
+  const okArchive = await archiveWorktree(
+    {
+      worktreeId: 'repo-2::/ws/demo/dirty-wt',
+      repoId: 'repo-2',
+      repoName: 'demo',
+      path: '/ws/demo/dirty-wt',
+      branch: 'feat/dirty-work',
+      displayName: 'dirty-wt',
+      isMainWorktree: false,
+      isWorking: false,
+      dirtyCount: 1,
+      backupRoot: '/tmp/hygiene-backups'
+    },
+    { storage, runner, now: () => 1_700_000_001_000, writePatchFile }
+  )
+
+  assert.equal(okArchive.ok, true)
+  assert.ok(okArchive.entry)
+  assert.equal(okArchive.entry.hadDirtyChanges, true)
+  assert.ok(okArchive.entry.patchPath)
+  assert.equal(orcaCalls[1].includes('--delete-branch'), false)
+})
+
+test('restoreArchivedWorktree runs git apply --check before apply and never fails restore on patch conflict or missing parent', async () => {
+  const storage = createMemoryStore()
+  const entry: ArchivedWorktreeEntry = {
+    id: 'arch-1',
+    originalWorktreeId: 'repo-3::/ws/demo/feat-x',
+    repoId: 'repo-3',
+    repoName: 'demo',
+    repoRootPath: '/repos/demo',
+    originalPath: '/ws/demo/feat-x',
+    branch: 'feat/x',
+    headSha: 'aaa111',
+    parentWorktreeId: 'repo-3::/ws/demo/deleted-parent',
+    displayName: 'feat-x',
+    note: null,
+    archivedAt: 1_700_000_000_000,
+    patchPath: '/tmp/backups/feat-x.patch',
+    hadDirtyChanges: true,
+    environment: 'local'
+  }
+  await saveArchivedWorktrees(storage, [entry])
+
+  const orcaCalls: string[][] = []
+  const gitCalls: string[][] = []
+
+  const runner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      orcaCalls.push([...args])
+      if (args.includes('--parent-worktree')) {
+        throw new Error('Parent worktree not found')
+      }
+      return { path: '/ws/demo/feat-x-new', branch: 'feat/x' } as T
+    },
+    async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
+      gitCalls.push([...args])
+      if (args[0] === 'apply' && args[1] === '--check') {
+        return { stdout: '', stderr: 'error: patch failed: src/a.ts:1', exitCode: 1 }
+      }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    }
+  }
+
+  const res = await restoreArchivedWorktree(
+    { archiveId: 'arch-1', reapplyPatch: true },
+    {
+      storage,
+      runner,
+      readPatchFile: async () => 'diff --git a/src/a.ts b/src/a.ts\n'
+    }
+  )
+
+  assert.equal(res.ok, true, 'patch conflict must NOT fail worktree restore')
+  assert.equal(res.restoredPath, '/ws/demo/feat-x-new')
+  assert.equal(res.patchReapplied, false)
+  assert.ok(res.patchWarning && /patch check failed/i.test(res.patchWarning))
+  assert.equal(orcaCalls.length, 2, 'should retry with --no-parent when saved parent no longer exists')
+  assert.equal(orcaCalls[1].includes('--no-parent'), true)
+  assert.deepEqual(gitCalls, [['apply', '--check', '/tmp/backups/feat-x.patch']])
+  assert.deepEqual(await loadArchivedWorktrees(storage), [])
+})
+
+test('real temp git repo: archive dirty tracked + untracked changes to .patch, restore checkout, and reapply cleanly', async () => {
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'hygiene-archive-real-'))
+  const repoDir = path.join(tempRoot, 'repo')
+  const wtDir = path.join(tempRoot, 'wt-feat')
+  const restoredDir = path.join(tempRoot, 'wt-restored')
+  const backupDir = path.join(tempRoot, 'backups')
+
+  const realGit = new NodeCommandRunner()
+  const git = async (cwd: string, args: readonly string[]) => {
+    const res = await realGit.runGit(cwd, args, 15_000)
+    assert.equal(res.exitCode, 0, `git ${args.join(' ')} failed: ${res.stderr}`)
+    return res
+  }
+
+  try {
+    await fsp.mkdir(repoDir, { recursive: true })
+    await git(repoDir, ['init', '-b', 'main'])
+    await git(repoDir, ['config', 'user.email', 'test@example.com'])
+    await git(repoDir, ['config', 'user.name', 'Test User'])
+    await fsp.writeFile(path.join(repoDir, 'app.txt'), 'line 1\nline 2\n', 'utf8')
+    await git(repoDir, ['add', 'app.txt'])
+    await git(repoDir, ['commit', '-m', 'init'])
+
+    await git(repoDir, ['worktree', 'add', '-b', 'feat/soft-archive', wtDir, 'main'])
+    await fsp.writeFile(path.join(wtDir, 'app.txt'), 'line 1\nline 2 modified\n', 'utf8')
+    await fsp.writeFile(path.join(wtDir, 'notes.txt'), 'untracked draft\n', 'utf8')
+
+    const storage = createMemoryStore()
+    const runner = {
+      runGit: (cwd: string, args: readonly string[], timeoutMs?: number) =>
+        realGit.runGit(cwd, args, timeoutMs),
+      async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+        if (args[0] === 'worktree' && args[1] === 'rm') {
+          assert.equal(args.includes('--delete-branch'), false)
+          await git(repoDir, ['worktree', 'remove', '--force', wtDir])
+          return { ok: true, branchDeleted: false } as T
+        }
+        if (args[0] === 'worktree' && args[1] === 'create') {
+          const branchIdx = args.indexOf('--branch')
+          const branchName = args[branchIdx + 1]
+          await git(repoDir, ['worktree', 'add', restoredDir, branchName])
+          return { worktree: { path: restoredDir, branch: branchName } } as T
+        }
+        throw new Error(`Unexpected orca command: ${args.join(' ')}`)
+      }
+    }
+
+    const archived = await archiveWorktree(
+      {
+        worktreeId: `repo-real::${wtDir}`,
+        repoId: 'repo-real',
+        repoName: 'repo',
+        repoRootPath: repoDir,
+        path: wtDir,
+        branch: 'feat/soft-archive',
+        displayName: 'wt-feat',
+        isMainWorktree: false,
+        isWorking: false,
+        backupPatch: true,
+        backupRoot: backupDir
+      },
+      { storage, runner, now: () => 1_700_000_123_000 }
+    )
+
+    assert.equal(archived.ok, true)
+    assert.ok(archived.entry)
+    assert.ok(archived.patchPath)
+    assert.equal(archived.entry.hadDirtyChanges, true)
+
+    // Verify branch still exists even after checkout was removed.
+    const branchCheck = await git(repoDir, ['branch', '--list', 'feat/soft-archive'])
+    assert.match(branchCheck.stdout, /feat\/soft-archive/)
+
+    // Restore and reapply saved patch.
+    const restored = await restoreArchivedWorktree(
+      { archiveId: archived.entry.id, reapplyPatch: true },
+      { storage, runner }
+    )
+    assert.equal(restored.ok, true)
+    assert.equal(restored.patchReapplied, true)
+    assert.equal(restored.patchWarning, null)
+    assert.equal(restored.restoredPath, restoredDir)
+
+    const restoredApp = (await fsp.readFile(path.join(restoredDir, 'app.txt'), 'utf8')).replace(/\r\n/g, '\n')
+    const restoredNotes = (await fsp.readFile(path.join(restoredDir, 'notes.txt'), 'utf8')).replace(/\r\n/g, '\n')
+    assert.equal(restoredApp, 'line 1\nline 2 modified\n')
+    assert.equal(restoredNotes, 'untracked draft\n')
+  } finally {
+    await fsp.rm(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('archiveWorktree aborts cleanly if writePatchFile fails, and restoreArchivedWorktree honors reapplyPatch=false', async () => {
+  const storage = createMemoryStore()
+  const orcaCalls: string[][] = []
+  const gitCalls: string[][] = []
+
+  const runner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      orcaCalls.push([...args])
+      if (args[0] === 'worktree' && args[1] === 'create') {
+        return { path: '/ws/demo/restored-no-patch', branch: 'feat/p' } as T
+      }
+      return { ok: true } as T
+    },
+    async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
+      gitCalls.push([...args])
+      if (args[0] === 'rev-parse') return { stdout: '9999aaaa\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'status') return { stdout: ' M file.ts\n', stderr: '', exitCode: 0 }
+      if (args[0] === 'diff') return { stdout: 'diff --git a/file.ts b/file.ts\n', stderr: '', exitCode: 0 }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    }
+  }
+
+  const writeFail = await archiveWorktree(
+    {
+      worktreeId: 'repo-9::/ws/demo/feat-p',
+      repoName: 'demo',
+      path: '/ws/demo/feat-p',
+      branch: 'feat/p',
+      displayName: 'feat-p',
+      isMainWorktree: false,
+      isWorking: false,
+      backupPatch: true
+    },
+    {
+      storage,
+      runner,
+      writePatchFile: async () => {
+        throw new Error('ENOSPC no space left on device')
+      }
+    }
+  )
+
+  assert.equal(writeFail.ok, false)
+  assert.match(writeFail.detail, /archive aborted/i)
+  assert.equal(orcaCalls.length, 0, 'must not call orca worktree rm if patch write fails')
+
+  // Save an entry with patchPath and restore with reapplyPatch: false
+  await saveArchivedWorktrees(storage, [
+    {
+      id: 'arch-skip-patch',
+      originalWorktreeId: 'repo-9::/ws/demo/feat-p',
+      repoId: 'repo-9',
+      repoName: 'demo',
+      repoRootPath: '/repos/demo',
+      originalPath: '/ws/demo/feat-p',
+      branch: 'feat/p',
+      headSha: '9999aaaa',
+      parentWorktreeId: null,
+      displayName: 'feat-p',
+      note: null,
+      archivedAt: 1000,
+      patchPath: '/tmp/backups/feat-p.patch',
+      hadDirtyChanges: true,
+      environment: 'local'
+    }
+  ])
+
+  gitCalls.length = 0
+  const restored = await restoreArchivedWorktree(
+    { archiveId: 'arch-skip-patch', reapplyPatch: false },
+    { storage, runner }
+  )
+  assert.equal(restored.ok, true)
+  assert.equal(restored.patchReapplied, false)
+  assert.equal(restored.patchWarning, null)
+  assert.equal(gitCalls.length, 0, 'reapplyPatch=false must not invoke git apply')
+})
+
+test('sanitizeArchiveBox and removeArchiveEntry filter invalid entries, dedupe, and sort newest-first', async () => {
+  const storage = createMemoryStore()
+  await storage.set(STORAGE_KEY_ARCHIVE_BOX, [
+    null,
+    { id: 'bad-missing-branch', originalWorktreeId: 'x', originalPath: '/x' },
+    {
+      id: 'older',
+      originalWorktreeId: 'r::/a',
+      originalPath: '/a',
+      branch: 'refs/heads/feat/old',
+      archivedAt: 100
+    },
+    {
+      id: 'newer',
+      originalWorktreeId: 'r::/b',
+      originalPath: '/b',
+      branch: 'feat/new',
+      archivedAt: 500
+    },
+    {
+      id: 'newer',
+      originalWorktreeId: 'r::/dup',
+      originalPath: '/dup',
+      branch: 'feat/dup',
+      archivedAt: 999
+    }
+  ])
+
+  const loaded = await loadArchivedWorktrees(storage)
+  assert.equal(loaded.length, 2)
+  assert.equal(loaded[0].id, 'newer')
+  assert.equal(loaded[1].id, 'older')
+  assert.equal(loaded[1].branch, 'feat/old')
+  assert.deepEqual(sanitizeArchiveBox('not-an-array'), [])
+
+  const removed = await removeArchiveEntry(storage, 'older')
+  assert.equal(removed.ok, true)
+  assert.equal(removed.removed, true)
+  assert.equal(removed.entries.length, 1)
+  assert.equal(removed.entries[0].id, 'newer')
+
+  const missing = await removeArchiveEntry(storage, 'does-not-exist')
+  assert.equal(missing.ok, true)
+  assert.equal(missing.removed, false)
+  assert.equal(missing.entries.length, 1)
+})
