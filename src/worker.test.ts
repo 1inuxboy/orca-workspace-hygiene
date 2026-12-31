@@ -3698,4 +3698,80 @@ test('Codex R3 P1 #2: per-item batchDelete re-checks live ps/pin mid-batch, and 
     /Pinned/i
   )
   assert.equal(branchDriftRmCalls.length, 0)
+
+  // 5. Codex R5 P0: HygieneService.deleteWorktree({ backupPatchFirst: true }) MUST fail closed
+  //    on tracked `probe-dir/note.txt` + untracked `"probe-dir\\note.txt"` and NEVER call `rm --force`!
+  const realGit = new NodeCommandRunner()
+  const bslashRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-r5-del-bslash-'))
+  const bslashWt = path.join(bslashRoot, 'wt')
+  const bslashBackup = path.join(bslashRoot, 'backups')
+  try {
+    await fsp.mkdir(path.join(bslashWt, 'probe-dir'), { recursive: true })
+    await fsp.writeFile(path.join(bslashWt, 'probe-dir', 'note.txt'), 'tracked-v2\n', 'utf8')
+    const bslashRmCalls: string[][] = []
+    const bslashRunner: CommandRunner = {
+      async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+        if (args[0] === 'worktree' && args[1] === 'list') {
+          return {
+            worktrees: [
+              {
+                id: 'r1::bslash',
+                repoId: 'r1',
+                hostId: 'local',
+                path: bslashWt,
+                branch: 'refs/heads/feat/bslash',
+                isMainWorktree: false,
+                displayName: 'bslash'
+              }
+            ]
+          } as T
+        }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return {
+            worktrees: [
+              { worktreeId: 'r1::bslash', path: bslashWt, status: 'inactive', hostId: 'local', agents: [] }
+            ]
+          } as T
+        }
+        if (args[0] === 'worktree' && args[1] === 'rm') {
+          bslashRmCalls.push([...args])
+          return { ok: true } as T
+        }
+        return {} as T
+      },
+      async runGit(cwd, args, timeoutMs, options): Promise<CommandResult> {
+        if (args.includes('status')) {
+          return {
+            stdout: ' M probe-dir/note.txt\n?? "probe-dir\\\\note.txt"\n',
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        return realGit.runGit(cwd, args, timeoutMs, options)
+      },
+      async openFolder() {
+        return { ok: true, detail: 'ok' }
+      }
+    }
+    const bslashSvc = new HygieneService({
+      runner: bslashRunner,
+      storage: createMemoryStore(),
+      backupRoot: bslashBackup,
+      workspacesRoot: bslashRoot,
+      appDataRoot: bslashRoot,
+      getLocale: () => 'en'
+    })
+    await assert.rejects(
+      () =>
+        bslashSvc.deleteWorktree({
+          worktreeId: 'r1::bslash',
+          path: bslashWt,
+          backupPatchFirst: true
+        }),
+      /Unsafe Git path.*probe-dir\\note\.txt.*backslash/i
+    )
+    assert.equal(bslashRmCalls.length, 0, 'deleteWorktree MUST NEVER call rm --force on literal backslash path')
+  } finally {
+    await fsp.rm(bslashRoot, { recursive: true, force: true })
+  }
 })

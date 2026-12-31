@@ -15,6 +15,7 @@ import {
   saveArchivedWorktrees,
   type SimpleKeyValueStore,
   STORAGE_KEY_ARCHIVE_BOX,
+  validateGitRelativePath,
   verifyIsolatedPatchReplay
 } from './archive-store.ts'
 import { type CommandResult, NodeCommandRunner } from './cli.ts'
@@ -1612,4 +1613,110 @@ test('Codex R4 P0 #1 + P1 #2: status sequence [A, A+B, A+B] aborts before --forc
   assert.equal(symMismatchRes.ok, false)
   assert.match(symMismatchRes.detail, /branch HEAD ref mismatch/i)
   assert.equal(rmOnSymMismatch.length, 0)
+})
+
+test('Codex R5 P0: literal backslash in Git relative path (probe-dir\\note.txt vs probe-dir/note.txt) fails closed and never calls rm --force', async () => {
+  // 1. Direct validator rejects literal backslash, control chars, leading slash, drive prefix, and traversal
+  assert.equal(validateGitRelativePath('probe-dir/note.txt').ok, true)
+  assert.equal(validateGitRelativePath('probe-dir\\note.txt').ok, false)
+  assert.equal(validateGitRelativePath('a\0b').ok, false)
+  assert.equal(validateGitRelativePath('a\rb').ok, false)
+  assert.equal(validateGitRelativePath('a\nb').ok, false)
+  assert.equal(validateGitRelativePath('/etc/passwd').ok, false)
+  assert.equal(validateGitRelativePath('C:/evil.txt').ok, false)
+  assert.equal(validateGitRelativePath('../escape.txt').ok, false)
+  assert.equal(validateGitRelativePath('a/../b.txt').ok, false)
+  assert.equal(validateGitRelativePath('a//b.txt').ok, false)
+
+  // 2. Real Git repo with tracked `probe-dir/note.txt` + porcelain emitting `"probe-dir\\note.txt"`
+  //    MUST fail closed in exportLosslessDirtyPatch, verifyIsolatedPatchReplay, AND archiveWorktree (zero rm --force)!
+  const realGit = new NodeCommandRunner()
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-r5-bslash-'))
+  const repoDir = path.join(tmpRoot, 'repo')
+  const backupRoot = path.join(tmpRoot, 'backups')
+  const mustGit = async (cwd: string, args: readonly string[]) => {
+    const res = await realGit.runGit(cwd, args, 10_000)
+    assert.equal(res.exitCode, 0, `git ${args.join(' ')} failed: ${res.stderr}`)
+    return res.stdout.trim()
+  }
+
+  try {
+    await fsp.mkdir(path.join(repoDir, 'probe-dir'), { recursive: true })
+    await mustGit(repoDir, ['init'])
+    await mustGit(repoDir, ['config', 'user.email', 'test@example.com'])
+    await mustGit(repoDir, ['config', 'user.name', 'Test'])
+    await fsp.writeFile(path.join(repoDir, 'probe-dir', 'note.txt'), 'tracked-v1\n', 'utf8')
+    await mustGit(repoDir, ['add', '.'])
+    await mustGit(repoDir, ['commit', '-m', 'init'])
+    await mustGit(repoDir, ['branch', '-M', 'feat/bslash'])
+    await fsp.writeFile(path.join(repoDir, 'probe-dir', 'note.txt'), 'tracked-v2\n', 'utf8')
+
+    const rmCalls: string[][] = []
+    const collidingRunner = {
+      async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+        rmCalls.push([...args])
+        return { ok: true } as T
+      },
+      async runGit(
+        cwd: string,
+        args: readonly string[],
+        timeoutMs?: number,
+        options?: { wslDistro?: string | null; stdin?: string | Uint8Array; rawStdout?: boolean }
+      ): Promise<CommandResult> {
+        if (args.includes('status')) {
+          // Simulates POSIX Git porcelain with tracked `probe-dir/note.txt` + untracked root file literally named `probe-dir\note.txt`
+          return {
+            stdout: ' M probe-dir/note.txt\n?? "probe-dir\\\\note.txt"\n',
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        return realGit.runGit(cwd, args, timeoutMs, options)
+      }
+    }
+
+    const expRes = await exportLosslessDirtyPatch(
+      {
+        worktreePath: repoDir,
+        displayName: 'bslash-wt',
+        backupRoot,
+        reportedDirty: true
+      },
+      { runner: collidingRunner }
+    )
+    assert.equal(expRes.ok, false)
+    assert.match(expRes.detail, /Unsafe Git path.*probe-dir\\note\.txt.*backslash/i)
+
+    const archRes = await archiveWorktree(
+      {
+        worktreeId: `r1::${repoDir}`,
+        repoId: 'r1',
+        repoName: 'demo',
+        path: repoDir,
+        branch: 'feat/bslash',
+        displayName: 'bslash-wt',
+        isMainWorktree: false,
+        isWorking: false,
+        dirtyCount: 2,
+        backupRoot
+      },
+      { storage: createMemoryStore(), runner: collidingRunner }
+    )
+    assert.equal(archRes.ok, false)
+    assert.match(archRes.detail, /Unsafe Git path.*probe-dir\\note\.txt.*backslash/i)
+    assert.equal(rmCalls.length, 0, 'archiveWorktree MUST NEVER call rm --force on literal backslash path')
+
+    const directReplay = await verifyIsolatedPatchReplay({
+      worktreePath: repoDir,
+      hostWorktreePath: repoDir,
+      patchBytes: Buffer.from('', 'utf8'),
+      trackedEntries: [{ x: ' ', y: 'M', filePath: 'probe-dir\\note.txt' }],
+      untrackedFiles: [],
+      runner: realGit
+    })
+    assert.equal(directReplay.ok, false)
+    assert.match(directReplay.detail, /Unsafe baseline path rejected/i)
+  } finally {
+    await fsp.rm(tmpRoot, { recursive: true, force: true })
+  }
 })

@@ -144,6 +144,50 @@ type ParsedPorcelainStatus = {
   untrackedFiles: string[]
   dualStateFiles: string[]
   unmergedFiles: string[]
+  unsafePaths: string[]
+}
+
+/**
+ * Validates a Git-reported relative path. Git ALWAYS emits `/` as the directory separator on
+ * every platform, so ANY literal backslash (`\`), control char (`\0`/`\r`/`\n`), leading `/`,
+ * Windows drive prefix, or traversal segment (`.` / `..` / empty) is strictly rejected to prevent
+ * path aliasing (e.g. POSIX `probe-dir\note.txt` colliding with `probe-dir/note.txt`).
+ */
+export function validateGitRelativePath(
+  relPath: string,
+  options?: { allowTrailingSlash?: boolean }
+): { ok: true } | { ok: false; reason: string } {
+  if (!relPath) {
+    return { ok: false, reason: 'empty path' }
+  }
+  if (relPath.includes('\\')) {
+    return { ok: false, reason: 'contains literal backslash (\\)' }
+  }
+  if (relPath.includes('\0') || relPath.includes('\r') || relPath.includes('\n')) {
+    return { ok: false, reason: 'contains control character' }
+  }
+  if (relPath.startsWith('/')) {
+    return { ok: false, reason: 'leading slash (absolute path)' }
+  }
+  if (/^[a-zA-Z]:/.test(relPath)) {
+    return { ok: false, reason: 'Windows drive prefix' }
+  }
+  const trimmed =
+    options?.allowTrailingSlash && relPath.endsWith('/') ? relPath.slice(0, -1) : relPath
+  if (!trimmed) {
+    return { ok: false, reason: 'empty path' }
+  }
+  const segments = trimmed.split('/')
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..') {
+      return { ok: false, reason: `invalid path segment "${seg}"` }
+    }
+  }
+  return { ok: true }
+}
+
+function joinValidatedGitRelativePath(baseDir: string, relPath: string): string {
+  return path.join(baseDir, ...relPath.split('/'))
 }
 
 function normalizeBranchName(raw: string | null | undefined): string {
@@ -220,6 +264,7 @@ function parsePorcelainStatus(stdout: string): ParsedPorcelainStatus {
   const trackedEntries: ParsedTrackedEntry[] = []
   const dualStateFiles: string[] = []
   const unmergedFiles: string[] = []
+  const unsafePaths: string[] = []
   let dirtyCount = 0
   let trackedDirtyCount = 0
 
@@ -238,7 +283,20 @@ function parsePorcelainStatus(stdout: string): ParsedPorcelainStatus {
     }
     if (!filePath) continue
     dirtyCount += 1
-    if (x === '?' && y === '?') {
+
+    const isUntracked = x === '?' && y === '?'
+    const filePathCheck = validateGitRelativePath(filePath, { allowTrailingSlash: isUntracked })
+    if (!filePathCheck.ok) {
+      unsafePaths.push(`${filePath} (${filePathCheck.reason})`)
+    }
+    if (oldPath !== undefined) {
+      const oldPathCheck = validateGitRelativePath(oldPath)
+      if (!oldPathCheck.ok) {
+        unsafePaths.push(`${oldPath} (${oldPathCheck.reason})`)
+      }
+    }
+
+    if (isUntracked) {
       untrackedFiles.push(filePath)
       continue
     }
@@ -261,7 +319,8 @@ function parsePorcelainStatus(stdout: string): ParsedPorcelainStatus {
     trackedEntries,
     untrackedFiles,
     dualStateFiles,
-    unmergedFiles
+    unmergedFiles,
+    unsafePaths
   }
 }
 
@@ -280,9 +339,14 @@ async function expandUntrackedFiles(
       break
     }
     const rel = queue.shift()!
-    const cleanRel = rel.replace(/\/+$/, '')
+    const cleanRel = rel.endsWith('/') ? rel.slice(0, -1) : rel
     if (!cleanRel) continue
-    const full = path.join(worktreePath, cleanRel)
+    const pathCheck = validateGitRelativePath(cleanRel)
+    if (!pathCheck.ok) {
+      skipped.push(`${cleanRel} (${pathCheck.reason})`)
+      continue
+    }
+    const full = joinValidatedGitRelativePath(worktreePath, cleanRel)
     try {
       const st = await fsp.lstat(full)
       if (st.isSymbolicLink()) {
@@ -292,10 +356,23 @@ async function expandUntrackedFiles(
       if (st.isDirectory()) {
         const children = await fsp.readdir(full)
         for (const child of children) {
-          queue.push(path.posix.join(cleanRel.replace(/\\/g, '/'), child))
+          if (
+            !child ||
+            child === '.' ||
+            child === '..' ||
+            child.includes('\\') ||
+            child.includes('/') ||
+            child.includes('\0') ||
+            child.includes('\r') ||
+            child.includes('\n')
+          ) {
+            skipped.push(`${cleanRel}/${child} (unsafe directory entry name)`)
+            continue
+          }
+          queue.push(path.posix.join(cleanRel, child))
         }
       } else if (st.isFile()) {
-        files.push(cleanRel.replace(/\\/g, '/'))
+        files.push(cleanRel)
       } else {
         skipped.push(`${cleanRel} (non-regular file)`)
       }
@@ -329,13 +406,16 @@ function encodeGitBase85(buf: Uint8Array): string {
  * contain non-UTF-8 sequences or CR (`0x0d`), guaranteeing 100% byte-for-byte replay via `git apply`.
  */
 function buildUntrackedFileBinaryPatch(relPath: string, rawBuf: Uint8Array): string {
-  const normalizedPath = relPath.replace(/\\/g, '/')
+  const check = validateGitRelativePath(relPath)
+  if (!check.ok) {
+    throw new Error(`Unsafe Git relative path "${relPath}": ${check.reason}`)
+  }
   const deflated = zlib.deflateSync(rawBuf)
   const blobHeader = Buffer.from(`blob ${rawBuf.length}\0`, 'ascii')
   const sha = crypto.createHash('sha1').update(blobHeader).update(rawBuf).digest('hex')
 
   const lines: string[] = [
-    `diff --git a/${normalizedPath} b/${normalizedPath}`,
+    `diff --git a/${relPath} b/${relPath}`,
     'new file mode 100644',
     `index 0000000000000000000000000000000000000000..${sha}`,
     'GIT binary patch',
@@ -354,17 +434,20 @@ function buildUntrackedFileBinaryPatch(relPath: string, rawBuf: Uint8Array): str
 }
 
 function buildUntrackedFileUnifiedDiff(relPath: string, content: string): string {
-  const normalizedPath = relPath.replace(/\\/g, '/')
+  const check = validateGitRelativePath(relPath)
+  if (!check.ok) {
+    throw new Error(`Unsafe Git relative path "${relPath}": ${check.reason}`)
+  }
   const hasTrailingNewline = content.endsWith('\n')
   const body = hasTrailingNewline ? content.slice(0, -1) : content
   const lines = body.length === 0 && !hasTrailingNewline ? [] : body.split('\n')
 
   if (lines.length === 0) {
     return [
-      `diff --git a/${normalizedPath} b/${normalizedPath}`,
+      `diff --git a/${relPath} b/${relPath}`,
       'new file mode 100644',
       '--- /dev/null',
-      `+++ b/${normalizedPath}`,
+      `+++ b/${relPath}`,
       ''
     ].join('\n')
   }
@@ -375,10 +458,10 @@ function buildUntrackedFileUnifiedDiff(relPath: string, content: string): string
   }
 
   return [
-    `diff --git a/${normalizedPath} b/${normalizedPath}`,
+    `diff --git a/${relPath} b/${relPath}`,
     'new file mode 100644',
     '--- /dev/null',
-    `+++ b/${normalizedPath}`,
+    `+++ b/${relPath}`,
     `@@ -0,0 +1,${lines.length} @@`,
     ...hunkLines,
     ''
@@ -493,6 +576,10 @@ export async function verifyIsolatedPatchReplay(input: {
     }
 
     for (const relPath of baselinePaths) {
+      const pathCheck = validateGitRelativePath(relPath)
+      if (!pathCheck.ok) {
+        return { ok: false, detail: `Unsafe baseline path rejected ("${relPath}": ${pathCheck.reason})` }
+      }
       const catRes = await input.runner.runGit(
         input.worktreePath,
         ['cat-file', 'blob', `HEAD:${relPath}`],
@@ -501,7 +588,7 @@ export async function verifyIsolatedPatchReplay(input: {
       )
       if (catRes.exitCode === 0) {
         const blobBytes = catRes.stdoutBuffer ?? Buffer.from(catRes.stdout, 'utf8')
-        const dest = path.join(tmpDir, relPath)
+        const dest = joinValidatedGitRelativePath(tmpDir, relPath)
         await fsp.mkdir(path.dirname(dest), { recursive: true })
         await fsp.writeFile(dest, blobBytes)
       }
@@ -548,8 +635,12 @@ export async function verifyIsolatedPatchReplay(input: {
     }
 
     for (const relPath of expectedPresent) {
-      const liveFull = path.join(input.hostWorktreePath, relPath)
-      const replayedFull = path.join(tmpDir, relPath)
+      const pathCheck = validateGitRelativePath(relPath)
+      if (!pathCheck.ok) {
+        return { ok: false, detail: `Unsafe relative path rejected during replay ("${relPath}": ${pathCheck.reason})` }
+      }
+      const liveFull = joinValidatedGitRelativePath(input.hostWorktreePath, relPath)
+      const replayedFull = joinValidatedGitRelativePath(tmpDir, relPath)
       let liveBuf: Uint8Array
       let replayedBuf: Uint8Array
       try {
@@ -571,7 +662,11 @@ export async function verifyIsolatedPatchReplay(input: {
     }
 
     for (const relPath of expectedAbsent) {
-      const replayedFull = path.join(tmpDir, relPath)
+      const pathCheck = validateGitRelativePath(relPath)
+      if (!pathCheck.ok) {
+        return { ok: false, detail: `Unsafe deleted path rejected during replay ("${relPath}": ${pathCheck.reason})` }
+      }
+      const replayedFull = joinValidatedGitRelativePath(tmpDir, relPath)
       try {
         await fsp.lstat(replayedFull)
         return {
@@ -651,6 +746,12 @@ async function hashWorktreeStateFromPorcelain(
   porcelain: ParsedPorcelainStatus,
   requireOnDisk: boolean
 ): Promise<{ ok: true; fingerprint: string } | { ok: false; detail: string }> {
+  if (porcelain.unsafePaths.length > 0) {
+    return {
+      ok: false,
+      detail: `Unsafe Git path(s) rejected (${porcelain.unsafePaths.slice(0, 5).join(', ')})`
+    }
+  }
   if (porcelain.dirtyCount === 0 && !requireOnDisk) {
     return { ok: true, fingerprint: porcelainStdout }
   }
@@ -681,11 +782,18 @@ async function hashWorktreeStateFromPorcelain(
     paths.add(rel)
   }
   for (const rel of Array.from(paths).sort()) {
+    const pathCheck = validateGitRelativePath(rel)
+    if (!pathCheck.ok) {
+      return {
+        ok: false,
+        detail: `Unsafe Git path "${rel}" rejected during fingerprint verification (${pathCheck.reason})`
+      }
+    }
     hash.update('\0FILE\0')
     hash.update(rel, 'utf8')
     hash.update('\0')
     try {
-      const buf = await fsp.readFile(path.join(hostWorktreePath, rel))
+      const buf = await fsp.readFile(joinValidatedGitRelativePath(hostWorktreePath, rel))
       hash.update(sha256Hex(buf), 'ascii')
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -805,8 +913,13 @@ async function buildArchivePatchContent(
   const expanded = await expandUntrackedFiles(hostWorktreePath, porcelain.untrackedFiles)
   skippedFiles.push(...expanded.skipped)
   for (const relPath of expanded.files) {
+    const pathCheck = validateGitRelativePath(relPath)
+    if (!pathCheck.ok) {
+      skippedFiles.push(`${relPath} (${pathCheck.reason})`)
+      continue
+    }
     try {
-      const fullPath = path.join(hostWorktreePath, relPath)
+      const fullPath = joinValidatedGitRelativePath(hostWorktreePath, relPath)
       const st = await fsp.lstat(fullPath)
       if (!st.isFile()) {
         skippedFiles.push(`${relPath} (non-regular file)`)
@@ -889,6 +1002,19 @@ export async function exportLosslessDirtyPatch(
       patchContent: '',
       statusFingerprint: statusRes.stdout,
       detail: 'Working tree is clean.'
+    }
+  }
+
+  if (porcelain.unsafePaths.length > 0) {
+    const preview = porcelain.unsafePaths.slice(0, 5).join(', ')
+    return {
+      ok: false,
+      hasDirty: true,
+      dirtyCount: porcelain.dirtyCount,
+      patchPath: null,
+      patchContent: '',
+      statusFingerprint: '',
+      detail: `Unsafe Git path(s) detected (${preview}); refusing backup+removal to prevent path aliasing or data loss.`
     }
   }
 
