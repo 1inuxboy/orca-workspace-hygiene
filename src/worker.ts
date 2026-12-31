@@ -3,7 +3,8 @@
 // dynamic status bar updates, and pushes async disk-size updates.
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { type CommandRunner, NodeCommandRunner } from './cli.ts'
-import { DEFAULT_LOW_DISK_WARNING_GB, isLowFreeDisk } from './domain.ts'
+import { evaluateLowDiskGuard, resolveMinFreeDiskGB } from './disk-guard.ts'
+import { DEFAULT_LOW_DISK_WARNING_GB } from './domain.ts'
 import { HygieneService, type HygieneServiceOptions } from './hygiene-service.ts'
 import {
   detectFallbackSystemLocale,
@@ -277,17 +278,21 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { ...snapshot, reminder: remoteReminder }
     }
 
-    const lowDiskWarningGB =
-      typeof settings.lowDiskWarningGB === 'number'
-        ? settings.lowDiskWarningGB
-        : DEFAULT_LOW_DISK_WARNING_GB
-    const lowDiskWarningActive = isLowFreeDisk(snapshot.storage.freeDiskBytes, lowDiskWarningGB)
+    const lowDiskWarningGB = resolveMinFreeDiskGB({
+      lowDiskWarningGB:
+        typeof settings.lowDiskWarningGB === 'number'
+          ? settings.lowDiskWarningGB
+          : DEFAULT_LOW_DISK_WARNING_GB
+    })
+    const diskGuard = evaluateLowDiskGuard(snapshot.storage.freeDiskBytes, lowDiskWarningGB)
+    const lowDiskWarningActive = diskGuard.isLow
     const enrichedSnapshot: HygieneSnapshot = {
       ...snapshot,
       storage: {
         ...snapshot.storage,
         lowDiskWarningGB,
-        lowDiskWarningActive
+        lowDiskWarningActive,
+        diskGuard
       }
     }
 
@@ -618,6 +623,116 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   )
 
+  track(
+    orca.panels.handle('hygiene.previewReintegrate', async (input) => {
+      return service.previewReintegrateWorktree(input.worktreeId)
+    })
+  )
+
+  track(
+    orca.panels.handle('hygiene.executeReintegrate', async (input) => {
+      const result = await service.executeReintegrateWorktree(input)
+      if (result.ok) {
+        const refreshed = await service.scanFast({ forceRefresh: false })
+        const enriched = await evaluateAndSyncLocal(refreshed, { afterMutation: true })
+        orca.panels.post('hygiene.snapshotUpdated', enriched)
+      }
+      return result
+    })
+  )
+
+  track(
+    orca.panels.handle('hygiene.archiveWorktree', async (input) => {
+      const result = await service.archiveWorktreeById(input)
+      if (result.ok) {
+        const refreshed = await service.scanFast({ forceRefresh: false })
+        const enriched = await evaluateAndSyncLocal(refreshed, { afterMutation: true })
+        orca.panels.post('hygiene.snapshotUpdated', enriched)
+      }
+      return result
+    })
+  )
+
+  track(
+    orca.panels.handle('hygiene.restoreWorktree', async (input) => {
+      const result = await service.restoreArchivedWorktreeById(input)
+      if (result.ok) {
+        const refreshed = await service.scanFast({ forceRefresh: false })
+        const enriched = await evaluateAndSyncLocal(refreshed)
+        orca.panels.post('hygiene.snapshotUpdated', enriched)
+      }
+      return result
+    })
+  )
+
+  track(
+    orca.panels.handle('hygiene.removeArchiveEntry', async (input) => {
+      const result = await service.removeArchivedWorktreeEntry(input.archiveId)
+      if (result.removed && latestLocalSnapshot) {
+        const updated: HygieneSnapshot = {
+          ...latestLocalSnapshot,
+          archivedWorktrees: result.entries
+        }
+        latestLocalSnapshot = updated
+        orca.panels.post('hygiene.snapshotUpdated', updated)
+      }
+      return result
+    })
+  )
+
+  track(
+    orca.panels.handle('hygiene.addTag', async (input) => {
+      const result = await service.addTag(input.worktreeId, input.tag)
+      if (result.ok && latestLocalSnapshot) {
+        const updated: HygieneSnapshot = {
+          ...latestLocalSnapshot,
+          allTags: result.allTags,
+          worktrees: latestLocalSnapshot.worktrees.map((wt) =>
+            wt.id === input.worktreeId ? { ...wt, tags: result.tags } : wt
+          )
+        }
+        latestLocalSnapshot = updated
+        orca.panels.post('hygiene.snapshotUpdated', updated)
+      }
+      return result
+    })
+  )
+
+  track(
+    orca.panels.handle('hygiene.removeTag', async (input) => {
+      const result = await service.removeTag(input.worktreeId, input.tag)
+      if (latestLocalSnapshot) {
+        const updated: HygieneSnapshot = {
+          ...latestLocalSnapshot,
+          allTags: result.allTags,
+          worktrees: latestLocalSnapshot.worktrees.map((wt) =>
+            wt.id === input.worktreeId ? { ...wt, tags: result.tags } : wt
+          )
+        }
+        latestLocalSnapshot = updated
+        orca.panels.post('hygiene.snapshotUpdated', updated)
+      }
+      return result
+    })
+  )
+
+  track(
+    orca.panels.handle('hygiene.setPinned', async (input) => {
+      const result = await service.setPinned(input.worktreeId, input.pinned)
+      if (latestLocalSnapshot) {
+        const updated: HygieneSnapshot = {
+          ...latestLocalSnapshot,
+          worktrees: latestLocalSnapshot.worktrees.map((wt) =>
+            wt.id === input.worktreeId ? { ...wt, pinned: result.pinned } : wt
+          )
+        }
+        latestLocalSnapshot = updated
+        orca.panels.post('hygiene.snapshotUpdated', updated)
+      }
+      return result
+    })
+  )
+
   // Live settings subscription with graceful degradation on capability_denied or older hosts.
   if (orca.settings && typeof orca.settings.onDidChange === 'function') {
     try {
@@ -628,14 +743,17 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (disposed || !latestLocalSnapshot) return
           const locale = getActiveLocale()
           const persisted = await readPersistedReminder()
-          const lowDiskWarningGB =
-            typeof settings.lowDiskWarningGB === 'number'
-              ? settings.lowDiskWarningGB
-              : DEFAULT_LOW_DISK_WARNING_GB
-          const lowDiskWarningActive = isLowFreeDisk(
+          const lowDiskWarningGB = resolveMinFreeDiskGB({
+            lowDiskWarningGB:
+              typeof settings.lowDiskWarningGB === 'number'
+                ? settings.lowDiskWarningGB
+                : DEFAULT_LOW_DISK_WARNING_GB
+          })
+          const diskGuard = evaluateLowDiskGuard(
             latestLocalSnapshot.storage.freeDiskBytes,
             lowDiskWarningGB
           )
+          const lowDiskWarningActive = diskGuard.isLow
           const prevLowDiskGB = latestLocalSnapshot.storage.lowDiskWarningGB
           const prevLowDiskActive = latestLocalSnapshot.storage.lowDiskWarningActive
           latestLocalSnapshot = {
@@ -643,7 +761,8 @@ export default function activate(orca: OrcaWorkerApi): void {
             storage: {
               ...latestLocalSnapshot.storage,
               lowDiskWarningGB,
-              lowDiskWarningActive
+              lowDiskWarningActive,
+              diskGuard
             }
           }
           const reminder = evaluateDailyReminder({

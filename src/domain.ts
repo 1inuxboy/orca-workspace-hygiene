@@ -235,6 +235,7 @@ export function classifyWorktreeBucket(input: {
   aheadCount: number | null
   idleDays: number
   isRemote?: boolean
+  isSquashMerged?: boolean
 }): WorktreeBucket {
   if (input.isWorking) {
     return 'active'
@@ -246,7 +247,7 @@ export function classifyWorktreeBucket(input: {
     return input.idleDays >= DIRTY_ZOMBIE_IDLE_DAYS ? 'dirty_zombie' : 'active'
   }
   if (input.aheadCount > 0) {
-    return 'ahead_branch'
+    return input.isSquashMerged ? 'reclaimable' : 'ahead_branch'
   }
   return 'reclaimable'
 }
@@ -504,6 +505,7 @@ export function isBatchReclaimEligible(wt: WorktreeItem): boolean {
   return (
     !wt.isRemote &&
     !wt.isMainWorktree &&
+    !wt.pinned &&
     wt.bucket === 'reclaimable' &&
     wt.canDelete &&
     !wt.occupancy.isWorking
@@ -596,6 +598,8 @@ export function evaluateBatchDeleteGuard(
     isWorking: boolean
     dirtyCount: number | null
     aheadCount: number | null
+    pinned?: boolean
+    isSquashMerged?: boolean
   },
   locale: SupportedLocale = 'en'
 ): { allowed: boolean; reason: string | null } {
@@ -605,6 +609,9 @@ export function evaluateBatchDeleteGuard(
   }
   if (!input.existsInLiveList) {
     return { allowed: false, reason: m.batchWorktreeMissing }
+  }
+  if (input.pinned) {
+    return { allowed: false, reason: m.batchPinnedBlocked }
   }
   const baseGuard = evaluateDeleteGuard(
     {
@@ -625,7 +632,7 @@ export function evaluateBatchDeleteGuard(
       reason: m.batchDirtyBlocked(input.dirtyCount)
     }
   }
-  if (typeof input.aheadCount === 'number' && input.aheadCount > 0) {
+  if (typeof input.aheadCount === 'number' && input.aheadCount > 0 && !input.isSquashMerged) {
     return {
       allowed: false,
       reason: m.batchAheadBlocked(input.aheadCount)

@@ -35,6 +35,11 @@ import {
   type Tone
 } from 'orca'
 import {
+  evaluateLowDiskGuard,
+  evaluatePreOperationDiskGuard,
+  resolveMinFreeDiskGB
+} from './disk-guard.ts'
+import {
   computeSmartBatchPreselection,
   DEFAULT_LOW_DISK_WARNING_GB,
   formatBytes,
@@ -55,6 +60,7 @@ import {
 } from './i18n.ts'
 import type {
   AppDataDirEntry,
+  ArchivedWorktreeEntry,
   BatchDeleteItemStatus,
   BatchDeleteProgressEvent,
   BatchDeleteWorktreesResult,
@@ -64,6 +70,8 @@ import type {
   HygieneSnapshot,
   OrcaDatabaseEntry,
   PrunableWorktreeEntry,
+  ReintegrateMode,
+  ReintegratePreview,
   SizesUpdatedPayload,
   WorktreeBucket,
   WorktreeItem,
@@ -71,7 +79,7 @@ import type {
 } from './protocol.ts'
 
 type BucketFilter = 'all' | WorktreeBucket | 'conflict'
-type TabKey = 'worktrees' | 'radar' | 'storage'
+type TabKey = 'worktrees' | 'archive' | 'radar' | 'storage'
 type PendingDelete = {
   worktreeId: string
   path: string
@@ -80,6 +88,14 @@ type PendingDelete = {
   isRemote: boolean
   backupPatchFirst: boolean
   deleteBranch: boolean
+}
+type PendingArchive = {
+  worktreeId: string
+  displayName: string
+  branch: string
+  isDirty: boolean
+  note: string
+  backupPatch: boolean
 }
 type BannerNotice = {
   tone: Tone
@@ -120,6 +136,27 @@ const notice = atom<BannerNotice | null>(null)
 const ghostDetailsOpen = atom<boolean>(false)
 const ghostConfirmOpen = atom<boolean>(false)
 const ghostPruning = atom<boolean>(false)
+
+// v0.4: Tags & Pin UI state (local only).
+const selectedTagFilter = atom<string | null>(null)
+const tagEditorWorktreeId = atom<string | null>(null)
+const tagInputDraft = atom<string>('')
+
+// v0.4: Child-to-parent reintegration drawer state (local only).
+const reintegrateOpenId = atom<string | null>(null)
+const reintegrateLoading = atom<boolean>(false)
+const reintegratePreview = atom<ReintegratePreview | null>(null)
+const reintegrateError = atom<string | null>(null)
+const reintegrateMode = atom<ReintegrateMode>('ff-only')
+const reintegrateSquashMsg = atom<string>('')
+const reintegrateCleanupAfter = atom<boolean>(false)
+const reintegrateDeleteBranchAfter = atom<boolean>(false)
+const reintegrateRunning = atom<boolean>(false)
+
+// v0.4: Soft Archive Box UI state (local only).
+const pendingArchive = atom<PendingArchive | null>(null)
+const pendingRemoveArchiveId = atom<string | null>(null)
+const restoreReapplyPatchMap = atom<Record<string, boolean>>({})
 
 // Batch safe reclaim state (local + reclaimable bucket only).
 const batchSelectedIds = atom<Record<string, boolean>>({})
@@ -432,6 +469,14 @@ function switchEnvironment(nextEnv: string): Promise<void> {
   if (read(batchRunning)) return Promise.resolve()
   set(selectedEnvironment, nextEnv)
   set(bucketFilter, 'all')
+  set(selectedTagFilter, null)
+  set(tagEditorWorktreeId, null)
+  set(tagInputDraft, '')
+  set(reintegrateOpenId, null)
+  set(reintegratePreview, null)
+  set(reintegrateError, null)
+  set(pendingArchive, null)
+  set(pendingRemoveArchiveId, null)
   set(pendingDelete, null)
   set(pendingCacheClean, null)
   set(expandedDirtyIds, {})
@@ -439,6 +484,251 @@ function switchEnvironment(nextEnv: string): Promise<void> {
   set(ghostConfirmOpen, false)
   resetBatchState()
   return runScan(false, undefined, nextEnv)
+}
+
+async function handleTogglePin(wt: WorktreeItem): Promise<void> {
+  if (read(busyTargetId) !== null || read(batchRunning)) return
+  const m = getMessages(currentLocale())
+  const nextPinned = !Boolean(wt.pinned)
+  set(busyTargetId, `pin:${wt.id}`)
+  try {
+    await plugin.request('hygiene.setPinned', { worktreeId: wt.id, pinned: nextPinned })
+    set(notice, {
+      tone: 'accent',
+      title: m.pinUpdatedTitle(nextPinned),
+      detail: `${wt.repoName} / ${wt.displayName}`
+    })
+  } catch (err) {
+    set(notice, {
+      tone: 'danger',
+      title: m.tagActionFailedTitle,
+      detail: err instanceof Error ? err.message : String(err)
+    })
+  } finally {
+    set(busyTargetId, null)
+  }
+}
+
+async function handleAddTag(worktreeId: string): Promise<void> {
+  const raw = read(tagInputDraft).trim()
+  if (!raw || read(busyTargetId) !== null) return
+  const m = getMessages(currentLocale())
+  set(busyTargetId, `tag:${worktreeId}`)
+  try {
+    const res = await plugin.request('hygiene.addTag', { worktreeId, tag: raw })
+    if (res.added) {
+      set(tagInputDraft, '')
+      set(tagEditorWorktreeId, null)
+      set(notice, {
+        tone: 'success',
+        title: m.tagAddedTitle(res.added),
+        detail: res.tags.map((t) => `#${t}`).join(' ')
+      })
+    }
+  } catch (err) {
+    set(notice, {
+      tone: 'danger',
+      title: m.tagActionFailedTitle,
+      detail: err instanceof Error ? err.message : String(err)
+    })
+  } finally {
+    set(busyTargetId, null)
+  }
+}
+
+async function handleRemoveTag(worktreeId: string, tag: string): Promise<void> {
+  if (read(busyTargetId) !== null) return
+  const m = getMessages(currentLocale())
+  set(busyTargetId, `tag:${worktreeId}`)
+  try {
+    await plugin.request('hygiene.removeTag', { worktreeId, tag })
+    if (read(selectedTagFilter) === tag) {
+      set(selectedTagFilter, null)
+    }
+  } catch (err) {
+    set(notice, {
+      tone: 'danger',
+      title: m.tagActionFailedTitle,
+      detail: err instanceof Error ? err.message : String(err)
+    })
+  } finally {
+    set(busyTargetId, null)
+  }
+}
+
+async function openReintegrateDrawer(wt: WorktreeItem): Promise<void> {
+  if (read(reintegrateOpenId) === wt.id) {
+    set(reintegrateOpenId, null)
+    set(reintegratePreview, null)
+    set(reintegrateError, null)
+    return
+  }
+  set(pendingDelete, null)
+  set(pendingArchive, null)
+  set(reintegrateOpenId, wt.id)
+  set(reintegrateLoading, true)
+  set(reintegratePreview, null)
+  set(reintegrateError, null)
+  set(reintegrateSquashMsg, '')
+  set(reintegrateCleanupAfter, false)
+  set(reintegrateDeleteBranchAfter, false)
+  try {
+    const preview = await plugin.request('hygiene.previewReintegrate', { worktreeId: wt.id })
+    if (read(reintegrateOpenId) !== wt.id) return
+    set(reintegratePreview, preview)
+    const defaultMode: ReintegrateMode = preview.supportedModes.includes('ff-only')
+      ? 'ff-only'
+      : preview.supportedModes.includes('merge')
+        ? 'merge'
+        : 'squash'
+    set(reintegrateMode, defaultMode)
+  } catch (err) {
+    if (read(reintegrateOpenId) !== wt.id) return
+    set(reintegrateError, err instanceof Error ? err.message : String(err))
+  } finally {
+    if (read(reintegrateOpenId) === wt.id) {
+      set(reintegrateLoading, false)
+    }
+  }
+}
+
+async function confirmExecuteReintegrate(worktreeId: string): Promise<void> {
+  if (read(reintegrateRunning) || read(busyTargetId) !== null) return
+  const m = getMessages(currentLocale())
+  set(reintegrateRunning, true)
+  set(busyTargetId, `reintegrate:${worktreeId}`)
+  try {
+    const mode = read(reintegrateMode)
+    const squashMessage = read(reintegrateSquashMsg).trim()
+    const cleanupChildAfterMerge = read(reintegrateCleanupAfter)
+    const deleteChildBranch = cleanupChildAfterMerge && read(reintegrateDeleteBranchAfter)
+    const payload: {
+      worktreeId: string
+      mode: ReintegrateMode
+      squashMessage?: string
+      cleanupChildAfterMerge: boolean
+      deleteChildBranch: boolean
+    } = {
+      worktreeId,
+      mode,
+      cleanupChildAfterMerge,
+      deleteChildBranch
+    }
+    if (mode === 'squash' && squashMessage) {
+      payload.squashMessage = squashMessage
+    }
+    const res = await plugin.request('hygiene.executeReintegrate', payload)
+    if (res.ok) {
+      set(reintegrateOpenId, null)
+      set(reintegratePreview, null)
+      set(notice, {
+        tone: 'success',
+        title: m.reintegrateSuccessTitle,
+        detail: res.detail
+      })
+    } else {
+      set(notice, {
+        tone: 'warning',
+        title: m.reintegrateFailedTitle,
+        detail: res.detail
+      })
+    }
+  } catch (err) {
+    set(notice, {
+      tone: 'danger',
+      title: m.reintegrateFailedTitle,
+      detail: err instanceof Error ? err.message : String(err)
+    })
+  } finally {
+    set(reintegrateRunning, false)
+    set(busyTargetId, null)
+  }
+}
+
+async function confirmArchiveWorktree(): Promise<void> {
+  const target = read(pendingArchive)
+  if (!target || read(busyTargetId) !== null) return
+  const m = getMessages(currentLocale())
+  set(busyTargetId, `archive:${target.worktreeId}`)
+  try {
+    const res = await plugin.request('hygiene.archiveWorktree', {
+      worktreeId: target.worktreeId,
+      note: target.note.trim() || null,
+      backupPatch: target.backupPatch
+    })
+    if (res.ok) {
+      set(pendingArchive, null)
+      set(notice, {
+        tone: 'success',
+        title: m.archiveSuccessTitle,
+        detail: res.detail
+      })
+    } else {
+      set(notice, {
+        tone: 'warning',
+        title: m.archiveFailedTitle,
+        detail: res.detail
+      })
+    }
+  } catch (err) {
+    set(notice, {
+      tone: 'danger',
+      title: m.archiveFailedTitle,
+      detail: err instanceof Error ? err.message : String(err)
+    })
+  } finally {
+    set(busyTargetId, null)
+  }
+}
+
+async function handleRestoreArchive(entry: ArchivedWorktreeEntry): Promise<void> {
+  if (read(busyTargetId) !== null) return
+  const m = getMessages(currentLocale())
+  const reapplyMap = read(restoreReapplyPatchMap)
+  const reapplyPatch = entry.patchPath ? (reapplyMap[entry.id] ?? true) : false
+  set(busyTargetId, `restore:${entry.id}`)
+  try {
+    const res = await plugin.request('hygiene.restoreWorktree', {
+      archiveId: entry.id,
+      reapplyPatch
+    })
+    set(notice, {
+      tone: res.ok ? (res.patchWarning ? 'warning' : 'success') : 'danger',
+      title: res.ok ? m.restoreSuccessTitle : m.restoreFailedTitle,
+      detail: res.patchWarning ? `${res.detail} (${res.patchWarning})` : res.detail
+    })
+  } catch (err) {
+    set(notice, {
+      tone: 'danger',
+      title: m.restoreFailedTitle,
+      detail: err instanceof Error ? err.message : String(err)
+    })
+  } finally {
+    set(busyTargetId, null)
+  }
+}
+
+async function confirmRemoveArchiveEntry(archiveId: string): Promise<void> {
+  if (read(busyTargetId) !== null) return
+  const m = getMessages(currentLocale())
+  set(busyTargetId, `rm-archive:${archiveId}`)
+  try {
+    await plugin.request('hygiene.removeArchiveEntry', { archiveId })
+    set(pendingRemoveArchiveId, null)
+    set(notice, {
+      tone: 'neutral',
+      title: m.removeArchiveSuccessTitle,
+      detail: archiveId
+    })
+  } catch (err) {
+    set(notice, {
+      tone: 'danger',
+      title: m.archiveFailedTitle,
+      detail: err instanceof Error ? err.message : String(err)
+    })
+  } finally {
+    set(busyTargetId, null)
+  }
 }
 
 async function confirmPruneGhosts(entries: readonly PrunableWorktreeEntry[]): Promise<void> {
@@ -574,6 +864,14 @@ export function setup(ctx: PanelContext): void {
   scanRequestSeq = 0
   set(batchRunning, false)
   set(languageSetting, 'auto')
+  set(selectedTagFilter, null)
+  set(tagEditorWorktreeId, null)
+  set(tagInputDraft, '')
+  set(reintegrateOpenId, null)
+  set(reintegratePreview, null)
+  set(reintegrateError, null)
+  set(pendingArchive, null)
+  set(pendingRemoveArchiveId, null)
   resetBatchState()
 
   const refreshLanguageSetting = (): void => {
@@ -708,10 +1006,12 @@ function BucketChip(props: {
 function WorktreeCard(props: {
   wt: WorktreeItem
   scanningSizes: boolean
+  freeDiskBytes?: number | null
+  lowDiskThresholdGB?: number
   batchSelectable?: boolean
   locale: SupportedLocale
 }) {
-  const { wt, scanningSizes, batchSelectable, locale } = props
+  const { wt, scanningSizes, freeDiskBytes, lowDiskThresholdGB, batchSelectable, locale } = props
   const m = getMessages(locale)
   const meta = bucketMeta(wt.bucket, locale)
   const isExpanded = Boolean(read(expandedDirtyIds)[wt.id])
@@ -720,6 +1020,14 @@ function WorktreeCard(props: {
   const detail = read(dirtyDetails)[wt.id]
   const currentPending = read(pendingDelete)
   const isConfirming = currentPending?.worktreeId === wt.id
+  const currentArchive = read(pendingArchive)
+  const isConfirmingArchive = currentArchive?.worktreeId === wt.id
+  const isReintegrateOpen = read(reintegrateOpenId) === wt.id
+  const isReintegrateLoading = isReintegrateOpen && read(reintegrateLoading)
+  const currentReintegratePreview = isReintegrateOpen ? read(reintegratePreview) : null
+  const currentReintegrateErr = isReintegrateOpen ? read(reintegrateError) : null
+  const isReintegrateBusy = read(reintegrateRunning)
+  const isTagEditorOpen = read(tagEditorWorktreeId) === wt.id
   const busyId = read(busyTargetId)
   const isBatchBusy = read(batchRunning)
   const isThisBusy = busyId === wt.id
@@ -727,6 +1035,10 @@ function WorktreeCard(props: {
   const isSelected = Boolean(batchSelectable && read(batchSelectedIds)[wt.id])
   const itemBatchStatus = read(batchItemStatuses)[wt.id]
   const itemBatchError = read(batchItemErrors)[wt.id]
+  const wtTags = wt.tags ?? []
+  const preMergeDiskWarn = isReintegrateOpen
+    ? evaluatePreOperationDiskGuard('reintegrate', freeDiskBytes, lowDiskThresholdGB)
+    : null
 
   const sizeLabel = wt.isRemote
     ? m.sizeUnknownLabel
@@ -801,6 +1113,11 @@ function WorktreeCard(props: {
               <>
                 {wt.isMainWorktree ? <Badge tone="neutral">{m.mainRootBadge}</Badge> : null}
                 {!wt.isMainWorktree ? <Badge tone={meta.tone}>{meta.label}</Badge> : null}
+                {wt.pinned ? <Badge tone="accent">{m.pinnedBadge}</Badge> : null}
+                {wt.isSquashMerged ? <Badge tone="success">{m.squashMergedBadge}</Badge> : null}
+                {wt.isRemote && wt.remoteCleanup?.eligible ? (
+                  <Badge tone="success">{m.remoteCandidateBadge}</Badge>
+                ) : null}
                 {wt.occupancy.conflict ? <Badge tone="danger">{m.conflictBadge}</Badge> : null}
               </>
             )}
@@ -816,6 +1133,7 @@ function WorktreeCard(props: {
 
       <Row gap="xs" wrap align="center">
         <Badge tone="neutral">{wt.branch}</Badge>
+        {wt.wslDistro ? <Badge tone="neutral">{m.wslBadge(wt.wslDistro)}</Badge> : null}
         <Text size="xs" muted>
           {m.sizeAndIdleDays(sizeLabel, wt.idleDays)}
         </Text>
@@ -828,12 +1146,63 @@ function WorktreeCard(props: {
             {dirtyCount !== null && dirtyCount > 0 ? (
               <Badge tone="warning">{`Dirty ${dirtyCount}`}</Badge>
             ) : null}
-            {aheadCount !== null && aheadCount > 0 ? (
+            {aheadCount !== null && aheadCount > 0 && !wt.isSquashMerged ? (
               <Badge tone="neutral">{`Ahead +${aheadCount}`}</Badge>
             ) : null}
           </>
         )}
       </Row>
+
+      {!wt.isRemote && (wtTags.length > 0 || isTagEditorOpen) ? (
+        <Row gap="xs" wrap align="center">
+          {wtTags.map((tag) => (
+            <Button
+              key={`${wt.id}-tag-${tag}`}
+              size="xs"
+              variant="outline"
+              disabled={isAnyBusy}
+              tooltip={m.removeTagAria(tag)}
+              onPress={() => handleRemoveTag(wt.id, tag)}
+            >
+              {`#${tag} ×`}
+            </Button>
+          ))}
+          {isTagEditorOpen ? (
+            <>
+              <Box grow minWidth={110}>
+                <Input
+                  label={m.tagInputPlaceholder}
+                  labelHidden
+                  placeholder={m.tagInputPlaceholder}
+                  value={read(tagInputDraft)}
+                  disabled={isAnyBusy}
+                  onChange={(v) => set(tagInputDraft, v)}
+                />
+              </Box>
+              <Button
+                size="xs"
+                variant="solid"
+                tone="accent"
+                disabled={isAnyBusy || !read(tagInputDraft).trim()}
+                onPress={() => handleAddTag(wt.id)}
+              >
+                {m.tagSaveBtn}
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={isAnyBusy}
+                onPress={() => {
+                  set(tagEditorWorktreeId, null)
+                  set(tagInputDraft, '')
+                }}
+              >
+                {m.cancelBtn}
+              </Button>
+            </>
+          ) : null}
+        </Row>
+      ) : null}
 
       <Text size="xs" muted truncate>
         {explanation.text}
@@ -859,8 +1228,8 @@ function WorktreeCard(props: {
       </Text>
 
       <Row justify="between" align="center" wrap gap="xs">
-        <Row gap="xs" wrap align="center">
-          {!wt.isRemote ? (
+        {!wt.isRemote ? (
+          <Row gap="xs" wrap align="center">
             <Button
               size="xs"
               variant="ghost"
@@ -870,22 +1239,80 @@ function WorktreeCard(props: {
             >
               {m.openBtn}
             </Button>
-          ) : null}
-          {!wt.isRemote && dirtyCount !== null && dirtyCount > 0 ? (
-            <Button
-              size="xs"
-              variant="ghost"
-              icon="file-text"
-              tooltip={m.dirtyDetailTooltip}
-              onPress={() => toggleDirtyDetail(wt)}
-            >
-              {isExpanded ? m.collapseDiffBtn : m.dirtyCountBtn(dirtyCount)}
-            </Button>
-          ) : null}
-        </Row>
+            {dirtyCount !== null && dirtyCount > 0 ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                icon="file-text"
+                tooltip={m.dirtyDetailTooltip}
+                onPress={() => toggleDirtyDetail(wt)}
+              >
+                {isExpanded ? m.collapseDiffBtn : m.dirtyCountBtn(dirtyCount)}
+              </Button>
+            ) : null}
+            {!wt.isMainWorktree ? (
+              <>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  icon="star"
+                  tone={wt.pinned ? 'accent' : 'neutral'}
+                  disabled={isAnyBusy}
+                  onPress={() => handleTogglePin(wt)}
+                >
+                  {wt.pinned ? m.unpinBtn : m.pinBtn}
+                </Button>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={isAnyBusy}
+                  onPress={() => {
+                    set(tagEditorWorktreeId, isTagEditorOpen ? null : wt.id)
+                    set(tagInputDraft, '')
+                  }}
+                >
+                  {m.addTagBtn}
+                </Button>
+              </>
+            ) : null}
+          </Row>
+        ) : null}
 
         {wt.canDelete ? (
           <Row gap="xs" wrap align="center">
+            {!wt.isRemote && !wt.isMainWorktree ? (
+              <>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  icon="branch"
+                  disabled={isAnyBusy}
+                  onPress={() => openReintegrateDrawer(wt)}
+                >
+                  {m.mergeParentBtn}
+                </Button>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  icon="package"
+                  disabled={isAnyBusy}
+                  onPress={() => {
+                    set(pendingDelete, null)
+                    set(reintegrateOpenId, null)
+                    set(pendingArchive, {
+                      worktreeId: wt.id,
+                      displayName: wt.displayName,
+                      branch: wt.branch,
+                      isDirty: (dirtyCount ?? 0) > 0,
+                      note: '',
+                      backupPatch: true
+                    })
+                  }}
+                >
+                  {m.archiveBtn}
+                </Button>
+              </>
+            ) : null}
             {!wt.isRemote && dirtyCount !== null && dirtyCount > 0 ? (
               <Button
                 size="xs"
@@ -937,6 +1364,188 @@ function WorktreeCard(props: {
           </Text>
         )}
       </Row>
+
+      {isReintegrateOpen ? (
+        <Box padding="xs" radius="sm" background="muted" gap="xs">
+          <Text size="xs" weight="semibold">
+            {m.reintegratePanelTitle}
+          </Text>
+          {isReintegrateLoading ? (
+            <Spinner label={m.reintegrateLoadingSpinner} />
+          ) : currentReintegrateErr ? (
+            <Text size="xs" tone="danger">
+              {currentReintegrateErr}
+            </Text>
+          ) : currentReintegratePreview ? (
+            <Stack gap="xs">
+              {currentReintegratePreview.parentBranch ? (
+                <Text size="xs">
+                  {m.reintegrateTargetLine(
+                    currentReintegratePreview.childBranch,
+                    currentReintegratePreview.parentBranch,
+                    currentReintegratePreview.aheadCount,
+                    currentReintegratePreview.behindCount
+                  )}
+                </Text>
+              ) : null}
+
+              {preMergeDiskWarn?.shouldWarn && typeof freeDiskBytes === 'number' ? (
+                <Stack gap="xs">
+                  <Row gap="xs" align="center" wrap>
+                    <Badge tone={preMergeDiskWarn.severity === 'critical' ? 'danger' : 'warning'}>
+                      {m.preOpLowDiskTitle}
+                    </Badge>
+                    <Text
+                      size="xs"
+                      tone={preMergeDiskWarn.severity === 'critical' ? 'danger' : 'warning'}
+                    >
+                      {m.preOpLowDiskDesc(
+                        formatBytes(freeDiskBytes, { locale }),
+                        preMergeDiskWarn.thresholdGB
+                      )}
+                    </Text>
+                  </Row>
+                </Stack>
+              ) : null}
+
+              {currentReintegratePreview.hasConflicts ? (
+                <Stack gap="xs">
+                  <Text size="xs" tone="danger" weight="medium">
+                    {m.reintegrateConflictAlert(currentReintegratePreview.conflictFiles.length)}
+                  </Text>
+                  {currentReintegratePreview.conflictFiles.slice(0, 8).map((file) => (
+                    <Text key={file} size="xs" tone="danger" truncate>
+                      {`! ${file}`}
+                    </Text>
+                  ))}
+                </Stack>
+              ) : currentReintegratePreview.ok ? (
+                <Text size="xs" tone="success">
+                  {m.reintegrateCleanDryRun}
+                </Text>
+              ) : null}
+
+              {currentReintegratePreview.blockedReasons.map((reason, idx) => (
+                <Text key={`${reason.code}-${idx}`} size="xs" tone="warning">
+                  {reason.message}
+                </Text>
+              ))}
+
+              {currentReintegratePreview.ok && !currentReintegratePreview.hasConflicts ? (
+                <Stack gap="xs">
+                  <Select
+                    label={m.reintegrateModeLabel}
+                    value={read(reintegrateMode)}
+                    disabled={isReintegrateBusy}
+                    onChange={(val) => set(reintegrateMode, val as ReintegrateMode)}
+                    options={[
+                      ...(currentReintegratePreview.canFastForward
+                        ? [{ value: 'ff-only', label: m.reintegrateModeFfOnly }]
+                        : []),
+                      { value: 'merge', label: m.reintegrateModeMerge },
+                      { value: 'squash', label: m.reintegrateModeSquash }
+                    ]}
+                  />
+                  {read(reintegrateMode) === 'squash' ? (
+                    <Input
+                      label={m.reintegrateSquashMsgPlaceholder}
+                      labelHidden
+                      placeholder={m.reintegrateSquashMsgPlaceholder}
+                      value={read(reintegrateSquashMsg)}
+                      disabled={isReintegrateBusy}
+                      onChange={(val) => set(reintegrateSquashMsg, val)}
+                    />
+                  ) : null}
+                  <Checkbox
+                    label={m.reintegrateCleanupAfterLabel}
+                    checked={read(reintegrateCleanupAfter)}
+                    disabled={isReintegrateBusy}
+                    onChange={(checked) => set(reintegrateCleanupAfter, checked)}
+                  />
+                  {read(reintegrateCleanupAfter) ? (
+                    <Checkbox
+                      label={m.reintegrateDeleteBranchAfterLabel}
+                      checked={read(reintegrateDeleteBranchAfter)}
+                      disabled={isReintegrateBusy}
+                      onChange={(checked) => set(reintegrateDeleteBranchAfter, checked)}
+                    />
+                  ) : null}
+                </Stack>
+              ) : null}
+
+              <Row gap="xs">
+                {currentReintegratePreview.ok && !currentReintegratePreview.hasConflicts ? (
+                  <Button
+                    size="xs"
+                    variant="solid"
+                    tone="accent"
+                    disabled={isAnyBusy || isReintegrateBusy}
+                    onPress={() => confirmExecuteReintegrate(wt.id)}
+                  >
+                    {isReintegrateBusy ? m.reintegrateExecutingBtn : m.reintegrateExecuteBtn}
+                  </Button>
+                ) : null}
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={isReintegrateBusy}
+                  onPress={() => {
+                    set(reintegrateOpenId, null)
+                    set(reintegratePreview, null)
+                  }}
+                >
+                  {m.cancelBtn}
+                </Button>
+              </Row>
+            </Stack>
+          ) : null}
+        </Box>
+      ) : null}
+
+      {isConfirmingArchive && currentArchive ? (
+        <Callout tone="accent" title={m.confirmArchiveTitle(wt.displayName)}>
+          <Stack gap="xs">
+            <Text size="xs">{m.confirmArchiveDesc(wt.branch)}</Text>
+            <Input
+              label={m.archiveNotePlaceholder}
+              labelHidden
+              placeholder={m.archiveNotePlaceholder}
+              value={currentArchive.note}
+              disabled={isAnyBusy}
+              onChange={(val) => set(pendingArchive, { ...currentArchive, note: val })}
+            />
+            {currentArchive.isDirty ? (
+              <Checkbox
+                label={m.archiveBackupPatchLabel}
+                checked={currentArchive.backupPatch}
+                disabled={isAnyBusy}
+                onChange={(checked) =>
+                  set(pendingArchive, { ...currentArchive, backupPatch: checked })
+                }
+              />
+            ) : null}
+            <Row gap="xs">
+              <Button
+                size="xs"
+                variant="solid"
+                tone="accent"
+                disabled={isAnyBusy}
+                onPress={() => confirmArchiveWorktree()}
+              >
+                {busyId === `archive:${wt.id}` ? m.archivingBtn : m.confirmArchiveBtn}
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={isAnyBusy}
+                onPress={() => set(pendingArchive, null)}
+              >
+                {m.cancelBtn}
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : null}
 
       {isExpanded ? (
         <Box padding="xs" radius="sm" background="muted" gap="xs">
@@ -1043,6 +1652,172 @@ function WorktreeCard(props: {
         </Callout>
       ) : null}
     </Box>
+  )
+}
+
+function ArchiveTab(props: { data: HygieneSnapshot; locale: SupportedLocale }) {
+  const { data, locale } = props
+  const m = getMessages(locale)
+  const entries = data.archivedWorktrees ?? []
+  const busyId = read(busyTargetId)
+  const isAnyBusy = busyId !== null || read(batchRunning)
+  const confirmingRemoveId = read(pendingRemoveArchiveId)
+  const reapplyMap = read(restoreReapplyPatchMap)
+
+  if (data.isRemote) {
+    return (
+      <EmptyState
+        icon="package"
+        title={m.archiveBoxEmptyTitle}
+        description={m.archiveBoxHeaderNote}
+      >
+        <Button size="xs" variant="outline" onPress={() => switchEnvironment('local')}>
+          {m.switchToLocalBtn}
+        </Button>
+      </EmptyState>
+    )
+  }
+
+  const thresholdGB = resolveMinFreeDiskGB({
+    lowDiskWarningGB: data.storage.lowDiskWarningGB ?? DEFAULT_LOW_DISK_WARNING_GB
+  })
+  const restoreDiskWarn = evaluatePreOperationDiskGuard(
+    'restore',
+    data.storage.freeDiskBytes,
+    thresholdGB
+  )
+
+  return (
+    <Stack gap="xs">
+      <Text size="xs" muted>
+        {m.archiveBoxHeaderNote}
+      </Text>
+
+      {restoreDiskWarn.shouldWarn && typeof data.storage.freeDiskBytes === 'number' ? (
+        <Callout
+          tone={restoreDiskWarn.severity === 'critical' ? 'danger' : 'warning'}
+          title={m.preOpLowDiskTitle}
+        >
+          <Text size="xs">
+            {m.preOpLowDiskDesc(
+              formatBytes(data.storage.freeDiskBytes, { locale }),
+              restoreDiskWarn.thresholdGB
+            )}
+          </Text>
+        </Callout>
+      ) : null}
+
+      {entries.length === 0 ? (
+        <EmptyState
+          icon="package"
+          title={m.archiveBoxEmptyTitle}
+          description={m.archiveBoxEmptyDesc}
+        />
+      ) : (
+        entries.map((entry) => {
+          const isRestoring = busyId === `restore:${entry.id}`
+          const isConfirmingRemove = confirmingRemoveId === entry.id
+          const reapplyChecked = reapplyMap[entry.id] ?? true
+          return (
+            <Box key={entry.id} border padding="sm" radius="md" background="card" gap="xs">
+              <Row justify="between" align="center" gap="xs">
+                <Box grow minWidth={0}>
+                  <Text size="sm" weight="semibold" truncate>
+                    {`${entry.repoName} / ${entry.displayName}`}
+                  </Text>
+                </Box>
+                <Box shrink={false}>
+                  <Row gap="xs" align="center">
+                    <Badge tone="success">{m.archiveBranchPreservedBadge}</Badge>
+                    {entry.patchPath ? (
+                      <Badge tone="warning">{m.archivePatchBackedBadge}</Badge>
+                    ) : null}
+                  </Row>
+                </Box>
+              </Row>
+
+              <Row gap="xs" wrap align="center">
+                <Badge tone="neutral">{entry.branch}</Badge>
+                {entry.headSha ? (
+                  <Text size="xs" muted>
+                    {entry.headSha.slice(0, 7)}
+                  </Text>
+                ) : null}
+                <Text size="xs" muted>
+                  {formatClockTime(entry.archivedAt)}
+                </Text>
+              </Row>
+
+              {entry.note ? (
+                <Text size="xs" muted>
+                  {entry.note}
+                </Text>
+              ) : null}
+
+              {entry.patchPath ? (
+                <Checkbox
+                  label={m.archiveReapplyPatchLabel}
+                  checked={reapplyChecked}
+                  disabled={isAnyBusy}
+                  onChange={(checked) =>
+                    set(restoreReapplyPatchMap, { ...reapplyMap, [entry.id]: checked })
+                  }
+                />
+              ) : null}
+
+              <Row justify="between" align="center" gap="xs">
+                <Button
+                  size="xs"
+                  variant="solid"
+                  tone="accent"
+                  icon="upload"
+                  disabled={isAnyBusy}
+                  onPress={() => handleRestoreArchive(entry)}
+                >
+                  {isRestoring ? m.restoringBtn : m.restoreBtn}
+                </Button>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  tone="neutral"
+                  disabled={isAnyBusy}
+                  onPress={() => set(pendingRemoveArchiveId, entry.id)}
+                >
+                  {m.removeArchiveEntryBtn}
+                </Button>
+              </Row>
+
+              {isConfirmingRemove ? (
+                <Callout tone="warning" title={m.confirmRemoveArchiveTitle(entry.displayName)}>
+                  <Stack gap="xs">
+                    <Text size="xs">{m.confirmRemoveArchiveDesc(entry.branch)}</Text>
+                    <Row gap="xs">
+                      <Button
+                        size="xs"
+                        variant="solid"
+                        tone="warning"
+                        disabled={isAnyBusy}
+                        onPress={() => confirmRemoveArchiveEntry(entry.id)}
+                      >
+                        {m.confirmRemoveArchiveBtn}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={isAnyBusy}
+                        onPress={() => set(pendingRemoveArchiveId, null)}
+                      >
+                        {m.cancelBtn}
+                      </Button>
+                    </Row>
+                  </Stack>
+                </Callout>
+              ) : null}
+            </Box>
+          )
+        })
+      )}
+    </Stack>
   )
 }
 
@@ -1771,11 +2546,12 @@ export default function Panel() {
   const envOptions = read(knownEnvironments)
   const rawQuery = read(searchQuery)
   const query = rawQuery.trim().toLowerCase()
+  const activeTagFilter = read(selectedTagFilter)
   const currentNotice = read(notice)
   const isBatchBusy = read(batchRunning)
   const currentBatchResult = read(batchResult)
 
-  const hasActiveFilter = currentBucket !== 'all' || query.length > 0
+  const hasActiveFilter = currentBucket !== 'all' || query.length > 0 || activeTagFilter !== null
 
   const filteredWorktrees = data
     ? sortWorktrees(
@@ -1789,17 +2565,39 @@ export default function Panel() {
           ) {
             return false
           }
+          if (activeTagFilter && !(wt.tags ?? []).includes(activeTagFilter)) {
+            return false
+          }
           if (!query) return true
           return (
             wt.repoName.toLowerCase().includes(query) ||
             wt.displayName.toLowerCase().includes(query) ||
             wt.branch.toLowerCase().includes(query) ||
-            wt.path.toLowerCase().includes(query)
+            wt.path.toLowerCase().includes(query) ||
+            (wt.tags ?? []).some((t) => t.toLowerCase().includes(query))
           )
         }),
         currentSort
       )
     : []
+
+  const topDiskThresholdGB = data
+    ? resolveMinFreeDiskGB({
+        lowDiskWarningGB: data.storage.lowDiskWarningGB ?? DEFAULT_LOW_DISK_WARNING_GB
+      })
+    : DEFAULT_LOW_DISK_WARNING_GB
+  const topDiskGuard =
+    data && !data.isRemote
+      ? (data.storage.diskGuard ?? evaluateLowDiskGuard(data.storage.freeDiskBytes, topDiskThresholdGB))
+      : null
+  const showTopLowDiskBanner = Boolean(
+    data &&
+      !data.isRemote &&
+      currentTab !== 'storage' &&
+      topDiskGuard &&
+      (data.storage.lowDiskWarningActive ?? topDiskGuard.isLow) &&
+      typeof data.storage.freeDiskBytes === 'number'
+  )
 
   return (
     <Stack gap="sm">
@@ -1901,6 +2699,43 @@ export default function Panel() {
             </Callout>
           ) : null}
 
+          {showTopLowDiskBanner && topDiskGuard && typeof data.storage.freeDiskBytes === 'number' ? (
+            <Box
+              key="top-low-disk-banner"
+              border={topDiskGuard.isCritical ? 'danger' : 'warning'}
+              padding="xs"
+              radius="sm"
+              background="muted"
+            >
+              <Row justify="between" align="center" gap="xs">
+                <Box grow minWidth={0}>
+                  <Text
+                    size="xs"
+                    weight="medium"
+                    tone={topDiskGuard.isCritical ? 'danger' : 'warning'}
+                    truncate
+                  >
+                    {m.topLowDiskBannerTitle(
+                      formatBytes(data.storage.freeDiskBytes, { locale }),
+                      topDiskGuard.thresholdGB,
+                      topDiskGuard.isCritical
+                    )}
+                  </Text>
+                </Box>
+                <Box shrink={false}>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    tone={topDiskGuard.isCritical ? 'danger' : 'warning'}
+                    onPress={() => set(activeTab, 'storage')}
+                  >
+                    {m.topLowDiskBannerBtn}
+                  </Button>
+                </Box>
+              </Row>
+            </Box>
+          ) : null}
+
           {!err && !data.isRemote && data.reminder?.visible ? (
             <DailyReminderBanner
               reminder={data.reminder}
@@ -1920,10 +2755,19 @@ export default function Panel() {
             <Tab value="worktrees" label={m.tabWorktreesLabel(data.counts.total)} icon="layers">
               <Stack gap="xs">
                 {data.isRemote ? (
-                  <Box padding="xs" radius="sm" background="muted">
+                  <Box padding="xs" radius="sm" background="muted" gap="xs">
                     <Text size="xs" muted>
                       {m.remoteDegradationNotice(data.environment)}
                     </Text>
+                    {data.remoteCleanup ? (
+                      <Text size="xs" muted>
+                        {data.remoteCleanup.previewSupported
+                          ? m.remotePreviewActiveNotice(data.remoteCleanup.reclaimableCandidateCount)
+                          : data.remoteCleanup.previewWarning
+                            ? m.remotePreviewFallbackNotice(data.remoteCleanup.previewWarning)
+                            : ''}
+                      </Text>
+                    ) : null}
                   </Box>
                 ) : null}
 
@@ -2044,6 +2888,7 @@ export default function Panel() {
                       disabled={isBatchBusy}
                       onPress={() => {
                         selectBucket('all')
+                        set(selectedTagFilter, null)
                         set(searchQuery, '')
                       }}
                     >
@@ -2051,6 +2896,34 @@ export default function Panel() {
                     </Button>
                   ) : null}
                 </Row>
+
+                {!data.isRemote && (data.allTags?.length ?? 0) > 0 ? (
+                  <Row gap="xs" wrap align="center">
+                    <Button
+                      size="xs"
+                      variant={activeTagFilter === null ? 'solid' : 'ghost'}
+                      tone={activeTagFilter === null ? 'accent' : 'neutral'}
+                      disabled={isBatchBusy}
+                      onPress={() => set(selectedTagFilter, null)}
+                    >
+                      {m.allTagsChip}
+                    </Button>
+                    {(data.allTags ?? []).map((entry) => (
+                      <Button
+                        key={`filter-tag-${entry.tag}`}
+                        size="xs"
+                        variant={activeTagFilter === entry.tag ? 'solid' : 'ghost'}
+                        tone={activeTagFilter === entry.tag ? 'accent' : 'neutral'}
+                        disabled={isBatchBusy}
+                        onPress={() =>
+                          set(selectedTagFilter, activeTagFilter === entry.tag ? null : entry.tag)
+                        }
+                      >
+                        {`#${entry.tag} (${entry.count})`}
+                      </Button>
+                    ))}
+                  </Row>
+                ) : null}
 
                 {!data.isRemote && (data.prunableEntries?.length ?? 0) > 0 ? (
                   <GhostWorktreesBar
@@ -2091,6 +2964,7 @@ export default function Panel() {
                         disabled={isBatchBusy}
                         onPress={() => {
                           selectBucket('all')
+                          set(selectedTagFilter, null)
                           set(searchQuery, '')
                         }}
                       >
@@ -2105,6 +2979,8 @@ export default function Panel() {
                         key={wt.id}
                         wt={wt}
                         scanningSizes={data.storage.scanning}
+                        freeDiskBytes={data.storage.freeDiskBytes}
+                        lowDiskThresholdGB={topDiskThresholdGB}
                         locale={locale}
                         batchSelectable={
                           !data.isRemote &&
@@ -2116,6 +2992,14 @@ export default function Panel() {
                   </Stack>
                 )}
               </Stack>
+            </Tab>
+
+            <Tab
+              value="archive"
+              label={m.tabArchiveLabel(data.archivedWorktrees?.length ?? 0)}
+              icon="package"
+            >
+              <ArchiveTab data={data} locale={locale} />
             </Tab>
 
             <Tab

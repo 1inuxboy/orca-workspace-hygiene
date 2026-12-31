@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "workspace-hygiene",
   "name": "Workspace Hygiene",
-  "version": "0.3.0",
-  "description": "Zero-token, pure-TypeScript Orca workspace hygiene plugin: four-bucket worktree health check, smart safe batch reclaim with streaming progress, once-daily UI reminder with auto-silencing status bar, multi-session occupancy radar, async disk cache audit, and cross-machine remote host switching.",
+  "version": "0.4.0",
+  "description": "Zero-token, pure-TypeScript Orca workspace hygiene plugin: four-bucket worktree health check, child-to-parent safe merge preview, plugin Soft Archive Box, pure-local squash-merged & WSL Git hygiene, tags/pin protection, remote cleanup evaluation, configurable low-disk guard, and safe batch reclaim.",
   "author": {
     "name": "1inuxboy",
     "url": "https://github.com/1inuxboy"
@@ -14,7 +14,7 @@
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Workspace Hygiene v0.3.0 cover: Zero-token worktree cleanup, explainable buckets, ghost prune, safe batch reclaim, occupancy radar, and disk audit"
+    "alt": "Workspace Hygiene v0.4.0 cover: Zero-token worktree cleanup, safe merge preview, Soft Archive Box, local squash/WSL Git, tags/pin, and disk guard"
   },
   "screenshots": [
     {
@@ -137,7 +137,7 @@
       {
         "key": "lowDiskWarningGB",
         "title": "Low Free Disk Warning (GB)",
-        "description": "Show a calm warning in the Storage tab when free space on the Orca data volume falls below this threshold. Set to 0 to disable.",
+        "description": "Warn in the top banner, Storage tab, and before restore/reintegrate operations when free space on the Orca data volume falls below this threshold. Set to 0 to disable.",
         "type": "integer",
         "default": 15,
         "enum": [0, 5, 10, 15, 25, 50],

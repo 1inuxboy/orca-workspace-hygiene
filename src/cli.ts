@@ -3,6 +3,7 @@ import { statSync } from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { getMessages, type SupportedLocale } from './i18n.ts'
+import { buildGitCommandSpec } from './wsl-git.ts'
 
 export type CommandResult = {
   stdout: string
@@ -12,7 +13,12 @@ export type CommandResult = {
 
 export interface CommandRunner {
   runOrcaJson<T>(args: readonly string[], timeoutMs?: number): Promise<T>
-  runGit(cwd: string, args: readonly string[], timeoutMs?: number): Promise<CommandResult>
+  runGit(
+    cwd: string,
+    args: readonly string[],
+    timeoutMs?: number,
+    options?: { wslDistro?: string | null }
+  ): Promise<CommandResult>
   openFolder(targetPath: string): Promise<{ ok: boolean; detail: string }>
 }
 
@@ -148,6 +154,7 @@ function execFileAsync(
         timeout: options.timeoutMs,
         maxBuffer: options.maxBuffer ?? 8 * 1024 * 1024,
         encoding: 'utf8',
+        shell: false,
         windowsHide: true
       },
       (error, stdout, stderr) => {
@@ -209,9 +216,15 @@ export class NodeCommandRunner implements CommandRunner {
     return parsed as unknown as T
   }
 
-  async runGit(cwd: string, args: readonly string[], timeoutMs = 10_000): Promise<CommandResult> {
+  async runGit(
+    cwd: string,
+    args: readonly string[],
+    timeoutMs = 10_000,
+    options?: { wslDistro?: string | null }
+  ): Promise<CommandResult> {
+    const spec = buildGitCommandSpec(cwd, args, { wslDistro: options?.wslDistro })
     try {
-      return await execFileAsync('git', args, { cwd, timeoutMs })
+      return await execFileAsync(spec.bin, spec.args, { cwd: spec.cwd, timeoutMs })
     } catch (err) {
       const e = err as { stdout?: string; stderr?: string; exitCode?: number; message?: string }
       return {
@@ -231,6 +244,7 @@ export class NodeCommandRunner implements CommandRunner {
       const child = spawn(cmd, [normalizedTarget], {
         detached: true,
         stdio: 'ignore',
+        shell: false,
         windowsHide: true
       })
       child.unref()

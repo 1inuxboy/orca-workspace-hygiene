@@ -2,13 +2,26 @@
 
 # Orca Workspace Hygiene
 
-> **0 Token · 纯 TypeScript · 本地优先**的 Orca 侧栏插件，面向多工作区与多 Agent 并行开发场景，提供 Worktree 四态分桶体检、智能预选安全批量回收、每日一次无打扰提醒与状态栏自动静默联动、多会话占用冲突雷达、异步存储体检与跨机远端环境切换。
+> **0 Token · 纯 TypeScript · 本地优先**的 Orca 侧栏插件，面向多工作区与多 Agent 并行开发场景，提供 Worktree 四态分桶体检、子工作区安全合入父分支预检、插件独立软归档箱、纯本地 Squash 合并与 WSL Git 兼容、工作区标签与置顶保护、远端清理评估、可配置低空间预警与智能批量回收。
 
 ![Workspace Hygiene Cover](./assets/cover.png)
 
-## 核心亮点（`v0.3.0`）
+## 核心亮点（`v0.4.0`）
 
-1. **单卡可解释分类依据与幽灵 Worktree 安全清理（`v0.3.0`）**
+1. **子工作区安全合入父分支预检与执行（`v0.4.0`，`#12444`）**
+   - 自动依据 Orca `parentWorktreeId`（或同仓主仓回退）解析父子血缘，点击卡片 **合入父分支** 展开无副作用冲突预检（`git merge-tree --write-tree` + 兼容回退），同时校验父/子目录干净与活跃锁状态并列出冲突文件。
+   - 支持显式选择 `ff-only` / `merge` / `squash` 前台合入，遇到脏目录、活跃占用或冲突直接安全拒绝（不做交互式冲突解决 GUI），合入成功后按二次勾选可选安全清理子工作区。
+
+2. **插件独立软归档箱（`v0.4.0`，`#19673`、`#28144`）**
+   - 在插件私有存储（`storage:own`）维护独立 **归档箱** 页签，绝不修改 Orca 原生侧栏或内部 SQLite 数据库。
+   - 软归档记录仓库、分支、HEAD SHA、备注与脏改动 `.patch` 备份，调用 `orca worktree rm` 释放本地检出目录时**绝不传递 `--delete-branch`**；支持一键调用 `orca worktree create` 在保留分支上恢复，并在恢复后先经 `git apply --check` 安全校验再应用补丁。
+
+3. **纯本地 Squash 合并识别、WSL Git 路由与标签/置顶保护（`v0.4.0`，`#94166`、`#80453`、`#22803`）**
+   - **纯本地零联网 Squash 合并检测（`#94166`）**：通过 `git merge-base` -> `git commit-tree` -> `git cherry` 零外网识别已 squash 合并分支（不改动任何 ref/工作树），透明标注本地补丁匹配依据。
+   - **WSL Git 兼容（`#80453`）**：识别 Orca `wslDistro` 元数据及 Windows WSL UNC 路径，经严格校验后以 `wsl.exe -d <distro> -- git -C <linuxPath> ...`（`shell: false`）执行只读与合入命令。
+   - **跨仓标签与置顶保护（`#22803`）**：支持为任意工作区添加/筛选自定义标签并开启 **保护（Pin）**，被保护工作区自动移出批量回收预选并在 Worker 护栏强制拦截。
+
+4. **单卡可解释分类依据与幽灵 Worktree 安全清理（`v0.3.0`）**
    - 每张工作区卡片内展示紧凑的单行确定性判定依据，清晰说明为何归入「可回收 / Dirty 僵尸 / 挂起分支 / 活跃占用 / 主仓 Root / 远端」。
    - 本机扫描通过只读 `git worktree list --porcelain`（有界并发）探测 `prunable` 失效幽灵元数据，存在时呈现紧凑展开提示条与二次确认 `git worktree prune`（无幽灵时占 0 像素，远端自动跳过）。
 
@@ -83,7 +96,8 @@ orca plugin release-entry . --json
 ## 文档与治理
 
 - [产品边界与五条红线（Product Scope）](./docs/PRODUCT_SCOPE.md) — 核心定位、五条不可逾越红线、核心域与永久非目标清单及四问准入门禁（英文）。
-- [架构决策记录（ADRs）](./docs/adr/) — 边界与非目标（`0001`）、0 Token 与安全护栏（`0002`）以及基于上游 Orca Issue 的路线图（`0003`）（英文）。
+- [架构决策记录（ADRs）](./docs/adr/) — 边界与非目标（`0001`）、0 Token 与安全护栏（`0002`）、上游 Orca Issue 路线图（`0003`）与 `v0.4.0` 能力演进（`0004`）（英文）。
+- [更新日志（CHANGELOG）](./CHANGELOG.md) 与 [v0.4.0 发布说明](./docs/release-v0.4.0.md) — 完整版本记录与 8 个上游 Issue 逐项映射（英文）。
 - [贡献指南（Contributing）](./CONTRIBUTING.md) — 轻量设计理念、提 PR 前四问自检与本地验证清单（英文）。
 - [AI 编程代理规范（AGENTS.md）](./AGENTS.md) — 面向通用 AI Coding Agent 的仓库红线与必跑验证门禁（英文）。
 

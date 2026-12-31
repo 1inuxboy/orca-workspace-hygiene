@@ -313,6 +313,81 @@ export interface Messages {
   orcaDbStaleJournalBadge: string
   orcaDbAgeDays: (days: number) => string
   orcaDbAgeToday: string
+
+  // v0.4: Explain extensions, Tags/Pin, Squash-Merged, WSL, Remote Cleanup, Reintegrate, Soft Archive, Low-Disk Guard
+  batchPinnedBlocked: string
+  explainPinned: string
+  explainSquashMerged: (baseRef: string, idleDays: number) => string
+  explainRemoteCandidate: (reason: string) => string
+  explainRemoteEvaluated: (reason: string) => string
+  squashMergedBadge: string
+  pinnedBadge: string
+  wslBadge: (distro: string) => string
+  remoteCandidateBadge: string
+  remotePreviewFallbackNotice: (warning: string) => string
+  remotePreviewActiveNotice: (candidates: number) => string
+  topLowDiskBannerTitle: (freeFormatted: string, thresholdGB: number, critical: boolean) => string
+  topLowDiskBannerBtn: string
+  preOpLowDiskTitle: string
+  preOpLowDiskDesc: (freeFormatted: string, thresholdGB: number) => string
+
+  // v0.4: Tags & Pin UI
+  allTagsChip: string
+  pinBtn: string
+  unpinBtn: string
+  addTagBtn: string
+  tagInputPlaceholder: string
+  tagSaveBtn: string
+  removeTagAria: (tag: string) => string
+  pinUpdatedTitle: (pinned: boolean) => string
+  tagAddedTitle: (tag: string) => string
+  tagActionFailedTitle: string
+
+  // v0.4: Child-to-Parent Reintegrate UI
+  mergeParentBtn: string
+  reintegratePanelTitle: string
+  reintegrateLoadingSpinner: string
+  reintegrateTargetLine: (childBranch: string, parentBranch: string, ahead: number, behind: number) => string
+  reintegrateCleanDryRun: string
+  reintegrateConflictAlert: (count: number) => string
+  reintegrateModeLabel: string
+  reintegrateModeFfOnly: string
+  reintegrateModeMerge: string
+  reintegrateModeSquash: string
+  reintegrateSquashMsgPlaceholder: string
+  reintegrateCleanupAfterLabel: string
+  reintegrateDeleteBranchAfterLabel: string
+  reintegrateExecuteBtn: string
+  reintegrateExecutingBtn: string
+  reintegrateSuccessTitle: string
+  reintegrateFailedTitle: string
+
+  // v0.4: Soft Archive Box UI
+  tabArchiveLabel: (count: number) => string
+  archiveBtn: string
+  confirmArchiveTitle: (name: string) => string
+  confirmArchiveDesc: (branch: string) => string
+  archiveNotePlaceholder: string
+  archiveBackupPatchLabel: string
+  confirmArchiveBtn: string
+  archivingBtn: string
+  archiveSuccessTitle: string
+  archiveFailedTitle: string
+  archiveBoxEmptyTitle: string
+  archiveBoxEmptyDesc: string
+  archiveBoxHeaderNote: string
+  archiveBranchPreservedBadge: string
+  archivePatchBackedBadge: string
+  archiveReapplyPatchLabel: string
+  restoreBtn: string
+  restoringBtn: string
+  restoreSuccessTitle: string
+  restoreFailedTitle: string
+  removeArchiveEntryBtn: string
+  confirmRemoveArchiveTitle: (name: string) => string
+  confirmRemoveArchiveDesc: (branch: string) => string
+  confirmRemoveArchiveBtn: string
+  removeArchiveSuccessTitle: string
 }
 
 const EN_MESSAGES: Messages = {
@@ -619,7 +694,95 @@ const EN_MESSAGES: Messages = {
   orcaDbLargeBadge: 'Large DB',
   orcaDbStaleJournalBadge: 'Stale Journal',
   orcaDbAgeDays: (days) => `Updated ${days}d ago`,
-  orcaDbAgeToday: 'Updated today'
+  orcaDbAgeToday: 'Updated today',
+
+  // v0.4
+  batchPinnedBlocked: 'Pinned / protected by user — excluded from batch reclaim',
+  explainPinned: 'Pinned / protected — excluded from batch reclaim preselection',
+  explainSquashMerged: (baseRef, idleDays) =>
+    `squash-merged (local patch match) into ${baseRef} · idle ${idleDays}d`,
+  explainRemoteCandidate: (reason) => `Remote cleanup candidate · ${reason}`,
+  explainRemoteEvaluated: (reason) => `Remote host · ${reason}`,
+  squashMergedBadge: 'Squash-merged',
+  pinnedBadge: 'Pinned',
+  wslBadge: (distro) => `WSL · ${distro}`,
+  remoteCandidateBadge: 'Cleanup candidate',
+  remotePreviewFallbackNotice: (warning) =>
+    `Remote cleanup preview unavailable (${warning}) — using occupancy-only guardrails.`,
+  remotePreviewActiveNotice: (candidates) =>
+    `Remote cleanup preview evaluated via Orca CLI · ${candidates} reclaimable candidate${candidates === 1 ? '' : 's'}.`,
+  topLowDiskBannerTitle: (freeFormatted, thresholdGB, critical) =>
+    critical
+      ? `Critical low disk: ${freeFormatted} free (threshold ${thresholdGB} GB)`
+      : `Low disk warning: ${freeFormatted} free (below ${thresholdGB} GB)`,
+  topLowDiskBannerBtn: 'Storage',
+  preOpLowDiskTitle: 'Low free disk space warning',
+  preOpLowDiskDesc: (freeFormatted, thresholdGB) =>
+    `Only ${freeFormatted} free (below ${thresholdGB} GB threshold). Proceeding may fail if checkout or merge needs extra space.`,
+
+  // v0.4: Tags & Pin UI
+  allTagsChip: 'All tags',
+  pinBtn: 'Pin',
+  unpinBtn: 'Unpin',
+  addTagBtn: '+ Tag',
+  tagInputPlaceholder: 'Add tag (e.g. release)',
+  tagSaveBtn: 'Add',
+  removeTagAria: (tag) => `Remove tag ${tag}`,
+  pinUpdatedTitle: (pinned) => (pinned ? 'Worktree pinned & protected' : 'Worktree unpinned'),
+  tagAddedTitle: (tag) => `Added tag #${tag}`,
+  tagActionFailedTitle: 'Tag / pin update failed',
+
+  // v0.4: Child-to-Parent Reintegrate UI
+  mergeParentBtn: 'Merge',
+  reintegratePanelTitle: 'Reintegrate into Parent',
+  reintegrateLoadingSpinner: 'Running non-mutating merge dry-run...',
+  reintegrateTargetLine: (childBranch, parentBranch, ahead, behind) =>
+    `${childBranch} -> ${parentBranch} (+${ahead} ahead, -${behind} behind)`,
+  reintegrateCleanDryRun: 'Clean dry-run (0 conflicts via git merge-tree)',
+  reintegrateConflictAlert: (count) =>
+    `Conflict detected in ${count} file${count === 1 ? '' : 's'} — resolve manually in Git`,
+  reintegrateModeLabel: 'Merge mode',
+  reintegrateModeFfOnly: 'Fast-forward only',
+  reintegrateModeMerge: 'Merge commit (--no-ff)',
+  reintegrateModeSquash: 'Squash commit',
+  reintegrateSquashMsgPlaceholder: 'Optional squash commit message',
+  reintegrateCleanupAfterLabel: 'Remove child worktree after merge succeeds',
+  reintegrateDeleteBranchAfterLabel: 'Also delete child branch safely (--delete-branch)',
+  reintegrateExecuteBtn: 'Confirm Merge',
+  reintegrateExecutingBtn: 'Merging...',
+  reintegrateSuccessTitle: 'Reintegrated into parent',
+  reintegrateFailedTitle: 'Reintegration blocked or failed',
+
+  // v0.4: Soft Archive Box UI
+  tabArchiveLabel: (count) => (count > 0 ? `Archive (${count})` : 'Archive'),
+  archiveBtn: 'Archive',
+  confirmArchiveTitle: (name) => `Soft-archive "${name}"?`,
+  confirmArchiveDesc: (branch) =>
+    `Removes the local checkout via orca worktree rm while strictly preserving Git branch "${branch}" (never passes --delete-branch). Stored in plugin archive box for 1-click restore.`,
+  archiveNotePlaceholder: 'Optional archive note',
+  archiveBackupPatchLabel: 'Export .patch backup for dirty changes before archiving',
+  confirmArchiveBtn: 'Confirm Archive',
+  archivingBtn: 'Archiving...',
+  archiveSuccessTitle: 'Worktree archived (branch preserved)',
+  archiveFailedTitle: 'Archive failed',
+  archiveBoxEmptyTitle: 'Soft Archive Box is empty',
+  archiveBoxEmptyDesc:
+    'Archive idle or paused worktrees from the Worktrees tab to free disk space while keeping Git branches ready for 1-click restore.',
+  archiveBoxHeaderNote:
+    'Plugin-managed Soft Archive Box (storage:own). Restores via orca worktree create without mutating Orca native sidebar state.',
+  archiveBranchPreservedBadge: 'Branch kept',
+  archivePatchBackedBadge: '.patch saved',
+  archiveReapplyPatchLabel: 'Re-apply saved .patch after restore (checked first)',
+  restoreBtn: 'Restore',
+  restoringBtn: 'Restoring...',
+  restoreSuccessTitle: 'Worktree restored',
+  restoreFailedTitle: 'Restore failed',
+  removeArchiveEntryBtn: 'Remove',
+  confirmRemoveArchiveTitle: (name) => `Remove archive entry "${name}"?`,
+  confirmRemoveArchiveDesc: (branch) =>
+    `Removes this record from the plugin Archive Box only. Local Git branch "${branch}" is NOT deleted.`,
+  confirmRemoveArchiveBtn: 'Remove Entry',
+  removeArchiveSuccessTitle: 'Archive entry removed'
 }
 
 const ZH_MESSAGES: Messages = {
@@ -922,7 +1085,95 @@ const ZH_MESSAGES: Messages = {
   orcaDbLargeBadge: '体积较大',
   orcaDbStaleJournalBadge: '陈旧日志库',
   orcaDbAgeDays: (days) => `${days} 天前更新`,
-  orcaDbAgeToday: '今日更新'
+  orcaDbAgeToday: '今日更新',
+
+  // v0.4
+  batchPinnedBlocked: '已被用户置顶保护 — 已排除在批量回收之外',
+  explainPinned: '已置顶保护 — 自动排除在批量回收预选之外',
+  explainSquashMerged: (baseRef, idleDays) =>
+    `本地补丁已 squash 合并至 ${baseRef}（零联网判定）· 闲置 ${idleDays} 天`,
+  explainRemoteCandidate: (reason) => `远端待清理候选 · ${reason}`,
+  explainRemoteEvaluated: (reason) => `远端主机 · ${reason}`,
+  squashMergedBadge: '已 Squash 合并',
+  pinnedBadge: '已保护',
+  wslBadge: (distro) => `WSL · ${distro}`,
+  remoteCandidateBadge: '待清理候选',
+  remotePreviewFallbackNotice: (warning) =>
+    `远端清理预览暂不可用（${warning}），已降级为仅按会话占用护栏判定。`,
+  remotePreviewActiveNotice: (candidates) =>
+    `已通过 Orca CLI 完成远端清理预览 · 共 ${candidates} 个可回收候选。`,
+  topLowDiskBannerTitle: (freeFormatted, thresholdGB, critical) =>
+    critical
+      ? `严重磁盘空间不足：剩余 ${freeFormatted}（阈值 ${thresholdGB} GB）`
+      : `磁盘空间偏低预警：剩余 ${freeFormatted}（低于 ${thresholdGB} GB）`,
+  topLowDiskBannerBtn: '查看存储',
+  preOpLowDiskTitle: '操作前低空间提醒',
+  preOpLowDiskDesc: (freeFormatted, thresholdGB) =>
+    `当前仅剩 ${freeFormatted}（低于 ${thresholdGB} GB 阈值），继续恢复或合并可能因空间不足失败。`,
+
+  // v0.4: Tags & Pin UI
+  allTagsChip: '全部标签',
+  pinBtn: '保护',
+  unpinBtn: '取消保护',
+  addTagBtn: '+ 标签',
+  tagInputPlaceholder: '输入标签（如 release）',
+  tagSaveBtn: '添加',
+  removeTagAria: (tag) => `移除标签 ${tag}`,
+  pinUpdatedTitle: (pinned) => (pinned ? '已开启置顶保护' : '已取消置顶保护'),
+  tagAddedTitle: (tag) => `已添加标签 #${tag}`,
+  tagActionFailedTitle: '标签或保护状态更新失败',
+
+  // v0.4: Child-to-Parent Reintegrate UI
+  mergeParentBtn: '合入父分支',
+  reintegratePanelTitle: '安全合入父工作区',
+  reintegrateLoadingSpinner: '正在执行无副作用冲突预检…',
+  reintegrateTargetLine: (childBranch, parentBranch, ahead, behind) =>
+    `${childBranch} -> ${parentBranch}（领先 +${ahead}，落后 -${behind}）`,
+  reintegrateCleanDryRun: '预检通过：无合并冲突（git merge-tree）',
+  reintegrateConflictAlert: (count) =>
+    `检测到 ${count} 个文件存在冲突 — 请在终端或编辑器中手动处理`,
+  reintegrateModeLabel: '合入模式',
+  reintegrateModeFfOnly: '仅快进（ff-only）',
+  reintegrateModeMerge: '保留合并提交（merge）',
+  reintegrateModeSquash: '压缩合并（squash）',
+  reintegrateSquashMsgPlaceholder: '可选：自定义 squash 提交说明',
+  reintegrateCleanupAfterLabel: '合入成功后清理该子工作区',
+  reintegrateDeleteBranchAfterLabel: '同时安全删除已合并子分支（--delete-branch）',
+  reintegrateExecuteBtn: '确认合入',
+  reintegrateExecutingBtn: '正在合入…',
+  reintegrateSuccessTitle: '已安全合入父工作区',
+  reintegrateFailedTitle: '合入被拦截或失败',
+
+  // v0.4: Soft Archive Box UI
+  tabArchiveLabel: (count) => (count > 0 ? `归档箱 (${count})` : '归档箱'),
+  archiveBtn: '软归档',
+  confirmArchiveTitle: (name) => `二次确认：软归档「${name}」？`,
+  confirmArchiveDesc: (branch) =>
+    `将通过 orca worktree rm 移除本地工作区目录以释放空间，但严格保留 Git 分支「${branch}」（绝不传递 --delete-branch），随时可在归档箱一键恢复。`,
+  archiveNotePlaceholder: '可选：填写归档备注',
+  archiveBackupPatchLabel: '归档前将未提交改动导出为 .patch 备份',
+  confirmArchiveBtn: '确认软归档',
+  archivingBtn: '正在归档…',
+  archiveSuccessTitle: '已软归档（分支已保留）',
+  archiveFailedTitle: '软归档失败',
+  archiveBoxEmptyTitle: '软归档箱为空',
+  archiveBoxEmptyDesc:
+    '可在「工作区」页将闲置或暂停的子工作区移入软归档箱，释放本地空间的同时完整保留 Git 分支以便一键恢复。',
+  archiveBoxHeaderNote:
+    '插件独立托管的软归档箱（storage:own）。一键恢复调用 orca worktree create，绝不修改 Orca 原生侧栏状态。',
+  archiveBranchPreservedBadge: '分支已保留',
+  archivePatchBackedBadge: '含 .patch 备份',
+  archiveReapplyPatchLabel: '恢复后尝试重新应用 .patch 备份（先校验）',
+  restoreBtn: '一键恢复',
+  restoringBtn: '正在恢复…',
+  restoreSuccessTitle: '工作区已恢复',
+  restoreFailedTitle: '恢复失败',
+  removeArchiveEntryBtn: '移出记录',
+  confirmRemoveArchiveTitle: (name) => `移除归档记录「${name}」？`,
+  confirmRemoveArchiveDesc: (branch) =>
+    `仅从插件归档箱删除该条元数据记录，绝不删除本地 Git 分支「${branch}」。`,
+  confirmRemoveArchiveBtn: '确认移出',
+  removeArchiveSuccessTitle: '已移除归档记录'
 }
 
 const MESSAGES: Record<SupportedLocale, Messages> = {

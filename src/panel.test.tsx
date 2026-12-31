@@ -6,7 +6,8 @@ import type {
   DailyReminderState,
   DirtyDetail,
   HygieneSnapshot,
-  SizesUpdatedPayload
+  SizesUpdatedPayload,
+  WorktreeItem
 } from './protocol.ts'
 
 function buildSampleSnapshot(): HygieneSnapshot {
@@ -1267,5 +1268,248 @@ test('v0.3 panel: explain reasons, ghost prune two-step flow, read-only SQLite D
     assert.equal(disabledTreeJson.includes('Low free disk space'), false)
   } finally {
     await viewDisabled.unmount()
+  }
+})
+
+test('v0.4 panel: top low-disk banner, tags/pin, squash+WSL badges, reintegrate drawer, soft archive & restore tab (zero CJK in en-US)', async () => {
+  const CJK_RE = /[\u4e00-\u9fff]/
+  const GB = 1024 * 1024 * 1024
+
+  const wtSquash: WorktreeItem = {
+    id: 'r1::/ws/acme/feat-squash',
+    repoId: 'r1',
+    parentWorktreeId: 'r1::/repos/acme',
+    wslDistro: 'Ubuntu-24.04',
+    environment: 'local',
+    isRemote: false,
+    repoName: 'acme-web',
+    displayName: 'feat-squash',
+    path: '/ws/acme/feat-squash',
+    branch: 'feat/squash',
+    isMainWorktree: false,
+    isArchived: false,
+    bucket: 'reclaimable',
+    dirtyCount: 0,
+    stagedCount: 0,
+    unstagedCount: 0,
+    untrackedCount: 0,
+    aheadCount: 2,
+    baseRef: 'origin/main',
+    isSquashMerged: true,
+    squashMergedBaseRef: 'origin/main',
+    pinned: false,
+    tags: ['release'],
+    idleDays: 4,
+    lastActivityAt: 1_798_200_000_000,
+    sizeBytes: 320 * 1024 * 1024,
+    sizeCached: true,
+    occupancy: {
+      status: 'inactive',
+      isWorking: false,
+      liveTerminalCount: 0,
+      activeSessionCount: 0,
+      totalSessionCount: 0,
+      sessions: [],
+      conflict: false,
+      conflictReason: null
+    },
+    canDelete: true,
+    deleteBlockedReason: null
+  }
+
+  const v04Snap: HygieneSnapshot = {
+    scanId: 1,
+    environment: 'local',
+    isRemote: false,
+    environments: [{ id: 'local', label: 'Local', isRemote: false, platform: 'win32' }],
+    scannedAt: 1_798_600_000_000,
+    scanDurationMs: 28,
+    worktrees: [wtSquash],
+    prunableEntries: [],
+    counts: {
+      total: 1,
+      mainRoots: 1,
+      reclaimable: 1,
+      dirtyZombie: 0,
+      aheadBranch: 0,
+      active: 0,
+      remote: 0,
+      conflicts: 0
+    },
+    storage: {
+      workspacesRoot: '/ws',
+      workspacesTotalBytes: 320 * 1024 * 1024,
+      workspacesByRepo: [],
+      appDataRoot: '/appdata',
+      appDataTotalBytes: 100 * 1024 * 1024,
+      appDataTopDirs: [],
+      orcaDatabases: [],
+      freeDiskBytes: 4 * GB,
+      lowDiskWarningGB: 10,
+      lowDiskWarningActive: true,
+      diskGuard: {
+        enabled: true,
+        thresholdGB: 10,
+        thresholdBytes: 10 * GB,
+        freeDiskBytes: 4 * GB,
+        freeDiskGB: 4,
+        severity: 'critical',
+        isLow: true,
+        isCritical: true,
+        deficitBytes: 6 * GB
+      },
+      scanning: false,
+      scannedAt: 1_798_600_000_000,
+      cacheHits: 1,
+      cacheMisses: 0
+    },
+    logs: [],
+    warnings: [],
+    allTags: [{ tag: 'release', count: 1 }],
+    archivedWorktrees: [
+      {
+        id: 'arch-1',
+        originalWorktreeId: 'r1::/ws/acme/paused-feature',
+        repoId: 'r1',
+        repoName: 'acme-web',
+        repoRootPath: '/repos/acme',
+        originalPath: '/ws/acme/paused-feature',
+        branch: 'feat/paused',
+        headSha: 'abc1234deadbeef',
+        parentWorktreeId: 'r1::/repos/acme',
+        displayName: 'paused-feature',
+        note: 'Waiting on review',
+        archivedAt: 1_798_500_000_000,
+        patchPath: '/backups/paused.patch',
+        hadDirtyChanges: true,
+        environment: 'local'
+      }
+    ]
+  }
+
+  let pinnedCalled: boolean | null = null
+  let mergedCalled = false
+  let archivedCalled = false
+  let restoredId: string | null = null
+
+  const host = mockHost({
+    settings: { language: 'en' },
+    requests: {
+      'hygiene.scan': () => v04Snap,
+      'hygiene.setPinned': (input) => {
+        pinnedCalled = input.pinned
+        return { ok: true, worktreeId: input.worktreeId, pinned: input.pinned }
+      },
+      'hygiene.previewReintegrate': () => ({
+        ok: true,
+        childId: wtSquash.id,
+        childPath: wtSquash.path,
+        childBranch: 'feat/squash',
+        parentWorktreeId: 'r1::/repos/acme',
+        parentPath: '/repos/acme',
+        parentBranch: 'main',
+        parentDisplayName: 'main',
+        aheadCount: 2,
+        behindCount: 0,
+        childDirtyCount: 0,
+        parentDirtyCount: 0,
+        childActive: false,
+        parentActive: false,
+        canFastForward: true,
+        hasConflicts: false,
+        conflictFiles: [],
+        dryRunMethod: 'merge-tree-write-tree',
+        supportedModes: ['ff-only', 'merge', 'squash'],
+        blockedReasons: []
+      }),
+      'hygiene.executeReintegrate': () => {
+        mergedCalled = true
+        return {
+          ok: true,
+          mode: 'ff-only',
+          childId: wtSquash.id,
+          parentWorktreeId: 'r1::/repos/acme',
+          childBranch: 'feat/squash',
+          parentBranch: 'main',
+          mergedCommitSha: '9999999',
+          childCleanedUp: false,
+          branchDeleted: null,
+          detail: 'Fast-forwarded main to feat/squash'
+        }
+      },
+      'hygiene.archiveWorktree': () => {
+        archivedCalled = true
+        return {
+          ok: true,
+          entry: v04Snap.archivedWorktrees![0],
+          patchPath: null,
+          detail: 'Archived cleanly without deleting branch'
+        }
+      },
+      'hygiene.restoreWorktree': (input) => {
+        restoredId = input.archiveId
+        return {
+          ok: true,
+          archiveId: input.archiveId,
+          restoredPath: '/ws/acme/paused-feature',
+          branch: 'feat/paused',
+          patchReapplied: true,
+          patchWarning: null,
+          detail: 'Restored feat/paused'
+        }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host, locale: 'en-US' })
+  try {
+    const initialJson = JSON.stringify(view.tree())
+    assert.equal(CJK_RE.test(initialJson), false)
+    assert.ok(view.find({ text: /Critical low disk: 4\.0 GB free/ }))
+    assert.ok(view.find({ text: 'Squash-merged' }))
+    assert.ok(view.find({ text: 'WSL · Ubuntu-24.04' }))
+    assert.ok(view.find({ text: 'All tags' }))
+    assert.ok(view.find({ text: '#release (1)' }))
+
+    // Pin toggle
+    await view.press({ text: 'Pin' })
+    assert.equal(pinnedCalled, true, 'expected pin RPC to be called')
+
+    // Reintegrate preview + confirm execution (with pre-op low-disk warning)
+    await view.press({ text: 'Merge' })
+    assert.ok(view.find({ text: /Clean dry-run \(0 conflicts via git merge-tree\)/ }), 'expected clean dry-run text')
+    assert.equal(
+      JSON.stringify(view.tree()).includes('Low free disk space warning'),
+      true,
+      `expected pre-op low-disk warning; errors=${JSON.stringify(view.errors)} refusals=${JSON.stringify(view.refusals)}`
+    )
+    assert.ok(view.find({ text: /Only 4\.0 GB free \(below 10 GB threshold\)/ }), 'expected low-disk detail text')
+    await view.press({ text: 'Confirm Merge' })
+    assert.equal(
+      mergedCalled,
+      true,
+      `expected executeReintegrate RPC; errors=${JSON.stringify(view.errors)} refusals=${JSON.stringify(view.refusals)}`
+    )
+
+    // Soft Archive two-step confirm
+    await view.press({ text: 'Archive', type: 'Button' })
+    assert.ok(view.find({ text: /strictly preserving Git branch "feat\/squash"/ }))
+    await view.press({ text: 'Confirm Archive' })
+    assert.equal(archivedCalled, true)
+
+    // Archive Tab -> Restore + zero CJK
+    await view.select({ label: 'Hygiene Modules' }, 'archive')
+    const archiveJson = JSON.stringify(view.tree())
+    assert.equal(CJK_RE.test(archiveJson), false)
+    assert.ok(view.find({ text: 'Branch kept' }))
+    assert.ok(view.find({ text: '.patch saved' }))
+    assert.ok(view.find({ text: 'Waiting on review' }))
+    await view.press({ text: 'Restore' })
+    assert.equal(restoredId, 'arch-1')
+
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.refusals, [])
+  } finally {
+    await view.unmount()
   }
 })

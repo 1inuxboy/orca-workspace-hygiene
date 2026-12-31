@@ -6,9 +6,12 @@ import type { WorktreeItem } from './protocol.ts'
 export type ExplainKind =
   | 'main_root'
   | 'remote'
+  | 'remote_reclaimable'
   | 'active'
+  | 'pinned'
   | 'dirty_zombie'
   | 'ahead_branch'
+  | 'squash_merged'
   | 'reclaimable'
 
 export type WorktreeExplanation = {
@@ -27,6 +30,18 @@ export function explainWorktree(
   }
 
   if (wt.isRemote || wt.bucket === 'remote') {
+    if (wt.remoteCleanup) {
+      if (wt.remoteCleanup.eligible) {
+        return {
+          kind: 'remote_reclaimable',
+          text: m.explainRemoteCandidate(wt.remoteCleanup.reason)
+        }
+      }
+      return {
+        kind: 'remote',
+        text: m.explainRemoteEvaluated(wt.remoteCleanup.reason)
+      }
+    }
     return { kind: 'remote', text: m.explainRemote }
   }
 
@@ -40,6 +55,10 @@ export function explainWorktree(
       }
     }
     return { kind: 'active', text: m.explainActiveFallback }
+  }
+
+  if (wt.pinned) {
+    return { kind: 'pinned', text: m.explainPinned }
   }
 
   if (wt.bucket === 'dirty_zombie') {
@@ -61,6 +80,14 @@ export function explainWorktree(
     return {
       kind: 'ahead_branch',
       text: m.explainAhead(ahead, baseRef)
+    }
+  }
+
+  if (wt.isSquashMerged) {
+    const baseRef = wt.squashMergedBaseRef || wt.baseRef || 'main'
+    return {
+      kind: 'squash_merged',
+      text: m.explainSquashMerged(baseRef, wt.idleDays)
     }
   }
 

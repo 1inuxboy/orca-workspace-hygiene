@@ -1,4 +1,29 @@
 // Shared panel <-> worker contract and domain types for Workspace Hygiene.
+import type {
+  ArchivedWorktreeEntry,
+  ArchiveWorktreeResult,
+  RestoreWorktreeResult
+} from './archive-store.ts'
+import type { LowDiskGuardStatus, PreOperationDiskWarning } from './disk-guard.ts'
+import type {
+  ReintegrateExecuteResult,
+  ReintegrateMode,
+  ReintegratePreview
+} from './reintegrate.ts'
+import type { RemoteCleanupEvaluation, RemoteCleanupSummary } from './remote-hygiene.ts'
+
+export type {
+  ArchivedWorktreeEntry,
+  ArchiveWorktreeResult,
+  LowDiskGuardStatus,
+  PreOperationDiskWarning,
+  ReintegrateExecuteResult,
+  ReintegrateMode,
+  ReintegratePreview,
+  RemoteCleanupEvaluation,
+  RemoteCleanupSummary,
+  RestoreWorktreeResult
+}
 
 export const PANEL_ID = 'workspace-hygiene'
 export const COMMAND_OPEN_HYGIENE = 'workspaceHygiene.open'
@@ -56,6 +81,15 @@ export type WorktreeItem = {
   occupancy: WorktreeOccupancy
   canDelete: boolean
   deleteBlockedReason: string | null
+  // v0.4 metadata (optional for backwards compatibility with v0.3 snapshots/tests)
+  repoId?: string | null
+  parentWorktreeId?: string | null
+  wslDistro?: string | null
+  isSquashMerged?: boolean
+  squashMergedBaseRef?: string | null
+  pinned?: boolean
+  tags?: string[]
+  remoteCleanup?: RemoteCleanupEvaluation | null
 }
 
 export type DirtyFileEntry = {
@@ -115,6 +149,7 @@ export type StorageOverview = {
   freeDiskBytes?: number | null
   lowDiskWarningGB?: number
   lowDiskWarningActive?: boolean
+  diskGuard?: LowDiskGuardStatus
   scanning: boolean
   scannedAt: number | null
   cacheHits: number
@@ -156,6 +191,10 @@ export type OperationLogEntry = {
     | 'prune_ghost_worktrees'
     | 'clean_cache'
     | 'open_folder'
+    | 'reintegrate_worktree'
+    | 'archive_worktree'
+    | 'restore_worktree'
+    | 'remote_reclaim_worktree'
   target: string
   ok: boolean
   detail: string
@@ -222,6 +261,10 @@ export type HygieneSnapshot = {
   logs: OperationLogEntry[]
   warnings: string[]
   reminder?: DailyReminderState
+  // v0.4 snapshot extensions
+  archivedWorktrees?: ArchivedWorktreeEntry[]
+  allTags?: Array<{ tag: string; count: number }>
+  remoteCleanup?: RemoteCleanupSummary | null
 }
 
 export type DeleteWorktreeInput = {
@@ -349,6 +392,69 @@ declare module 'orca' {
     'hygiene.logs': { output: { logs: OperationLogEntry[] } }
     /** Dismisses today's daily reminder and persists the local date key. */
     'hygiene.dismissDailyReminder': { output: DailyReminderState }
+    /** Non-mutating pre-flight child-to-parent reintegration preview (v0.4). */
+    'hygiene.previewReintegrate': {
+      input: { worktreeId: string }
+      output: ReintegratePreview
+    }
+    /** Guarded foreground child-to-parent reintegration execution (v0.4). */
+    'hygiene.executeReintegrate': {
+      input: {
+        worktreeId: string
+        mode: ReintegrateMode
+        squashMessage?: string
+        cleanupChildAfterMerge?: boolean
+        deleteChildBranch?: boolean
+      }
+      output: ReintegrateExecuteResult
+    }
+    /** Soft-archives a local worktree in storage:own while strictly preserving its Git branch (v0.4). */
+    'hygiene.archiveWorktree': {
+      input: {
+        worktreeId: string
+        note?: string | null
+        backupPatch?: boolean
+      }
+      output: ArchiveWorktreeResult
+    }
+    /** Restores a soft-archived worktree onto its preserved Git branch (v0.4). */
+    'hygiene.restoreWorktree': {
+      input: {
+        archiveId: string
+        newName?: string
+        reapplyPatch?: boolean
+      }
+      output: RestoreWorktreeResult
+    }
+    /** Removes an entry from the plugin Soft Archive Box metadata without deleting any Git branch (v0.4). */
+    'hygiene.removeArchiveEntry': {
+      input: { archiveId: string }
+      output: { ok: boolean; removed: boolean; entries: ArchivedWorktreeEntry[] }
+    }
+    /** Adds a normalized custom tag to a worktree in storage:own (v0.4). */
+    'hygiene.addTag': {
+      input: { worktreeId: string; tag: string }
+      output: {
+        ok: boolean
+        added: string | null
+        tags: string[]
+        allTags: Array<{ tag: string; count: number }>
+      }
+    }
+    /** Removes a custom tag from a worktree in storage:own (v0.4). */
+    'hygiene.removeTag': {
+      input: { worktreeId: string; tag: string }
+      output: {
+        ok: boolean
+        tags: string[]
+        allTags: Array<{ tag: string; count: number }>
+      }
+    }
+    /** Sets Pin/Protect status on a worktree in storage:own (v0.4). */
+    'hygiene.setPinned': {
+      input: { worktreeId: string; pinned: boolean }
+      output: { ok: boolean; worktreeId: string; pinned: boolean }
+    }
   }
   interface PluginPanelEvents {
     /** Pushed when background async disk sizing finishes or updates. */

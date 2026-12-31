@@ -1,6 +1,15 @@
 import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
 import {
+  type ArchivedWorktreeEntry,
+  type ArchiveWorktreeResult,
+  type RestoreWorktreeResult,
+  archiveWorktree,
+  loadArchivedWorktrees,
+  removeArchiveEntry,
+  restoreArchivedWorktree
+} from './archive-store.ts'
+import {
   type CommandRunner,
   NodeCommandRunner,
   resolveDefaultBackupRoot,
@@ -15,10 +24,35 @@ import {
   normalizeCacheKey,
   sanitizeDiskCache
 } from './disk-cache.ts'
+import { evaluateLowDiskGuard } from './disk-guard.ts'
 import { getMessages, type SupportedLocale } from './i18n.ts'
+import {
+  type ReintegrateExecuteResult,
+  type ReintegrateMode,
+  type ReintegratePreview,
+  type ReintegrateWorktreeRef,
+  executeReintegrate,
+  previewReintegrate,
+  resolveParentWorktree
+} from './reintegrate.ts'
+import { evaluateRemoteCleanup, reclaimRemoteWorktree } from './remote-hygiene.ts'
+import { detectLocalSquashMerged } from './squash-detect.ts'
+import {
+  type WorktreeTagsState,
+  addWorktreeTag,
+  getWorktreeTags,
+  isWorktreePinned,
+  listAllTags,
+  loadTagsState,
+  removeWorktreeTag,
+  saveTagsState,
+  setWorktreePinned
+} from './tags-store.ts'
+import { detectWslTarget } from './wsl-git.ts'
 import {
   type RawHostEntry,
   type RawPsWorktree,
+  DEFAULT_LOW_DISK_WARNING_GB,
   assertAppDataCleanAllowed,
   assertWorktreeDeleteAllowed,
   buildEnvironmentArgs,
@@ -82,12 +116,15 @@ export type RawListWorktree = {
   projectId?: string
   path: string
   branch?: string | null
+  baseRef?: string | null
   isBare?: boolean
   isMainWorktree?: boolean
   displayName?: string
   isArchived?: boolean
   lastActivityAt?: number
   workspaceStatus?: string
+  parentWorktreeId?: string | null
+  wslDistro?: string | null
 }
 
 export type HygieneServiceOptions = {
@@ -224,7 +261,11 @@ export class HygieneService {
   private async inspectGitWorktree(
     wtPath: string,
     branch: string,
-    options?: { skipRevList?: boolean }
+    options?: {
+      skipRevList?: boolean
+      wslDistro?: string | null
+      recordedBaseRef?: string | null
+    }
   ): Promise<{
     dirtyCount: number
     stagedCount: number
@@ -232,20 +273,41 @@ export class HygieneService {
     untrackedCount: number
     aheadCount: number
     baseRef: string
+    isSquashMerged: boolean
+    squashMergedBaseRef: string | null
   }> {
-    const statusRes = await this.runner.runGit(wtPath, ['status', '--porcelain', '--branch'], 6_000)
+    const gitOpts = options?.wslDistro ? { wslDistro: options.wslDistro } : undefined
+    const statusRes = await this.runner.runGit(
+      wtPath,
+      ['status', '--porcelain', '--branch'],
+      6_000,
+      gitOpts
+    )
     const parsed = parseGitPorcelain(statusRes.exitCode === 0 ? statusRes.stdout : '')
 
     let aheadCount = 0
-    let baseRef = parsed.upstreamFromBranchHeader || 'main'
+    let baseRef = parsed.upstreamFromBranchHeader || options?.recordedBaseRef || 'main'
 
     if (parsed.aheadFromBranchHeader !== null) {
       aheadCount = parsed.aheadFromBranchHeader
     } else if (!options?.skipRevList) {
-      const candidates = ['origin/main', 'origin/master', 'main', 'master']
+      const candidates = [
+        ...(options?.recordedBaseRef ? [options.recordedBaseRef] : []),
+        'origin/main',
+        'origin/master',
+        'main',
+        'master'
+      ]
+      const seen = new Set<string>()
       for (const ref of candidates) {
-        if (ref === branch) continue
-        const revRes = await this.runner.runGit(wtPath, ['rev-list', '--count', `${ref}..HEAD`], 4_000)
+        if (!ref || ref === branch || seen.has(ref)) continue
+        seen.add(ref)
+        const revRes = await this.runner.runGit(
+          wtPath,
+          ['rev-list', '--count', `${ref}..HEAD`],
+          4_000,
+          gitOpts
+        )
         if (revRes.exitCode === 0) {
           const count = Number.parseInt(revRes.stdout.trim(), 10)
           if (Number.isFinite(count) && count >= 0) {
@@ -257,13 +319,38 @@ export class HygieneService {
       }
     }
 
+    let isSquashMerged = false
+    let squashMergedBaseRef: string | null = null
+    if (!options?.skipRevList && parsed.dirtyCount === 0 && aheadCount > 0) {
+      try {
+        const squashRes = await detectLocalSquashMerged(
+          {
+            worktreePath: wtPath,
+            branch,
+            baseRef: options?.recordedBaseRef || baseRef,
+            aheadCount,
+            dirtyCount: parsed.dirtyCount
+          },
+          (cwd, args, timeoutMs) => this.runner.runGit(cwd, args, timeoutMs, gitOpts)
+        )
+        if (squashRes.isSquashMerged) {
+          isSquashMerged = true
+          squashMergedBaseRef = squashRes.checkedBaseRef
+        }
+      } catch {
+        // Pure-local heuristic failure never blocks scan; falls back safely to ahead_branch.
+      }
+    }
+
     return {
       dirtyCount: parsed.dirtyCount,
       stagedCount: parsed.stagedCount,
       unstagedCount: parsed.unstagedCount,
       untrackedCount: parsed.untrackedCount,
       aheadCount,
-      baseRef
+      baseRef,
+      isSquashMerged,
+      squashMergedBaseRef
     }
   }
 
@@ -350,6 +437,13 @@ export class HygieneService {
       if (entry.path) psByPath.set(normalizeFsPath(entry.path), entry)
     }
 
+    const [tagsState, archivedWorktrees] = isRemote
+      ? [{} as WorktreeTagsState, [] as ArchivedWorktreeEntry[]]
+      : await Promise.all([
+          loadTagsState(this.storage).catch(() => ({}) as WorktreeTagsState),
+          loadArchivedWorktrees(this.storage).catch(() => [] as ArchivedWorktreeEntry[])
+        ])
+
     const nowMs = this.now()
     const includeMainRoots = Boolean(options?.includeMainRoots)
     const worktrees = await mapWithConcurrency(rawWorktrees, 8, async (raw): Promise<WorktreeItem> => {
@@ -375,6 +469,8 @@ export class HygieneService {
         const guard = evaluateDeleteGuard({ isMainWorktree, isWorking: occupancy.isWorking }, locale)
         return {
           id: raw.id,
+          repoId: raw.repoId ?? null,
+          parentWorktreeId: raw.parentWorktreeId ?? null,
           environment,
           isRemote: true,
           repoName: deriveRepoName(raw.projectId, raw.path),
@@ -389,7 +485,7 @@ export class HygieneService {
           unstagedCount: null,
           untrackedCount: null,
           aheadCount: null,
-          baseRef: null,
+          baseRef: raw.baseRef ?? null,
           idleDays,
           lastActivityAt,
           sizeBytes: null,
@@ -400,6 +496,8 @@ export class HygieneService {
         }
       }
 
+      const wslTarget = detectWslTarget(raw.path, raw.wslDistro)
+      const resolvedWslDistro = wslTarget.isWsl ? wslTarget.distro : (raw.wslDistro ?? null)
       const preliminaryOccupancy = evaluateOccupancy(ps, 0, locale)
       const shouldInspectGit =
         !isMainWorktree ||
@@ -409,14 +507,20 @@ export class HygieneService {
         preliminaryOccupancy.liveTerminalCount > 0
 
       const gitInfo = shouldInspectGit
-        ? await this.inspectGitWorktree(raw.path, branch, { skipRevList: isMainWorktree })
+        ? await this.inspectGitWorktree(raw.path, branch, {
+            skipRevList: isMainWorktree,
+            wslDistro: resolvedWslDistro,
+            recordedBaseRef: raw.baseRef ?? null
+          })
         : {
             dirtyCount: 0,
             stagedCount: 0,
             unstagedCount: 0,
             untrackedCount: 0,
             aheadCount: 0,
-            baseRef: branch
+            baseRef: branch,
+            isSquashMerged: false,
+            squashMergedBaseRef: null
           }
       const occupancy = evaluateOccupancy(ps, gitInfo.dirtyCount, locale)
       const lastActivityAt = Math.max(
@@ -430,13 +534,19 @@ export class HygieneService {
         dirtyCount: gitInfo.dirtyCount,
         aheadCount: gitInfo.aheadCount,
         idleDays,
-        isRemote: false
+        isRemote: false,
+        isSquashMerged: gitInfo.isSquashMerged
       })
       const guard = evaluateDeleteGuard({ isMainWorktree, isWorking: occupancy.isWorking }, locale)
       const cacheEntry = !options?.forceRefresh ? this.diskCache[normalizeCacheKey(raw.path)] : undefined
+      const pinned = isWorktreePinned(tagsState, raw.id)
+      const tags = getWorktreeTags(tagsState, raw.id)
 
       return {
         id: raw.id,
+        repoId: raw.repoId ?? null,
+        parentWorktreeId: raw.parentWorktreeId ?? null,
+        wslDistro: resolvedWslDistro,
         environment: 'local',
         isRemote: false,
         repoName: deriveRepoName(raw.projectId, raw.path),
@@ -452,6 +562,10 @@ export class HygieneService {
         untrackedCount: gitInfo.untrackedCount,
         aheadCount: gitInfo.aheadCount,
         baseRef: gitInfo.baseRef,
+        isSquashMerged: gitInfo.isSquashMerged,
+        squashMergedBaseRef: gitInfo.squashMergedBaseRef,
+        pinned,
+        tags,
         idleDays,
         lastActivityAt,
         sizeBytes: cacheEntry ? cacheEntry.sizeBytes : null,
@@ -462,12 +576,36 @@ export class HygieneService {
       }
     })
 
-    this.lastWorktrees = worktrees
-
     const scanId = ++this.bgScanToken
     const logs = await this.getLogs()
 
     if (isRemote) {
+      const remoteCleanup = await evaluateRemoteCleanup({
+        environment,
+        worktrees: worktrees.map((wt) => ({
+          id: wt.id,
+          path: wt.path,
+          isMainWorktree: wt.isMainWorktree,
+          isWorking: wt.occupancy.isWorking,
+          idleDays: wt.idleDays,
+          branch: wt.branch
+        })),
+        runner: this.runner,
+        timeoutMs: 8_000
+      })
+
+      const enrichedRemoteWorktrees = worktrees.map((wt) => {
+        const evalEntry =
+          remoteCleanup.evaluationsById[wt.id] ??
+          remoteCleanup.evaluationsByPath[normalizeFsPath(wt.path)] ??
+          null
+        return {
+          ...wt,
+          remoteCleanup: evalEntry
+        }
+      })
+      this.lastWorktrees = enrichedRemoteWorktrees
+
       const remoteStorage: StorageOverview = {
         workspacesRoot: '',
         workspacesTotalBytes: null,
@@ -490,14 +628,17 @@ export class HygieneService {
         environments,
         scannedAt: this.now(),
         scanDurationMs: Math.max(0, this.now() - startedAt),
-        worktrees,
+        worktrees: enrichedRemoteWorktrees,
         prunableEntries: [],
-        counts: computeCounts(worktrees),
+        counts: computeCounts(enrichedRemoteWorktrees),
         storage: remoteStorage,
         logs,
-        warnings
+        warnings,
+        remoteCleanup
       }
     }
+
+    this.lastWorktrees = worktrees
 
     const workspacesRoot = inferWorkspacesRootFromList(rawWorktrees, this.defaultWorkspacesRoot)
     const [wsRepoDirs, appDataDirNames, prunableEntries, orcaDatabases, freeDiskBytes] =
@@ -544,6 +685,8 @@ export class HygieneService {
       }
     })
 
+    const diskGuard = evaluateLowDiskGuard(freeDiskBytes, DEFAULT_LOW_DISK_WARNING_GB)
+
     const storage: StorageOverview = {
       workspacesRoot,
       workspacesTotalBytes: sumKnownBytes(workspacesByRepo.map((r) => r.sizeBytes)),
@@ -553,6 +696,7 @@ export class HygieneService {
       appDataTopDirs: sortByBytesDesc(appDataTopDirs).slice(0, 20),
       orcaDatabases,
       freeDiskBytes,
+      diskGuard,
       scanning: !options?.skipBackgroundScan,
       scannedAt: null,
       cacheHits: 0,
@@ -571,7 +715,9 @@ export class HygieneService {
       counts: computeCounts(worktrees),
       storage,
       logs,
-      warnings
+      warnings,
+      archivedWorktrees,
+      allTags: listAllTags(tagsState)
     }
 
     if (!options?.skipBackgroundScan) {
@@ -595,7 +741,10 @@ export class HygieneService {
     rawWorktrees: readonly RawListWorktree[]
   ): Promise<PrunableWorktreeEntry[]> {
     // Deduplicate one probe root per repository (prefer main worktree checkout).
-    const repoTargets = new Map<string, { repoName: string; repoPath: string; isMain: boolean }>()
+    const repoTargets = new Map<
+      string,
+      { repoName: string; repoPath: string; isMain: boolean; wslDistro?: string | null }
+    >()
     for (const wt of rawWorktrees) {
       const repoName = deriveRepoName(wt.projectId, wt.path)
       const key = repoName.toLowerCase()
@@ -604,7 +753,8 @@ export class HygieneService {
         repoTargets.set(key, {
           repoName,
           repoPath: wt.path,
-          isMain: Boolean(wt.isMainWorktree)
+          isMain: Boolean(wt.isMainWorktree),
+          wslDistro: wt.wslDistro ?? null
         })
       }
     }
@@ -617,7 +767,8 @@ export class HygieneService {
         const res = await this.runner.runGit(
           target.repoPath,
           ['worktree', 'list', '--porcelain'],
-          5_000
+          5_000,
+          target.wslDistro ? { wslDistro: target.wslDistro } : undefined
         )
         if (res.exitCode !== 0 || !res.stdout) return []
         return parseGitWorktreeListPorcelain(res.stdout, target.repoName, target.repoPath)
@@ -994,12 +1145,16 @@ export class HygieneService {
   }
 
   async getDirtyDetail(worktreeId: string, wtPath: string): Promise<DirtyDetail> {
+    const knownWt = this.lastWorktrees.find(
+      (w) => w.id === worktreeId || normalizeFsPath(w.path) === normalizeFsPath(wtPath)
+    )
+    const gitOpts = knownWt?.wslDistro ? { wslDistro: knownWt.wslDistro } : undefined
     const [statusRes, diffStatRes, cachedStatRes, diffRes, cachedDiffRes] = await Promise.all([
-      this.runner.runGit(wtPath, ['status', '--porcelain'], 6_000),
-      this.runner.runGit(wtPath, ['diff', '--stat'], 6_000),
-      this.runner.runGit(wtPath, ['diff', '--cached', '--stat'], 6_000),
-      this.runner.runGit(wtPath, ['diff', '--no-color'], 8_000),
-      this.runner.runGit(wtPath, ['diff', '--cached', '--no-color'], 8_000)
+      this.runner.runGit(wtPath, ['status', '--porcelain'], 6_000, gitOpts),
+      this.runner.runGit(wtPath, ['diff', '--stat'], 6_000, gitOpts),
+      this.runner.runGit(wtPath, ['diff', '--cached', '--stat'], 6_000, gitOpts),
+      this.runner.runGit(wtPath, ['diff', '--no-color'], 8_000, gitOpts),
+      this.runner.runGit(wtPath, ['diff', '--cached', '--no-color'], 8_000, gitOpts)
     ])
 
     const parsed = parseGitPorcelain(statusRes.exitCode === 0 ? statusRes.stdout : '')
@@ -1289,7 +1444,7 @@ export class HygieneService {
 
     emit('started', null, null)
 
-    const [listRes, psRes] = await Promise.all([
+    const [listRes, psRes, tagsState] = await Promise.all([
       this.runner.runOrcaJson<{ worktrees?: RawListWorktree[] }>(
         ['worktree', 'list', '--json'],
         12_000
@@ -1297,7 +1452,8 @@ export class HygieneService {
       this.runner.runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
         ['worktree', 'ps', '--since', '30d', '--json'],
         12_000
-      )
+      ),
+      loadTagsState(this.storage).catch(() => ({}) as WorktreeTagsState)
     ])
 
     let cacheDirty = false
@@ -1337,11 +1493,17 @@ export class HygieneService {
 
       let dirtyCount: number | null = null
       let aheadCount: number | null = null
-      if (targetList && !isMainWorktree && !preliminaryOccupancy.isWorking) {
+      let isSquashMerged = false
+      const pinned = isWorktreePinned(tagsState, target.worktreeId)
+      if (targetList && !isMainWorktree && !preliminaryOccupancy.isWorking && !pinned) {
         const branch = stripRefsHeads(targetList.branch)
-        const gitInfo = await this.inspectGitWorktree(livePath, branch)
+        const gitInfo = await this.inspectGitWorktree(livePath, branch, {
+          wslDistro: targetList.wslDistro ?? cachedWt?.wslDistro ?? null,
+          recordedBaseRef: targetList.baseRef ?? null
+        })
         dirtyCount = gitInfo.dirtyCount
         aheadCount = gitInfo.aheadCount
+        isSquashMerged = gitInfo.isSquashMerged
       }
 
       const guard = evaluateBatchDeleteGuard(
@@ -1351,7 +1513,9 @@ export class HygieneService {
           isMainWorktree,
           isWorking: preliminaryOccupancy.isWorking,
           dirtyCount,
-          aheadCount
+          aheadCount,
+          pinned,
+          isSquashMerged
         },
         locale
       )
@@ -1558,6 +1722,346 @@ export class HygieneService {
     await this.appendLog({
       action: 'open_folder',
       target: targetPath,
+      ok: res.ok,
+      detail: res.detail
+    })
+    return res
+  }
+
+  private async loadLiveLocalWorktreeRefs(): Promise<ReintegrateWorktreeRef[]> {
+    const locale = this.getLocale()
+    const [listRes, psRes] = await Promise.all([
+      this.runner.runOrcaJson<{ worktrees?: RawListWorktree[] }>(
+        ['worktree', 'list', '--json'],
+        12_000
+      ),
+      this.runner
+        .runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
+          ['worktree', 'ps', '--since', '30d', '--json'],
+          12_000
+        )
+        .catch(() => ({ worktrees: [] as RawPsWorktree[] }))
+    ])
+    const psById = new Map<string, RawPsWorktree>()
+    const psByPath = new Map<string, RawPsWorktree>()
+    for (const p of psRes.worktrees ?? []) {
+      if (p.worktreeId) psById.set(p.worktreeId, p)
+      if (p.path) psByPath.set(normalizeFsPath(p.path), p)
+    }
+    return (listRes.worktrees ?? []).map((raw) => {
+      const ps = psById.get(raw.id) ?? psByPath.get(normalizeFsPath(raw.path))
+      const occupancy = evaluateOccupancy(ps, 0, locale)
+      const wslTarget = detectWslTarget(raw.path, raw.wslDistro)
+      return {
+        id: raw.id,
+        repoId: raw.repoId ?? null,
+        path: raw.path,
+        branch: stripRefsHeads(raw.branch),
+        displayName: raw.displayName || path.basename(raw.path) || stripRefsHeads(raw.branch),
+        isMainWorktree: Boolean(raw.isMainWorktree),
+        isRemote: false,
+        parentWorktreeId: raw.parentWorktreeId ?? null,
+        baseRef: raw.baseRef ?? null,
+        isWorking: occupancy.isWorking,
+        wslDistro: wslTarget.isWsl ? wslTarget.distro : (raw.wslDistro ?? null)
+      }
+    })
+  }
+
+  private createWslRoutedRunner(refs: readonly { path: string; wslDistro?: string | null }[]): Pick<
+    CommandRunner,
+    'runGit' | 'runOrcaJson'
+  > {
+    const distroByPath = new Map<string, string>()
+    for (const ref of refs) {
+      if (ref.wslDistro) {
+        distroByPath.set(normalizeFsPath(ref.path), ref.wslDistro)
+      }
+    }
+    return {
+      runOrcaJson: (args, timeoutMs) => this.runner.runOrcaJson(args, timeoutMs),
+      runGit: (cwd, args, timeoutMs, options) => {
+        const wslDistro = options?.wslDistro ?? distroByPath.get(normalizeFsPath(cwd)) ?? null
+        return this.runner.runGit(cwd, args, timeoutMs, wslDistro ? { wslDistro } : undefined)
+      }
+    }
+  }
+
+  async previewReintegrateWorktree(worktreeId: string): Promise<ReintegratePreview> {
+    const refs = await this.loadLiveLocalWorktreeRefs()
+    const child = refs.find((r) => r.id === worktreeId)
+    if (!child) {
+      return {
+        ok: false,
+        childId: worktreeId,
+        childPath: '',
+        childBranch: '',
+        parentWorktreeId: null,
+        parentPath: null,
+        parentBranch: null,
+        parentDisplayName: null,
+        aheadCount: 0,
+        behindCount: 0,
+        childDirtyCount: 0,
+        parentDirtyCount: 0,
+        childActive: false,
+        parentActive: false,
+        canFastForward: false,
+        hasConflicts: false,
+        conflictFiles: [],
+        dryRunMethod: 'skipped',
+        supportedModes: [],
+        blockedReasons: [{ code: 'no_parent', message: `Worktree not found: ${worktreeId}` }]
+      }
+    }
+    const wslRunner = this.createWslRoutedRunner(refs)
+    return previewReintegrate(child, refs, wslRunner)
+  }
+
+  async executeReintegrateWorktree(input: {
+    worktreeId: string
+    mode: ReintegrateMode
+    squashMessage?: string
+    cleanupChildAfterMerge?: boolean
+    deleteChildBranch?: boolean
+  }): Promise<ReintegrateExecuteResult> {
+    const refs = await this.loadLiveLocalWorktreeRefs()
+    const child = refs.find((r) => r.id === input.worktreeId)
+    if (!child) {
+      return {
+        ok: false,
+        mode: input.mode,
+        childId: input.worktreeId,
+        parentWorktreeId: '',
+        childBranch: '',
+        parentBranch: '',
+        mergedCommitSha: null,
+        childCleanedUp: false,
+        branchDeleted: null,
+        blockedCode: 'no_parent',
+        detail: `Worktree not found: ${input.worktreeId}`
+      }
+    }
+    const parentRes = resolveParentWorktree(child, refs)
+    const parent = parentRes.parentWorktreeId
+      ? refs.find((r) => r.id === parentRes.parentWorktreeId)
+      : undefined
+    if (!parent) {
+      return {
+        ok: false,
+        mode: input.mode,
+        childId: child.id,
+        parentWorktreeId: parentRes.parentWorktreeId ?? '',
+        childBranch: child.branch,
+        parentBranch: parentRes.parentBranch ?? '',
+        mergedCommitSha: null,
+        childCleanedUp: false,
+        branchDeleted: null,
+        blockedCode: parentRes.parentWorktreeId ? 'parent_missing' : 'no_parent',
+        detail: 'Parent worktree could not be resolved'
+      }
+    }
+    const wslRunner = this.createWslRoutedRunner(refs)
+    const result = await executeReintegrate(
+      {
+        child,
+        parent,
+        mode: input.mode,
+        squashMessage: input.squashMessage,
+        cleanupChildAfterMerge: input.cleanupChildAfterMerge,
+        deleteChildBranch: input.deleteChildBranch
+      },
+      refs,
+      wslRunner
+    )
+    if (result.ok && result.childCleanedUp) {
+      delete this.diskCache[normalizeCacheKey(child.path)]
+      await this.persistCache()
+    }
+    await this.appendLog({
+      action: 'reintegrate_worktree',
+      target: child.path,
+      ok: result.ok,
+      detail: result.detail
+    })
+    return result
+  }
+
+  async archiveWorktreeById(input: {
+    worktreeId: string
+    note?: string | null
+    backupPatch?: boolean
+  }): Promise<ArchiveWorktreeResult> {
+    const locale = this.getLocale()
+    const [listRes, psRes] = await Promise.all([
+      this.runner.runOrcaJson<{ worktrees?: RawListWorktree[] }>(
+        ['worktree', 'list', '--json'],
+        12_000
+      ),
+      this.runner
+        .runOrcaJson<{ worktrees?: RawPsWorktree[] }>(
+          ['worktree', 'ps', '--since', '30d', '--json'],
+          12_000
+        )
+        .catch(() => ({ worktrees: [] as RawPsWorktree[] }))
+    ])
+    const allRaw = listRes.worktrees ?? []
+    const target = allRaw.find((w) => w.id === input.worktreeId)
+    if (!target) {
+      return {
+        ok: false,
+        entry: null,
+        patchPath: null,
+        detail: `Worktree not found: ${input.worktreeId}`
+      }
+    }
+    const ps = (psRes.worktrees ?? []).find(
+      (p) =>
+        p.worktreeId === target.id ||
+        (p.path ? normalizeFsPath(p.path) === normalizeFsPath(target.path) : false)
+    )
+    const occupancy = evaluateOccupancy(ps, 0, locale)
+    const repoName = deriveRepoName(target.projectId, target.path)
+    const mainWt = allRaw.find(
+      (w) =>
+        w.isMainWorktree &&
+        ((target.repoId && w.repoId === target.repoId) ||
+          deriveRepoName(w.projectId, w.path).toLowerCase() === repoName.toLowerCase())
+    )
+    const cachedWt = this.lastWorktrees.find((w) => w.id === target.id)
+    const wslRunner = this.createWslRoutedRunner(
+      allRaw.map((r) => ({ path: r.path, wslDistro: r.wslDistro ?? null }))
+    )
+
+    const result = await archiveWorktree(
+      {
+        worktreeId: target.id,
+        repoId: target.repoId ?? null,
+        repoName,
+        repoRootPath: mainWt?.path ?? null,
+        path: target.path,
+        branch: stripRefsHeads(target.branch),
+        displayName: target.displayName || path.basename(target.path) || stripRefsHeads(target.branch),
+        parentWorktreeId: target.parentWorktreeId ?? null,
+        isMainWorktree: Boolean(target.isMainWorktree),
+        isWorking: occupancy.isWorking,
+        isRemote: false,
+        dirtyCount: cachedWt?.dirtyCount ?? null,
+        note: input.note ?? null,
+        backupPatch: input.backupPatch ?? true,
+        backupRoot: this.backupRoot
+      },
+      {
+        storage: this.storage,
+        runner: wslRunner,
+        now: this.now
+      }
+    )
+
+    if (result.ok) {
+      delete this.diskCache[normalizeCacheKey(target.path)]
+      await this.persistCache()
+    }
+    await this.appendLog({
+      action: 'archive_worktree',
+      target: target.path,
+      ok: result.ok,
+      detail: result.detail
+    })
+    return result
+  }
+
+  async restoreArchivedWorktreeById(input: {
+    archiveId: string
+    newName?: string
+    reapplyPatch?: boolean
+  }): Promise<RestoreWorktreeResult> {
+    const result = await restoreArchivedWorktree(input, {
+      storage: this.storage,
+      runner: this.runner
+    })
+    await this.appendLog({
+      action: 'restore_worktree',
+      target: result.restoredPath || input.archiveId,
+      ok: result.ok,
+      detail: result.detail
+    })
+    return result
+  }
+
+  async removeArchivedWorktreeEntry(
+    archiveId: string
+  ): Promise<{ ok: boolean; removed: boolean; entries: ArchivedWorktreeEntry[] }> {
+    return removeArchiveEntry(this.storage, archiveId)
+  }
+
+  async addTag(
+    worktreeId: string,
+    tag: string
+  ): Promise<{
+    ok: boolean
+    added: string | null
+    tags: string[]
+    allTags: Array<{ tag: string; count: number }>
+  }> {
+    const current = await loadTagsState(this.storage)
+    const { state, added } = addWorktreeTag(current, worktreeId, tag, this.now())
+    if (added) {
+      await saveTagsState(this.storage, state)
+    }
+    return {
+      ok: added !== null,
+      added,
+      tags: getWorktreeTags(state, worktreeId),
+      allTags: listAllTags(state)
+    }
+  }
+
+  async removeTag(
+    worktreeId: string,
+    tag: string
+  ): Promise<{
+    ok: boolean
+    tags: string[]
+    allTags: Array<{ tag: string; count: number }>
+  }> {
+    const current = await loadTagsState(this.storage)
+    const next = removeWorktreeTag(current, worktreeId, tag, this.now())
+    await saveTagsState(this.storage, next)
+    return {
+      ok: true,
+      tags: getWorktreeTags(next, worktreeId),
+      allTags: listAllTags(next)
+    }
+  }
+
+  async setPinned(
+    worktreeId: string,
+    pinned: boolean
+  ): Promise<{ ok: boolean; worktreeId: string; pinned: boolean }> {
+    const current = await loadTagsState(this.storage)
+    const next = setWorktreePinned(current, worktreeId, pinned, this.now())
+    await saveTagsState(this.storage, next)
+    return {
+      ok: true,
+      worktreeId,
+      pinned: isWorktreePinned(next, worktreeId)
+    }
+  }
+
+  async reclaimRemoteWorktreeEntry(input: {
+    environment: string
+    worktreeId: string
+    path: string
+    isMainWorktree: boolean
+    isWorking: boolean
+    deleteBranch?: boolean
+    force?: boolean
+  }) {
+    const res = await reclaimRemoteWorktree(input, this.runner)
+    await this.appendLog({
+      action: 'remote_reclaim_worktree',
+      target: input.path,
       ok: res.ok,
       detail: res.detail
     })

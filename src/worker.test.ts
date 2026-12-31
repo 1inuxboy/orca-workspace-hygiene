@@ -4,6 +4,7 @@ import * as path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { CommandResult, CommandRunner } from './cli.ts'
 import {
+  type DiskFsAdapter,
   type DiskSizeCacheMap,
   getOrComputeDirSize,
   normalizeCacheKey
@@ -2481,6 +2482,254 @@ test('v0.3 read-only SQLite DB discovery/advisory and statfs low-disk warning (w
     })
     const degradedSnap = await serviceNoStatfs.scanFast({ skipBackgroundScan: true })
     assert.equal(degradedSnap.storage.freeDiskBytes, null)
+  } finally {
+    main.setWorkerTestDeps(undefined)
+  }
+})
+
+test('v0.4 worker integration: tags/pin exclude batch reclaim, soft archive preserves branch, squash+WSL+remote eval, reintegrate & diskGuard', async () => {
+  const nowMs = 1_798_600_000_000
+  const GB = 1024 * 1024 * 1024
+  const rmCalls: string[][] = []
+  const gitCalls: Array<{ cwd: string; args: readonly string[]; wslDistro?: string | null }> = []
+  let worktreesState = [
+    {
+      id: 'repo1::/repos/acme',
+      repoId: 'repo1',
+      projectId: 'github.com/acme/web',
+      path: '/repos/acme',
+      branch: 'refs/heads/main',
+      isMainWorktree: true,
+      displayName: 'main',
+      lastActivityAt: nowMs - 10 * 86_400_000
+    },
+    {
+      id: 'repo1::/ws/acme/feat-squash',
+      repoId: 'repo1',
+      projectId: 'github.com/acme/web',
+      path: '/ws/acme/feat-squash',
+      branch: 'refs/heads/feat/squash',
+      parentWorktreeId: 'repo1::/repos/acme',
+      baseRef: 'main',
+      wslDistro: 'Ubuntu-24.04',
+      isMainWorktree: false,
+      displayName: 'feat-squash',
+      lastActivityAt: nowMs - 5 * 86_400_000
+    }
+  ]
+
+  const mockRunner: CommandRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      if (args[0] === 'host' && args[1] === 'list') {
+        return {
+          hosts: [
+            { kind: 'local', platform: 'win32' },
+            { kind: 'environment', name: 'remote-box', selector: '--environment remote-box', platform: 'linux' }
+          ]
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        if (args.includes('--environment')) {
+          return {
+            worktrees: [
+              {
+                id: 'r1::/srv/web/old-wt',
+                path: '/srv/web/old-wt',
+                branch: 'refs/heads/feat/remote-old',
+                isMainWorktree: false,
+                displayName: 'old-wt',
+                lastActivityAt: nowMs - 8 * 86_400_000
+              }
+            ]
+          } as T
+        }
+        return { worktrees: worktreesState } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return { worktrees: [] } as T
+      }
+      if (args[0] === 'workspace' && args[1] === 'cleanup' && args[2] === 'preview') {
+        return {
+          evaluatedAt: nowMs,
+          rows: [
+            {
+              worktreeId: 'r1::/srv/web/old-wt',
+              path: '/srv/web/old-wt',
+              evaluation: { action: 'remove', cause: 'idle-clean', reason: 'stale remote branch' }
+            }
+          ]
+        } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'rm') {
+        rmCalls.push([...args])
+        const selector = args[args.indexOf('--worktree') + 1] ?? ''
+        const id = selector.replace(/^id:/, '')
+        worktreesState = worktreesState.filter((w) => w.id !== id)
+        return { ok: true, branchDeleted: false } as T
+      }
+      if (args[0] === 'worktree' && args[1] === 'create') {
+        const restored = {
+          id: 'repo1::/ws/acme/feat-squash-restored',
+          repoId: 'repo1',
+          projectId: 'github.com/acme/web',
+          path: '/ws/acme/feat-squash-restored',
+          branch: 'refs/heads/feat/squash',
+          parentWorktreeId: 'repo1::/repos/acme',
+          baseRef: 'main',
+          wslDistro: 'Ubuntu-24.04',
+          isMainWorktree: false,
+          displayName: 'feat-squash',
+          lastActivityAt: nowMs
+        }
+        worktreesState = [...worktreesState, restored]
+        return { worktree: { path: restored.path } } as T
+      }
+      throw new Error(`Unexpected orca args: ${args.join(' ')}`)
+    },
+    async runGit(cwd, args, _timeoutMs, options): Promise<CommandResult> {
+      gitCalls.push({ cwd, args, wslDistro: options?.wslDistro })
+      if (args[0] === 'status') {
+        return { stdout: '## feat/squash\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'rev-list' && args[1] === '--count') {
+        return { stdout: '2\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'rev-list' && args[1] === '--left-right') {
+        return { stdout: '0\t2\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'merge-base') {
+        return { stdout: '1111111111111111111111111111111111111111\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+        return { stdout: '2222222222222222222222222222222222222222\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'rev-parse' && args[1]?.endsWith('^{tree}')) {
+        return {
+          stdout: args[1].startsWith('1111') ? 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' : 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n',
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'rev-parse' && args[1] === '--verify') {
+        return { stdout: '2222222222222222222222222222222222222222\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'commit-tree') {
+        return { stdout: '3333333333333333333333333333333333333333\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'cherry') {
+        return { stdout: '- 3333333333333333333333333333333333333333\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'merge-tree') {
+        return { stdout: '4444444444444444444444444444444444444444\n', stderr: '', exitCode: 0 }
+      }
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return { stdout: '', stderr: '', exitCode: 0 }
+      }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    },
+    async openFolder() {
+      return { ok: true, detail: 'ok' }
+    }
+  }
+
+  const mockFs: DiskFsAdapter = {
+    async stat() {
+      return { size: 0, mtimeMs: nowMs, isDirectory: () => true }
+    },
+    async lstat() {
+      return { size: 0, mtimeMs: nowMs, isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false }
+    },
+    async readdirWithTypes() {
+      return []
+    },
+    async statfs() {
+      return { bsize: 4096, bavail: (4 * GB) / 4096, blocks: (100 * GB) / 4096 }
+    }
+  }
+
+  main.setWorkerTestDeps({
+    runner: mockRunner,
+    isCheckMode: true,
+    now: () => nowMs,
+    serviceOverrides: {
+      fsAdapter: mockFs,
+      workspacesRoot: '/ws',
+      appDataRoot: '/appdata',
+      now: () => nowMs
+    }
+  })
+
+  try {
+    const host = mockHost({ settings: { language: 'en', lowDiskWarningGB: 10 } })
+    const worker = await mountWorker(main, { host })
+    try {
+      // 1. Scan detects local squash-merged branch, WSL distro routing, and critical low-disk guard
+      const snap = await worker.request('hygiene.scan', { forceRefresh: true })
+      const child = snap.worktrees.find((w) => w.id === 'repo1::/ws/acme/feat-squash')
+      assert.ok(child)
+      assert.equal(child.isSquashMerged, true)
+      assert.equal(child.bucket, 'reclaimable')
+      assert.equal(child.wslDistro, 'Ubuntu-24.04')
+      assert.equal(gitCalls.some((c) => c.wslDistro === 'Ubuntu-24.04'), true)
+      assert.equal(snap.storage.diskGuard?.severity, 'critical')
+      assert.equal(snap.storage.diskGuard?.isLow, true)
+      assert.equal(explainWorktree(child, 'en').kind, 'squash_merged')
+
+      // 2. Tagging + Pin/Protect exclude worktree from worker batch delete guardrail
+      const addRes = await worker.request('hygiene.addTag', {
+        worktreeId: child.id,
+        tag: 'Release-v0.4'
+      })
+      assert.equal(addRes.added, 'release-v0.4')
+      await worker.request('hygiene.setPinned', { worktreeId: child.id, pinned: true })
+
+      const batchRes = await worker.request('hygiene.batchDeleteWorktrees', {
+        environment: 'local',
+        targets: [{ worktreeId: child.id, path: child.path }]
+      })
+      assert.equal(batchRes.succeeded, 0)
+      assert.equal(batchRes.failed, 1)
+      assert.match(batchRes.results[0].error ?? '', /Pinned/i)
+
+      // 3. Reintegrate preview works through WSL-routed runner without mutating
+      const preview = await worker.request('hygiene.previewReintegrate', { worktreeId: child.id })
+      assert.equal(preview.ok, true)
+      assert.equal(preview.parentBranch, 'main')
+      assert.equal(preview.canFastForward, true)
+      assert.equal(preview.hasConflicts, false)
+
+      // 4. Soft Archive preserves Git branch (NEVER --delete-branch) and restores cleanly
+      const archiveRes = await worker.request('hygiene.archiveWorktree', {
+        worktreeId: child.id,
+        note: 'Paused for QA',
+        backupPatch: false
+      })
+      assert.equal(archiveRes.ok, true)
+      assert.ok(archiveRes.entry)
+      assert.equal(rmCalls.length, 1)
+      assert.equal(rmCalls[0].includes('--delete-branch'), false)
+
+      const afterArchive = await worker.request('hygiene.scan', { forceRefresh: false })
+      assert.equal(afterArchive.archivedWorktrees?.length, 1)
+      assert.equal(afterArchive.archivedWorktrees?.[0].note, 'Paused for QA')
+
+      const restoreRes = await worker.request('hygiene.restoreWorktree', {
+        archiveId: archiveRes.entry.id,
+        reapplyPatch: false
+      })
+      assert.equal(restoreRes.ok, true)
+      assert.equal(restoreRes.branch, 'feat/squash')
+
+      // 5. Remote scan integrates Orca cleanup preview evaluation honestly
+      const remoteSnap = await worker.request('hygiene.scan', { environment: 'remote-box' })
+      assert.equal(remoteSnap.isRemote, true)
+      assert.equal(remoteSnap.remoteCleanup?.previewSupported, true)
+      assert.equal(remoteSnap.remoteCleanup?.reclaimableCandidateCount, 1)
+      assert.equal(remoteSnap.worktrees[0].remoteCleanup?.eligible, true)
+      assert.equal(explainWorktree(remoteSnap.worktrees[0], 'en').kind, 'remote_reclaimable')
+    } finally {
+      await worker.deactivate()
+    }
   } finally {
     main.setWorkerTestDeps(undefined)
   }
