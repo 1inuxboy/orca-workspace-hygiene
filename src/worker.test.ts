@@ -395,7 +395,7 @@ test('HygieneService: dirty detail, patch backup + delete, guardrails, and AppDa
         throw new Error(`Unexpected orca args: ${args.join(' ')}`)
       },
       async runGit(cwd: string, args: readonly string[]): Promise<CommandResult> {
-        if (cwd === wtDirty && args[0] === 'status') {
+        if (cwd === wtDirty && args.includes('status')) {
           return { stdout: ' M index.ts\n?? untracked.txt\n', stderr: '', exitCode: 0 }
         }
         if (cwd === wtDirty && args[0] === 'diff' && args[1] === '--stat') {
@@ -1628,7 +1628,7 @@ test('HygieneService.batchDeleteWorktrees streams per-item progress, enforces wo
       throw new Error(`Unexpected orca args: ${args.join(' ')}`)
     },
     async runGit(cwd: string, args: readonly string[]): Promise<CommandResult> {
-      if (args[0] === 'status') {
+      if (args.includes('status')) {
         if (cwd.includes('turned-dirty')) {
           return { stdout: '## feat/dirty...origin/main\n M src/app.ts\n', stderr: '', exitCode: 0 }
         }
@@ -2588,7 +2588,7 @@ test('v0.4 worker integration: tags/pin exclude batch reclaim, soft archive pres
     },
     async runGit(cwd, args, _timeoutMs, options): Promise<CommandResult> {
       gitCalls.push({ cwd, args, wslDistro: options?.wslDistro })
-      if (args[0] === 'status') {
+      if (args.includes('status')) {
         return { stdout: '## feat/squash\n', stderr: '', exitCode: 0 }
       }
       if (args[0] === 'rev-list' && args[1] === '--count') {
@@ -2732,5 +2732,135 @@ test('v0.4 worker integration: tags/pin exclude batch reclaim, soft archive pres
     }
   } finally {
     main.setWorkerTestDeps(undefined)
+  }
+})
+
+test('v0.4 WSL routing: deleteWorktree patch backup and pruneGhostWorktrees forward wslDistro and fail closed on git status error', async () => {
+  const tmpBackup = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-wsl-backup-'))
+  try {
+    const gitCalls: Array<{ cwd: string; args: readonly string[]; wslDistro?: string | null }> = []
+    const rmCalls: string[][] = []
+    let failStatus = false
+
+    const runner: CommandRunner = {
+      async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+        if (args[0] === 'host' && args[1] === 'list') return { hosts: [] } as T
+        if (args[0] === 'worktree' && args[1] === 'list') {
+          return {
+            worktrees: [
+              {
+                id: 'wsl-repo::/home/dev/acme',
+                repoId: 'wsl-repo',
+                projectId: 'github.com/acme/web',
+                path: '/home/dev/acme',
+                branch: 'refs/heads/main',
+                isMainWorktree: true,
+                wslDistro: 'Ubuntu-24.04',
+                displayName: 'main'
+              },
+              {
+                id: 'wsl-repo::/home/dev/acme-dirty',
+                repoId: 'wsl-repo',
+                projectId: 'github.com/acme/web',
+                path: '/home/dev/acme-dirty',
+                branch: 'refs/heads/feat/wsl-dirty',
+                isMainWorktree: false,
+                wslDistro: 'Ubuntu-24.04',
+                displayName: 'acme-dirty'
+              }
+            ]
+          } as T
+        }
+        if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [] } as T
+        if (args[0] === 'worktree' && args[1] === 'rm') {
+          rmCalls.push([...args])
+          return { ok: true, branchDeleted: false } as T
+        }
+        throw new Error(`Unexpected orca args: ${args.join(' ')}`)
+      },
+      async runGit(cwd, args, _timeoutMs, options): Promise<CommandResult> {
+        gitCalls.push({ cwd, args, wslDistro: options?.wslDistro })
+        if (args.includes('status')) {
+          if (failStatus) {
+            return { stdout: '', stderr: 'wsl git unavailable', exitCode: 128 }
+          }
+          return { stdout: ' M src/index.ts\n', stderr: '', exitCode: 0 }
+        }
+        if (args[0] === 'diff' && args[1] === 'HEAD') {
+          return {
+            stdout: 'diff --git a/src/index.ts b/src/index.ts\n--- a/src/index.ts\n+++ b/src/index.ts\n@@ -1 +1 @@\n-old\n+new\n',
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        if (args[0] === 'worktree' && args[1] === 'list') {
+          return {
+            stdout: 'worktree /home/dev/acme\nHEAD 1111111\n\nworktree /home/dev/acme-gone\nHEAD 2222222\nprunable gitdir file points to non-existent location\n',
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        return { stdout: '', stderr: '', exitCode: 0 }
+      },
+      async openFolder() {
+        return { ok: true, detail: 'ok' }
+      }
+    }
+
+    const service = new HygieneService({
+      runner,
+      storage: { async get() { return undefined }, async set() {} },
+      backupRoot: tmpBackup,
+      workspacesRoot: tmpBackup,
+      appDataRoot: tmpBackup
+    })
+
+    // 1. Scan captures WSL distro for prunable repos, and pruneGhostWorktrees forwards wslDistro
+    await service.scanFast({ skipBackgroundScan: true })
+    gitCalls.length = 0
+    const pruneRes = await service.pruneGhostWorktrees()
+    assert.equal(pruneRes.ok, true)
+    assert.equal(pruneRes.totalPruned, 1)
+    assert.equal(
+      gitCalls.some((c) => c.args[0] === 'worktree' && c.args[1] === 'prune' && c.wslDistro === 'Ubuntu-24.04'),
+      true,
+      'pruneGhostWorktrees must forward wslDistro'
+    )
+
+    // 2. deleteWorktree with backupPatchFirst forwards wslDistro into exportPatchBackup
+    gitCalls.length = 0
+    const delRes = await service.deleteWorktree({
+      worktreeId: 'wsl-repo::/home/dev/acme-dirty',
+      path: '/home/dev/acme-dirty',
+      backupPatchFirst: true
+    })
+    assert.equal(delRes.ok, true)
+    assert.ok(delRes.patchPath)
+    assert.equal(
+      gitCalls.some((c) => c.args.includes('status') && c.wslDistro === 'Ubuntu-24.04'),
+      true,
+      'exportPatchBackup must forward wslDistro on git status'
+    )
+    assert.equal(
+      gitCalls.some((c) => c.args[0] === 'diff' && c.wslDistro === 'Ubuntu-24.04'),
+      true,
+      'exportPatchBackup must forward wslDistro on git diff'
+    )
+
+    // 3. When git status fails during backupPatchFirst, deleteWorktree aborts BEFORE invoking orca worktree rm --force
+    rmCalls.length = 0
+    failStatus = true
+    await assert.rejects(
+      () =>
+        service.deleteWorktree({
+          worktreeId: 'wsl-repo::/home/dev/acme-dirty',
+          path: '/home/dev/acme-dirty',
+          backupPatchFirst: true
+        }),
+      /Failed to inspect Git status before \.patch backup/i
+    )
+    assert.equal(rmCalls.length, 0, 'failed backup must NEVER proceed to orca worktree rm --force')
+  } finally {
+    await fsp.rm(tmpBackup, { recursive: true, force: true })
   }
 })

@@ -193,6 +193,7 @@ export class HygieneService {
   private bgScanToken = 0
   private lastWorktrees: WorktreeItem[] = []
   private lastPrunableEntries: PrunableWorktreeEntry[] = []
+  private lastPrunableRepoDistros = new Map<string, string | null>()
 
   constructor(options: HygieneServiceOptions) {
     this.getLocale = options.getLocale ?? (() => 'en')
@@ -760,6 +761,12 @@ export class HygieneService {
     }
 
     const targets = [...repoTargets.values()]
+    this.lastPrunableRepoDistros.clear()
+    for (const target of targets) {
+      if (target.wslDistro) {
+        this.lastPrunableRepoDistros.set(normalizeFsPath(target.repoPath), target.wslDistro)
+      }
+    }
     if (targets.length === 0) return []
 
     const perRepo = await mapWithConcurrency(targets, 4, async (target) => {
@@ -928,10 +935,18 @@ export class HygieneService {
     let totalPruned = 0
 
     for (const target of targets) {
+      const targetKey = normalizeFsPath(target.repoPath)
+      const wslDistro =
+        this.lastPrunableRepoDistros.get(targetKey) ??
+        this.lastWorktrees.find((w) => normalizeFsPath(w.path) === targetKey)?.wslDistro ??
+        null
+      const gitOpts = wslDistro ? { wslDistro } : undefined
+
       const preList = await this.runner.runGit(
         target.repoPath,
         ['worktree', 'list', '--porcelain'],
-        5_000
+        5_000,
+        gitOpts
       )
       const beforeEntries =
         preList.exitCode === 0
@@ -939,7 +954,12 @@ export class HygieneService {
           : []
       const expectedPruned = beforeEntries.length
 
-      const pruneRes = await this.runner.runGit(target.repoPath, ['worktree', 'prune'], 10_000)
+      const pruneRes = await this.runner.runGit(
+        target.repoPath,
+        ['worktree', 'prune'],
+        10_000,
+        gitOpts
+      )
       if (pruneRes.exitCode === 0) {
         succeededRepos += 1
         totalPruned += expectedPruned
@@ -1200,12 +1220,25 @@ export class HygieneService {
     }
   }
 
-  async exportPatchBackup(wtPath: string, label: string): Promise<string> {
+  async exportPatchBackup(
+    wtPath: string,
+    label: string,
+    options?: { wslDistro?: string | null }
+  ): Promise<string> {
+    const gitOpts = options?.wslDistro ? { wslDistro: options.wslDistro } : undefined
     const [statusRes, diffHeadRes] = await Promise.all([
-      this.runner.runGit(wtPath, ['status', '--porcelain'], 6_000),
-      this.runner.runGit(wtPath, ['diff', 'HEAD', '--no-color'], 10_000)
+      this.runner.runGit(wtPath, ['-c', 'core.quotepath=false', 'status', '--porcelain'], 6_000, gitOpts),
+      this.runner.runGit(wtPath, ['diff', 'HEAD', '--no-color'], 10_000, gitOpts)
     ])
-    const parsed = parseGitPorcelain(statusRes.exitCode === 0 ? statusRes.stdout : '')
+    if (statusRes.exitCode !== 0) {
+      const errDetail = statusRes.stderr.trim() || statusRes.stdout.trim() || `exit ${statusRes.exitCode}`
+      const err = new Error(
+        `Failed to inspect Git status before .patch backup (${errDetail}); delete aborted to prevent silent data loss.`
+      ) as Error & { code?: string }
+      err.code = 'backup_failed'
+      throw err
+    }
+    const parsed = parseGitPorcelain(statusRes.stdout)
     const untracked = parsed.files.filter((f) => f.category === 'untracked')
 
     const sections: string[] = [
@@ -1220,8 +1253,8 @@ export class HygieneService {
       sections.push(diffHeadRes.stdout)
     } else {
       const [staged, unstaged] = await Promise.all([
-        this.runner.runGit(wtPath, ['diff', '--cached', '--no-color'], 8_000),
-        this.runner.runGit(wtPath, ['diff', '--no-color'], 8_000)
+        this.runner.runGit(wtPath, ['diff', '--cached', '--no-color'], 8_000, gitOpts),
+        this.runner.runGit(wtPath, ['diff', '--no-color'], 8_000, gitOpts)
       ])
       if (staged.stdout.trim()) sections.push(staged.stdout)
       if (unstaged.stdout.trim()) sections.push(unstaged.stdout)
@@ -1312,7 +1345,13 @@ export class HygieneService {
     let patchPath: string | null = null
     if (!isRemote && input.backupPatchFirst) {
       const label = targetList?.displayName || path.basename(input.path)
-      patchPath = await this.exportPatchBackup(input.path, label)
+      const cachedMatch = this.lastWorktrees.find(
+        (w) =>
+          w.environment === environment &&
+          (w.id === input.worktreeId || normalizeFsPath(w.path) === normalizeFsPath(input.path))
+      )
+      const wslDistro = targetList?.wslDistro ?? cachedMatch?.wslDistro ?? null
+      patchPath = await this.exportPatchBackup(input.path, label, { wslDistro })
     }
 
     const rmArgs = ['worktree', 'rm', '--worktree', `id:${input.worktreeId}`, ...envArgs, '--json']

@@ -40,7 +40,7 @@ test('archiveWorktree refuses main root, working, remote, detached HEAD, and dir
     },
     async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
       if (args[0] === 'rev-parse') return { stdout: 'abc1234\n', stderr: '', exitCode: 0 }
-      if (args[0] === 'status') return { stdout: ' M src/index.ts\n', stderr: '', exitCode: 0 }
+      if (args.includes('status')) return { stdout: ' M src/index.ts\n', stderr: '', exitCode: 0 }
       return { stdout: '', stderr: '', exitCode: 0 }
     }
   }
@@ -109,7 +109,7 @@ test('archiveWorktree preserves branch (NEVER --delete-branch), persists metadat
     },
     async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
       if (args[0] === 'rev-parse') return { stdout: 'deadbeef1234567890\n', stderr: '', exitCode: 0 }
-      if (args[0] === 'status') return { stdout: '', stderr: '', exitCode: 0 }
+      if (args.includes('status')) return { stdout: '', stderr: '', exitCode: 0 }
       return { stdout: '', stderr: '', exitCode: 0 }
     }
   }
@@ -202,7 +202,7 @@ test('archiveWorktree backs up dirty .patch before rm --force and preserves back
     },
     async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
       if (args[0] === 'rev-parse') return { stdout: '11223344\n', stderr: '', exitCode: 0 }
-      if (args[0] === 'status') return { stdout: ' M src/app.ts\n', stderr: '', exitCode: 0 }
+      if (args.includes('status')) return { stdout: ' M src/app.ts\n', stderr: '', exitCode: 0 }
       if (args[0] === 'diff' && args[1] === 'HEAD') {
         return {
           stdout: 'diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-old\n+new\n',
@@ -435,7 +435,7 @@ test('archiveWorktree aborts cleanly if writePatchFile fails, and restoreArchive
     async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
       gitCalls.push([...args])
       if (args[0] === 'rev-parse') return { stdout: '9999aaaa\n', stderr: '', exitCode: 0 }
-      if (args[0] === 'status') return { stdout: ' M file.ts\n', stderr: '', exitCode: 0 }
+      if (args.includes('status')) return { stdout: ' M file.ts\n', stderr: '', exitCode: 0 }
       if (args[0] === 'diff') return { stdout: 'diff --git a/file.ts b/file.ts\n', stderr: '', exitCode: 0 }
       return { stdout: '', stderr: '', exitCode: 0 }
     }
@@ -542,4 +542,127 @@ test('sanitizeArchiveBox and removeArchiveEntry filter invalid entries, dedupe, 
   assert.equal(missing.ok, true)
   assert.equal(missing.removed, false)
   assert.equal(missing.entries.length, 1)
+})
+
+test('archiveWorktree fails closed on git status error, empty dirty patch, and binary or >64KB untracked files (never calls rm --force)', async () => {
+  const storage = createMemoryStore()
+  const rmCalls: string[][] = []
+
+  // 1. Failed git status must fail closed before invoking orca worktree rm
+  const failingStatusRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      rmCalls.push([...args])
+      return {} as T
+    },
+    async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
+      if (args[0] === 'rev-parse') return { stdout: 'abc1234\n', stderr: '', exitCode: 0 }
+      if (args.includes('status')) return { stdout: '', stderr: 'fatal: not a git repository', exitCode: 128 }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    }
+  }
+  const statusFailRes = await archiveWorktree(
+    {
+      worktreeId: 'repo-s::/ws/demo/broken',
+      repoName: 'demo',
+      path: '/ws/demo/broken',
+      branch: 'feat/broken',
+      displayName: 'broken',
+      isMainWorktree: false,
+      isWorking: false
+    },
+    { storage, runner: failingStatusRunner }
+  )
+  assert.equal(statusFailRes.ok, false)
+  assert.match(statusFailRes.detail, /status/i)
+  assert.equal(rmCalls.length, 0)
+
+  // 2. Dirty worktree that yields an empty patch must refuse archiving (NEVER rm --force without backup)
+  const emptyPatchRunner = {
+    async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+      rmCalls.push([...args])
+      return {} as T
+    },
+    async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
+      if (args[0] === 'rev-parse') return { stdout: 'abc1234\n', stderr: '', exitCode: 0 }
+      if (args.includes('status')) return { stdout: ' M src/a.ts\n', stderr: '', exitCode: 0 }
+      return { stdout: '', stderr: '', exitCode: 0 }
+    }
+  }
+  const emptyPatchRes = await archiveWorktree(
+    {
+      worktreeId: 'repo-s::/ws/demo/empty-diff',
+      repoName: 'demo',
+      path: '/ws/demo/empty-diff',
+      branch: 'feat/empty-diff',
+      displayName: 'empty-diff',
+      isMainWorktree: false,
+      isWorking: false
+    },
+    { storage, runner: emptyPatchRunner }
+  )
+  assert.equal(emptyPatchRes.ok, false)
+  assert.match(emptyPatchRes.detail, /empty \.patch/i)
+  assert.equal(rmCalls.length, 0)
+
+  // 3. Binary untracked file & >64KB untracked file must both refuse archiving naming the skipped file
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-archive-guard-'))
+  try {
+    await fsp.writeFile(path.join(tmpRoot, 'blob.bin'), 'PNG\0BINARY\0DATA', 'utf8')
+    await fsp.writeFile(path.join(tmpRoot, 'large.txt'), 'x'.repeat(70 * 1024), 'utf8')
+
+    const makeUntrackedRunner = (fileName: string) => ({
+      async runOrcaJson<T>(args: readonly string[]): Promise<T> {
+        rmCalls.push([...args])
+        return {} as T
+      },
+      async runGit(_cwd: string, args: readonly string[]): Promise<CommandResult> {
+        if (args[0] === 'rev-parse') return { stdout: 'abc1234\n', stderr: '', exitCode: 0 }
+        if (args.includes('status')) {
+          return { stdout: ` M tracked.ts\n?? ${fileName}\n`, stderr: '', exitCode: 0 }
+        }
+        if (args[0] === 'diff' && args[1] === 'HEAD') {
+          return {
+            stdout: 'diff --git a/tracked.ts b/tracked.ts\n--- a/tracked.ts\n+++ b/tracked.ts\n@@ -1 +1 @@\n-a\n+b\n',
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        return { stdout: '', stderr: '', exitCode: 0 }
+      }
+    })
+
+    const binRes = await archiveWorktree(
+      {
+        worktreeId: `repo-s::${tmpRoot}`,
+        repoName: 'demo',
+        path: tmpRoot,
+        branch: 'feat/bin',
+        displayName: 'bin',
+        isMainWorktree: false,
+        isWorking: false
+      },
+      { storage, runner: makeUntrackedRunner('blob.bin') }
+    )
+    assert.equal(binRes.ok, false)
+    assert.match(binRes.detail, /blob\.bin.*binary/i)
+    assert.equal(rmCalls.length, 0)
+
+    const largeRes = await archiveWorktree(
+      {
+        worktreeId: `repo-s::${tmpRoot}`,
+        repoName: 'demo',
+        path: tmpRoot,
+        branch: 'feat/large',
+        displayName: 'large',
+        isMainWorktree: false,
+        isWorking: false
+      },
+      { storage, runner: makeUntrackedRunner('large.txt') }
+    )
+    assert.equal(largeRes.ok, false)
+    assert.match(largeRes.detail, /large\.txt.*64 KB/i)
+    assert.equal(rmCalls.length, 0)
+  } finally {
+    await fsp.rm(tmpRoot, { recursive: true, force: true })
+  }
 })

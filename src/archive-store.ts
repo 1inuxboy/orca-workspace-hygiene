@@ -119,7 +119,33 @@ function parseOptionalString(value: unknown): string | null {
 function unquoteGitPath(raw: string): string {
   const trimmed = raw.trim()
   if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\')
+    const inner = trimmed.slice(1, -1)
+    const bytes: number[] = []
+    for (let i = 0; i < inner.length; i += 1) {
+      if (inner[i] === '\\' && i + 1 < inner.length) {
+        const oct = inner.slice(i + 1, i + 4)
+        if (/^[0-7]{3}$/.test(oct)) {
+          bytes.push(Number.parseInt(oct, 8))
+          i += 3
+          continue
+        }
+        const next = inner[i + 1]
+        i += 1
+        if (next === 'n') bytes.push(0x0a)
+        else if (next === 'r') bytes.push(0x0d)
+        else if (next === 't') bytes.push(0x09)
+        else if (next === 'b') bytes.push(0x08)
+        else if (next === 'f') bytes.push(0x0c)
+        else if (next === 'v') bytes.push(0x0b)
+        else if (next === 'a') bytes.push(0x07)
+        else {
+          for (const b of Buffer.from(next, 'utf8')) bytes.push(b)
+        }
+        continue
+      }
+      for (const b of Buffer.from(inner[i], 'utf8')) bytes.push(b)
+    }
+    return Buffer.from(bytes).toString('utf8')
   }
   return trimmed
 }
@@ -147,30 +173,45 @@ function parsePorcelainStatus(stdout: string): ParsedPorcelainStatus {
   return { dirtyCount, trackedDirtyCount, untrackedFiles }
 }
 
-async function expandUntrackedFiles(worktreePath: string, entries: readonly string[]): Promise<string[]> {
-  const out: string[] = []
+const MAX_UNTRACKED_FILES_COUNT = 100
+
+async function expandUntrackedFiles(
+  worktreePath: string,
+  entries: readonly string[]
+): Promise<{ files: string[]; skipped: string[] }> {
+  const files: string[] = []
+  const skipped: string[] = []
   const queue = [...entries]
-  while (queue.length > 0 && out.length < 100) {
+  while (queue.length > 0) {
+    if (files.length >= MAX_UNTRACKED_FILES_COUNT) {
+      skipped.push(`(more than ${MAX_UNTRACKED_FILES_COUNT} untracked files)`)
+      break
+    }
     const rel = queue.shift()!
     const cleanRel = rel.replace(/\/+$/, '')
     if (!cleanRel) continue
     const full = path.join(worktreePath, cleanRel)
     try {
       const st = await fsp.lstat(full)
-      if (st.isSymbolicLink()) continue
+      if (st.isSymbolicLink()) {
+        skipped.push(`${cleanRel} (symlink)`)
+        continue
+      }
       if (st.isDirectory()) {
         const children = await fsp.readdir(full)
         for (const child of children) {
           queue.push(path.posix.join(cleanRel.replace(/\\/g, '/'), child))
         }
       } else if (st.isFile()) {
-        out.push(cleanRel.replace(/\\/g, '/'))
+        files.push(cleanRel.replace(/\\/g, '/'))
+      } else {
+        skipped.push(`${cleanRel} (non-regular file)`)
       }
     } catch {
-      // Virtual test path or vanished file — skip gracefully.
+      skipped.push(`${cleanRel} (unreadable or missing on disk)`)
     }
   }
-  return out
+  return { files, skipped }
 }
 
 function buildUntrackedFileUnifiedDiff(relPath: string, content: string): string {
@@ -223,8 +264,10 @@ async function buildArchivePatchContent(
   worktreePath: string,
   porcelain: ParsedPorcelainStatus,
   runner: Pick<CommandRunner, 'runGit'>
-): Promise<string> {
+): Promise<{ patchContent: string; skippedFiles: string[]; diffFailed: boolean }> {
   const chunks: string[] = []
+  const skippedFiles: string[] = []
+  let diffFailed = false
 
   const diffHeadRes = await runner.runGit(worktreePath, ['diff', 'HEAD', '--no-color'], 10_000)
   if (diffHeadRes.exitCode === 0 && diffHeadRes.stdout.trim()) {
@@ -234,6 +277,9 @@ async function buildArchivePatchContent(
       runner.runGit(worktreePath, ['diff', '--cached', '--no-color'], 8_000),
       runner.runGit(worktreePath, ['diff', '--no-color'], 8_000)
     ])
+    if (diffHeadRes.exitCode !== 0 && (staged.exitCode !== 0 || unstaged.exitCode !== 0)) {
+      diffFailed = true
+    }
     if (staged.exitCode === 0 && staged.stdout.trim()) {
       chunks.push(staged.stdout.endsWith('\n') ? staged.stdout : `${staged.stdout}\n`)
     }
@@ -242,26 +288,37 @@ async function buildArchivePatchContent(
     }
   }
 
-  const untrackedFiles = await expandUntrackedFiles(worktreePath, porcelain.untrackedFiles)
-  for (const relPath of untrackedFiles) {
+  const expanded = await expandUntrackedFiles(worktreePath, porcelain.untrackedFiles)
+  skippedFiles.push(...expanded.skipped)
+  for (const relPath of expanded.files) {
     try {
       const fullPath = path.join(worktreePath, relPath)
       const st = await fsp.lstat(fullPath)
-      if (!st.isFile() || st.size > MAX_UNTRACKED_PATCH_BYTES) {
+      if (!st.isFile()) {
+        skippedFiles.push(`${relPath} (non-regular file)`)
+        continue
+      }
+      if (st.size > MAX_UNTRACKED_PATCH_BYTES) {
+        skippedFiles.push(`${relPath} (exceeds 64 KB patch limit)`)
         continue
       }
       const content = await fsp.readFile(fullPath, 'utf8')
-      // Skip binary files (NUL byte) to keep patch clean and apply-safe.
+      // Refuse binary files (NUL byte) so archiving never silently deletes binary untracked work.
       if (content.includes('\0')) {
+        skippedFiles.push(`${relPath} (binary file)`)
         continue
       }
       chunks.push(buildUntrackedFileUnifiedDiff(relPath, content))
     } catch {
-      // Unreadable or virtual test path — skip gracefully.
+      skippedFiles.push(`${relPath} (unreadable)`)
     }
   }
 
-  return chunks.join('')
+  return {
+    patchContent: chunks.join(''),
+    skippedFiles,
+    diffFailed
+  }
 }
 
 function extractRestoredWorktreeInfo(
@@ -415,14 +472,21 @@ export async function archiveWorktree(
 
   const [headRes, statusRes] = await Promise.all([
     deps.runner.runGit(wtPath, ['rev-parse', 'HEAD'], 8_000),
-    deps.runner.runGit(wtPath, ['status', '--porcelain'], 8_000)
+    deps.runner.runGit(wtPath, ['-c', 'core.quotepath=false', 'status', '--porcelain'], 8_000)
   ])
 
+  if (statusRes.exitCode !== 0) {
+    const errDetail = statusRes.stderr.trim() || statusRes.stdout.trim() || `exit ${statusRes.exitCode}`
+    return {
+      ok: false,
+      entry: null,
+      patchPath: null,
+      detail: `Failed to inspect Git working tree status (${errDetail}); archive aborted to prevent silent data loss.`
+    }
+  }
+
   const headSha = headRes.exitCode === 0 ? parseOptionalString(headRes.stdout) : null
-  const porcelain =
-    statusRes.exitCode === 0
-      ? parsePorcelainStatus(statusRes.stdout)
-      : { dirtyCount: 0, trackedDirtyCount: 0, untrackedFiles: [] }
+  const porcelain = parsePorcelainStatus(statusRes.stdout)
 
   const reportedDirty = typeof input.dirtyCount === 'number' && input.dirtyCount > 0
   const hasDirty = porcelain.dirtyCount > 0 || reportedDirty
@@ -438,23 +502,49 @@ export async function archiveWorktree(
 
   let patchPath: string | null = null
   if (hasDirty) {
-    const patchContent = await buildArchivePatchContent(wtPath, porcelain, deps.runner)
-    if (patchContent.trim()) {
-      const backupRoot = input.backupRoot?.trim() || resolveDefaultBackupRoot()
-      const stamp = new Date(nowMs).toISOString().replace(/[:.]/g, '-')
-      const label = sanitizeFileSegment(input.displayName || branch)
-      const targetPatchPath = path.join(backupRoot, `archive-${label}-${stamp}.patch`)
-      try {
-        await writePatch(targetPatchPath, patchContent)
-        patchPath = targetPatchPath
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err)
-        return {
-          ok: false,
-          entry: null,
-          patchPath: null,
-          detail: `Failed to save dirty patch backup (${errMsg}); archive aborted so uncommitted work stays intact.`
-        }
+    const patchBuild = await buildArchivePatchContent(wtPath, porcelain, deps.runner)
+    if (patchBuild.diffFailed) {
+      return {
+        ok: false,
+        entry: null,
+        patchPath: null,
+        detail: 'Failed to export Git diff for uncommitted changes; archive aborted so uncommitted work stays intact.'
+      }
+    }
+    if (patchBuild.skippedFiles.length > 0) {
+      const preview = patchBuild.skippedFiles.slice(0, 5).join(', ')
+      const more =
+        patchBuild.skippedFiles.length > 5 ? ` (+${patchBuild.skippedFiles.length - 5} more)` : ''
+      return {
+        ok: false,
+        entry: null,
+        patchPath: null,
+        detail: `Cannot safely back up all untracked files into .patch (${preview}${more}); commit or move them manually before archiving.`
+      }
+    }
+    if (!patchBuild.patchContent.trim()) {
+      return {
+        ok: false,
+        entry: null,
+        patchPath: null,
+        detail: 'Dirty worktree produced an empty .patch backup; archive aborted to avoid removing uncommitted changes without backup.'
+      }
+    }
+
+    const backupRoot = input.backupRoot?.trim() || resolveDefaultBackupRoot()
+    const stamp = new Date(nowMs).toISOString().replace(/[:.]/g, '-')
+    const label = sanitizeFileSegment(input.displayName || branch)
+    const targetPatchPath = path.join(backupRoot, `archive-${label}-${stamp}.patch`)
+    try {
+      await writePatch(targetPatchPath, patchBuild.patchContent)
+      patchPath = targetPatchPath
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err)
+      return {
+        ok: false,
+        entry: null,
+        patchPath: null,
+        detail: `Failed to save dirty patch backup (${errMsg}); archive aborted so uncommitted work stays intact.`
       }
     }
   }

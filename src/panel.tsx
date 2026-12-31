@@ -1081,7 +1081,7 @@ function WorktreeCard(props: {
       background={cardBackground}
       gap="xs"
     >
-      <Row justify="between" align="center" gap="xs">
+      <Row justify="between" align="center" gap="xs" wrap>
         <Box grow minWidth={0}>
           {batchSelectable ? (
             <Checkbox
@@ -1321,7 +1321,9 @@ function WorktreeCard(props: {
                 icon="download"
                 tooltip={m.backupPatchTooltip}
                 disabled={isAnyBusy}
-                onPress={() =>
+                onPress={() => {
+                  set(pendingArchive, null)
+                  set(reintegrateOpenId, null)
                   set(pendingDelete, {
                     worktreeId: wt.id,
                     path: wt.path,
@@ -1331,7 +1333,7 @@ function WorktreeCard(props: {
                     backupPatchFirst: true,
                     deleteBranch: false
                   })
-                }
+                }}
               >
                 {m.backupAndDeleteBtn}
               </Button>
@@ -1343,7 +1345,9 @@ function WorktreeCard(props: {
               icon="delete"
               tooltip={wt.isRemote ? m.deleteRemoteTooltip : m.deleteLocalTooltip}
               disabled={isAnyBusy}
-              onPress={() =>
+              onPress={() => {
+                set(pendingArchive, null)
+                set(reintegrateOpenId, null)
                 set(pendingDelete, {
                   worktreeId: wt.id,
                   path: wt.path,
@@ -1353,7 +1357,7 @@ function WorktreeCard(props: {
                   backupPatchFirst: false,
                   deleteBranch: false
                 })
-              }
+              }}
             >
               {m.deleteBtn}
             </Button>
@@ -2222,7 +2226,7 @@ function GhostWorktreesBar(props: {
 
   return (
     <Box border="warning" padding="xs" radius="sm" background="card" gap="xs">
-      <Row justify="between" align="center" gap="xs">
+      <Row justify="between" align="center" gap="xs" wrap>
         <Box grow minWidth={0}>
           <Text size="xs" weight="medium" truncate>
             {m.ghostNoticeSummary(entries.length, repoCount)}
